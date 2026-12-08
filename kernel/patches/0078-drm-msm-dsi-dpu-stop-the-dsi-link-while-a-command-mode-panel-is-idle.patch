@@ -1,0 +1,243 @@
+From: dsi lane (2026-10-18)
+Subject: [PATCH] drm/msm: stop the DSI link clocks and PLL while a command mode panel is idle
+
+DRAFT (dsi lane, issue #280). Applies to the #128 tree, alone or after 0001-0003.
+
+With a command mode panel the DPU already has an idle state: after IDLE_TIMEOUT (64 ms) with no
+frame, dpu_encoder_resource_control(ENTER_IDLE) drops the DPU's runtime PM reference (MDP core
+clock, its OPP/MMCX vote, the MDP bus votes) and gets it back at the next kickoff. The DSI side
+has no such state: from bridge pre_enable to post_disable the host keeps the byte, pixel and
+byte_intf clocks running, so the PHY PLL (1.1 GHz on the OnePlus 10T) runs and the DSI OPP keeps
+its MMCX vote although no byte crosses the link between frames.
+
+Downstream SDE gates the DSI link clocks in the same idle event (its resource control turns the
+connector's clocks off together with the MDP's). Do the same: the encoder calls
+msm_dsi_link_idle(dsi, true) after its own idle disable and msm_dsi_link_idle(dsi, false) before
+the resources come back at kickoff. The host stops byte_intf, pixel and byte (the PLL follows
+through the clock tree: dsi_pll_7nm_vco_unprepare), drops its OPP vote, and keeps the escape clock
+so the lanes stay in LP-11 (no ULPS yet: not described in dsi.xml here). DCS transfers while idle
+already take the link clocks themselves in msm_dsi_host_xfer_prepare(), and power_off restarts the
+clocks first so link_clk_disable() stays balanced. The MDSS GDSC and the controller state are not
+touched: the DSI keeps its runtime PM reference, so nothing has to be reprogrammed on exit; the
+exit costs a PLL lock (tens of microseconds) inside the kickoff.
+
+msm.dsi_link_idle (0644, default off until measured on #129) is a bring-up knob so the power can be measured on and off in
+one boot; drop it before upstreaming.
+
+Signed-off-by: (dsi lane draft, not for submission as is)
+---
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -894,6 +894,28 @@
+ 	pm_runtime_put_sync(&dpu_kms->pdev->dev);
+ }
+ 
++/*
++ * Command mode DSI: stop the DSI link clocks while the encoder is idle (no frame
++ * for IDLE_TIMEOUT), restart them before the next kickoff.
++ */
++static void dpu_encoder_dsi_link_idle(struct drm_encoder *drm_enc, bool idle)
++{
++	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
++	struct msm_drm_private *priv = drm_enc->dev->dev_private;
++	const struct msm_display_info *disp_info = &dpu_enc->disp_info;
++	int i;
++
++	if (disp_info->intf_type != INTF_DSI || !disp_info->is_cmd_mode)
++		return;
++
++	for (i = 0; i < disp_info->num_of_h_tiles; i++) {
++		struct msm_dsi *msm_dsi = priv->kms->dsi[disp_info->h_tile_instance[i]];
++
++		if (msm_dsi)
++			msm_dsi_link_idle(msm_dsi, idle);
++	}
++}
++
+ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
+ 		u32 sw_event)
+ {
+@@ -951,6 +973,9 @@
+ 		else
+ 			_dpu_encoder_resource_enable(drm_enc);
+ 
++		if (dpu_enc->rc_state == DPU_ENC_RC_STATE_IDLE)
++			dpu_encoder_dsi_link_idle(drm_enc, false);
++
+ 		dpu_enc->rc_state = DPU_ENC_RC_STATE_ON;
+ 
+ 		trace_dpu_enc_rc(DRMID(drm_enc), sw_event,
+@@ -1076,10 +1101,12 @@
+ 			return 0;
+ 		}
+ 
+-		if (is_vid_mode)
++		if (is_vid_mode) {
+ 			_dpu_encoder_irq_disable(drm_enc);
+-		else
++		} else {
+ 			_dpu_encoder_resource_disable(drm_enc);
++			dpu_encoder_dsi_link_idle(drm_enc, true);
++		}
+ 
+ 		dpu_enc->rc_state = DPU_ENC_RC_STATE_IDLE;
+ 
+--- a/drivers/gpu/drm/msm/dsi/dsi.c
++++ b/drivers/gpu/drm/msm/dsi/dsi.c
+@@ -22,6 +22,11 @@
+ 	return msm_dsi_host_is_wide_bus_enabled(msm_dsi->host);
+ }
+ 
++void msm_dsi_link_idle(struct msm_dsi *msm_dsi, bool idle)
++{
++	msm_dsi_host_link_idle(msm_dsi->host, idle);
++}
++
+ static int dsi_get_phy(struct msm_dsi *msm_dsi)
+ {
+ 	struct platform_device *pdev = msm_dsi->pdev;
+--- a/drivers/gpu/drm/msm/dsi/dsi.h
++++ b/drivers/gpu/drm/msm/dsi/dsi.h
+@@ -123,6 +123,7 @@
+ void msm_dsi_host_test_pattern_en(struct mipi_dsi_host *host);
+ struct drm_dsc_config *msm_dsi_host_get_dsc_config(struct mipi_dsi_host *host);
+ bool msm_dsi_host_is_wide_bus_enabled(struct mipi_dsi_host *host);
++void msm_dsi_host_link_idle(struct mipi_dsi_host *host, bool idle);
+ 
+ /* dsi phy */
+ struct msm_dsi_phy;
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -17,6 +17,7 @@
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/spinlock.h>
++#include <linux/moduleparam.h>
+ 
+ #include <video/mipi_display.h>
+ 
+@@ -186,6 +187,7 @@
+ 
+ 	bool registered;
+ 	bool power_on;
++	bool link_idle;		/* HS link clocks and PLL stopped, command mode idle */
+ 	bool enabled;
+ 	int irq;
+ };
+@@ -2559,7 +2561,85 @@
+ 			       msm_host->supplies);
+ unlock_ret:
+ 	mutex_unlock(&msm_host->dev_mutex);
++	return ret;
++}
++
++/* Bring-up knob for A/B power tests in one boot; drop once measured. */
++static bool dsi_link_idle_enabled;
++module_param_named(dsi_link_idle, dsi_link_idle_enabled, bool, 0644);
++MODULE_PARM_DESC(dsi_link_idle, "Stop the DSI HS link clocks and PLL while a command mode panel is idle");
++
++static int dsi_link_idle_exit(struct msm_dsi_host *msm_host)
++{
++	int ret;
++
++	ret = msm_host->cfg_hnd->ops->link_clk_set_rate(msm_host);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(msm_host->byte_clk);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(msm_host->pixel_clk);
++	if (ret)
++		goto err_byte;
++
++	ret = clk_prepare_enable(msm_host->byte_intf_clk);
++	if (ret)
++		goto err_pixel;
++
++	msm_host->link_idle = false;
++	return 0;
++
++err_pixel:
++	clk_disable_unprepare(msm_host->pixel_clk);
++err_byte:
++	clk_disable_unprepare(msm_host->byte_clk);
+ 	return ret;
++}
++
++/**
++ * msm_dsi_host_link_idle() - stop or restart the HS link of an idle command mode panel
++ * @host: DSI host
++ * @idle: true when no frame is pending, false before the next frame is sent
++ *
++ * A command mode panel refreshes from its own memory, so between frame transfers
++ * nothing on the link needs the byte and pixel clocks, nor the PHY PLL behind them,
++ * nor the MMCX vote they carry. The DPU calls this after its idle timeout with no
++ * frame in flight and again before its next kickoff, as downstream SDE does with its
++ * DSI link clocks. The escape clock stays on, so the lanes keep LP-11. DCS transfers
++ * made while idle enable the link clocks for themselves (msm_dsi_host_xfer_prepare()).
++ * Only DSI 6G controllers with a byte_intf clock (the ops this uses) are handled.
++ */
++void msm_dsi_host_link_idle(struct mipi_dsi_host *host, bool idle)
++{
++	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
++	int ret;
++
++	mutex_lock(&msm_host->dev_mutex);
++
++	if (!msm_host->power_on || (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) ||
++	    !msm_host->byte_intf_clk || msm_host->link_idle == idle)
++		goto unlock;
++
++	if (idle) {
++		if (!dsi_link_idle_enabled)
++			goto unlock;
++
++		clk_disable_unprepare(msm_host->byte_intf_clk);
++		clk_disable_unprepare(msm_host->pixel_clk);
++		clk_disable_unprepare(msm_host->byte_clk);
++		dev_pm_opp_set_rate(&msm_host->pdev->dev, 0);
++		msm_host->link_idle = true;
++	} else {
++		ret = dsi_link_idle_exit(msm_host);
++		if (ret)
++			pr_err("%s: failed to restart the link clocks, %d\n", __func__, ret);
++	}
++
++unlock:
++	mutex_unlock(&msm_host->dev_mutex);
+ }
+ 
+ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
+@@ -2573,6 +2653,10 @@
+ 		goto unlock_ret;
+ 	}
+ 
++	/* link_clk_disable() below expects the clocks the idle path stopped */
++	if (msm_host->link_idle && dsi_link_idle_exit(msm_host))
++		pr_err("%s: link clocks not restarted\n", __func__);
++
+ 	dsi_ctrl_disable(msm_host);
+ 
+ 	pinctrl_pm_select_sleep_state(&msm_host->pdev->dev);
+--- a/drivers/gpu/drm/msm/msm_drv.h
++++ b/drivers/gpu/drm/msm/msm_drv.h
+@@ -301,6 +301,7 @@
+ bool msm_dsi_is_bonded_dsi(struct msm_dsi *msm_dsi);
+ bool msm_dsi_is_master_dsi(struct msm_dsi *msm_dsi);
+ bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi);
++void msm_dsi_link_idle(struct msm_dsi *msm_dsi, bool idle);
+ struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi);
+ const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi);
+ #else
+@@ -334,6 +335,9 @@
+ static inline bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi)
+ {
+ 	return false;
++}
++static inline void msm_dsi_link_idle(struct msm_dsi *msm_dsi, bool idle)
++{
+ }
+ 
+ static inline struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi)

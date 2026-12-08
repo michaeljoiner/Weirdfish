@@ -1,0 +1,39 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# ovaltine-cameras-ready: after ovaltine-cameras.service has loaded the front, main and macro sensor drivers,
+# restart each logged-in user's WirePlumber so PipeWire offers the cameras to apps (issue #402).
+#
+# WirePlumber's libcamera monitor starts at about 16 s into boot and enumerates the CAMSS media graph once;
+# the three sensors bind at about 26 s, and libcamera does not rescan a graph that grows later. So browsers
+# (getUserMedia through the xdg camera portal) and PipeWire apps saw no camera at all. `try-restart` only
+# restarts a WirePlumber that is already running: one that starts later finds the full graph by itself.
+# Cost: running audio streams pause for about a second, once, at boot. Since 2026-10-30 the drivers load at about
+# 10 s, before the user session, so the restart should find no WirePlumber running and do nothing.
+DRIVERS="s5k3p9 imx766 ov02b10"
+bound() {
+	n=0
+	for d in $DRIVERS; do
+		ls -d /sys/bus/i2c/drivers/"$d"/[0-9]*-* >/dev/null 2>&1 && n=$((n + 1))
+	done
+	echo $n
+}
+# modprobe returns once each driver has probed; allow a deferred probe a few seconds to finish.
+i=0
+while [ "$(bound)" -lt 3 ] && [ $i -lt 20 ]; do sleep 0.5; i=$((i + 1)); done
+# a driver that did not bind (a CCI timeout at boot): unload and load it once more
+for d in $DRIVERS; do
+	ls -d /sys/bus/i2c/drivers/"$d"/[0-9]*-* >/dev/null 2>&1 && continue
+	echo "ovaltine-cameras-ready: $d not bound, loading it again"
+	modprobe -r "$d" 2>/dev/null; sleep 1; modprobe "$d"
+done
+i=0
+while [ "$(bound)" -lt 3 ] && [ $i -lt 10 ]; do sleep 0.5; i=$((i + 1)); done
+echo "ovaltine-cameras-ready: $(bound) of 3 sensor drivers bound"
+loginctl list-users --no-legend 2>/dev/null | while read -r uid user _; do
+	[ "${uid:-0}" -ge 1000 ] 2>/dev/null || continue
+	if systemctl --user -M "$user@" -q is-active wireplumber.service 2>/dev/null; then
+		systemctl --user -M "$user@" try-restart wireplumber.service &&
+			echo "ovaltine-cameras-ready: restarted WirePlumber for $user"
+	fi
+done
+exit 0

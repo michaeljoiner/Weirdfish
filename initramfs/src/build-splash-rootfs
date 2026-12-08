@@ -1,0 +1,25 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# build-splash-rootfs: build the boot screen's rootfs programs on the phone and install them (run on the Mac).
+#   /usr/local/bin/ovaltine-splash      splash.c (fbdev: the shutdown screen, and the progress bar under systemd)
+#   /usr/local/bin/ovaltine-splash-wl   splash-wl.c (Wayland: the boot screen from Hyprland's start to the lock)
+# The images come from rootfs/overlay/usr/local/share/ovaltine (tools/push-overlay); the initramfs copy of
+# splash.c is built by kernel/build-in-container.sh. Root on the phone, through tools/phone-ssh.
+set -euo pipefail
+export COPYFILE_DISABLE=1
+PORT=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$PORT/initramfs/src"
+tar -cf - splash.c splash-wl.c splashbar.h protocols/wlr-layer-shell-unstable-v1.xml | "$PORT/tools/phone-ssh" '
+set -e
+D=$(mktemp -d /tmp/splash-build.XXXX); trap "rm -rf $D" EXIT; cd $D; tar -xf -
+wayland-scanner client-header protocols/wlr-layer-shell-unstable-v1.xml wlr-layer-shell.h
+wayland-scanner private-code protocols/wlr-layer-shell-unstable-v1.xml wlr-layer-shell.c
+VP=/usr/share/wayland-protocols/stable/viewporter/viewporter.xml
+wayland-scanner client-header $VP viewporter.h
+wayland-scanner private-code $VP viewporter.c
+# layer-shell refers to xdg_popup (get_popup), so the xdg-shell interfaces have to link in too
+wayland-scanner private-code /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml xdg-shell.c
+gcc -O2 -Wall -Wextra -o ovaltine-splash splash.c -lm
+gcc -O2 -Wall -Wextra -o ovaltine-splash-wl splash-wl.c wlr-layer-shell.c viewporter.c xdg-shell.c -lwayland-client -lm
+install -m 0755 ovaltine-splash ovaltine-splash-wl /usr/local/bin/
+echo installed: $(ls -la /usr/local/bin/ovaltine-splash /usr/local/bin/ovaltine-splash-wl | awk "{print \$5, \$9}")'

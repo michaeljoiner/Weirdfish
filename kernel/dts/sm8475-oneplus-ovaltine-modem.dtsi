@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * OnePlus 10T 5G (ovaltine): cellular modem (MPSS), IPA and SLPI draft.
+ *
+ * Included from sm8475-oneplus-ovaltine.dts. IPA (data) comes later.
+ * Stock references are to
+ * the stock A.09 device tree read from the running phone (private, not published).
+ *
+ * The board DTS already does /delete-node/ &rmtfs_mem, so the label is
+ * free to redefine here.
+ */
+
+#include <dt-bindings/firmware/qcom,scm.h>
+
+/ {
+	reserved-memory {
+		/*
+		 * Remote filesystem shared memory.
+		 *
+		 * Stock (live.dts:12410) declares
+		 *   qcom,rmtfs_sharedmem@0 { compatible = "qcom,sharedmem-uio";
+		 *       reg = <0x00 0x280000>; qcom,client-id = <0x01>; }
+		 * i.e. client-id 1, size 0x280000 (2.5 MiB), and address 0 which
+		 * means "allocate at runtime" (from system_cma, live.dts:284, a
+		 * 32 MiB pool below 4 GiB). Stock therefore has NO fixed address
+		 * and no vmid property: the downstream msm_sharedmem driver
+		 * hyp-assigns the buffer to the modem itself.
+		 *
+		 * Mainline needs a static no-map carve-out, so the address is a
+		 * choice. 0x9fd00000 (sm8450.dtsi) is wrong here: it overlaps
+		 * stock video_region 9fd00000..a0400000. We use 0xfd100000, the
+		 * value realme senna (same SoC, OPLUS bootloader) lands on.
+		 * Stock iomem.txt shows f1400000-ffffffff as plain System RAM
+		 * (the f1400000-ffbfffff "reserved" part is Android's CMA and
+		 * heap pools, not firmware), and no firmware carve-out in
+		 * live.dts reaches that range (highest fixed one is trusted_apps_ext
+		 * at ed900000..f1400000). Size 0x280000 and client-id 1 are
+		 * stock; vmid 15 (MSS_MSA) is the mainline convention for the
+		 * modem.
+		 *
+		 * To confirm on stock before first modem boot (read only):
+		 * cat /sys/class/uio/uio0/maps/map0/addr
+		 */
+		rmtfs_mem: memory@fd100000 {
+			compatible = "qcom,rmtfs-mem";
+			reg = <0x0 0xfd100000 0x0 0x280000>;
+			no-map;
+
+			qcom,client-id = <1>;
+			qcom,vmid = <QCOM_SCM_VMID_MSS_MSA>;
+		};
+
+		/*
+		 * Already correct from sm8450.dtsi, verified against stock:
+		 *   mpss_mem     8bc00000 + 13200000  (live.dts:171)
+		 *   slpi_mem     88000000 + 01900000  (live.dts:123)
+		 *   ipa_fw_mem   8b900000 + 00010000  (live.dts:135)
+		 *   ipa_gsi_mem  8b910000 + 0000a000  (live.dts:141)
+		 * Note senna moves slpi_mem 1 MiB lower; ovaltine does not, so
+		 * leave it alone.
+		 */
+	};
+};
+
+/*
+ * Modem DSP. Its firmware is NOT installed in /usr/lib/firmware: the first
+ * starts are done by hand from a RAM copy (firmware_class.path in /run), so
+ * a bad start cannot turn into a boot loop. rmtfs runs read-only (-r).
+ */
+&remoteproc_mpss {
+	/* PAS loader (no MBA on this SoC). Stock: live.dts mpss pil node. */
+	firmware-name = "qcom/sm8475/oneplus/ovaltine/modem.mdt";
+	status = "okay";
+};
+
+/*
+ * IPA 5.1 (stock qcom,ipa-hw-ver 0x16, live.dts:13117): the modem's data
+ * path, and the network port ModemManager needs before it accepts the
+ * modem at all. The AP loads the GSI firmware into ipa_gsi_mem (stock:
+ * pas-id 15, "ipa_fws"). The ipa module loads at boot since kernel #114
+ * (rootfs overlay modprobe.d/ovaltine-modem.conf); never unload it.
+ */
+&ipa {
+	qcom,gsi-loader = "self";
+	memory-region = <&ipa_gsi_mem>;
+	firmware-name = "qcom/sm8475/oneplus/ovaltine/ipa_fws.mdt";
+	status = "okay";
+};

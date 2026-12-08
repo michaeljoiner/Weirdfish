@@ -1,0 +1,9 @@
+# Camera (docs/CAMERA.md). libcamera's software ISP allocates its output buffers from the first
+# dma-heap it can open: linux,cma, then "reserved" (the default CMA area), then "system". A full
+# size frame is 32 MB, the CMA area is shared with the display, and nothing needs contiguous
+# memory here (the GPU has an IOMMU), so keep the user session on the system heap.
+SUBSYSTEM=="dma_heap", KERNEL=="reserved", MODE="0600"
+# The kernel creates every heap root:root 0660, so the user session could not allocate camera
+# buffers at all after a reboot ("Could not open any dma-buf provider"). Give the system heap to
+# the video group (phoneuser is in it) instead of making it world-writable.
+SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="video", MODE="0660"

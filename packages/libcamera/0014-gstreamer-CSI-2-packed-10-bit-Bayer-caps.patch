@@ -1,0 +1,44 @@
+From: 10t port <port@localhost>
+Date: Sun, 18 Oct 2026 18:00:00 -0700
+Subject: [PATCH] gstreamer: CSI-2 packed 10 bit Bayer caps
+
+Map SxxxxX10_CSI2P to video/x-bayer format=xxxx10p so libcamerasrc can carry
+the simple pipeline's raw stream next to the processed one (zero shutter lag
+in the phone's Camera app). The formats go in both tables: format_map marks
+them as encoded (bare_structure_from_format() returns nothing for a format
+it does not know, which left the raw pad with empty caps and failed the
+negotiation), bayer_map gives their caps names.
+---
+ src/gstreamer/gstlibcamera-utils.cpp | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/gstreamer/gstlibcamera-utils.cpp b/src/gstreamer/gstlibcamera-utils.cpp
+--- a/src/gstreamer/gstlibcamera-utils.cpp
++++ b/src/gstreamer/gstlibcamera-utils.cpp
+@@ -43,6 +43,10 @@
+ 	{ GST_VIDEO_FORMAT_ENCODED, formats::SGBRG16 },
+ 	{ GST_VIDEO_FORMAT_ENCODED, formats::SGRBG16 },
+ 	{ GST_VIDEO_FORMAT_ENCODED, formats::SRGGB16 },
++	{ GST_VIDEO_FORMAT_ENCODED, formats::SBGGR10_CSI2P },
++	{ GST_VIDEO_FORMAT_ENCODED, formats::SGBRG10_CSI2P },
++	{ GST_VIDEO_FORMAT_ENCODED, formats::SGRBG10_CSI2P },
++	{ GST_VIDEO_FORMAT_ENCODED, formats::SRGGB10_CSI2P },
+ 
+ 	/* Monochrome */
+ 	{ GST_VIDEO_FORMAT_GRAY8, formats::R8 },
+@@ -285,6 +289,15 @@
+ 	{ formats::SGBRG16, "gbrg16le" },
+ 	{ formats::SGRBG16, "grbg16le" },
+ 	{ formats::SRGGB16, "rggb16le" },
++	/*
++	 * MIPI CSI-2 packed 10 bit, the raw stream of the simple pipeline on
++	 * CAMSS: 4 pixels in 5 bytes. GStreamer has no name for these; the
++	 * Camera app's pipeline host takes them with an appsink.
++	 */
++	{ formats::SBGGR10_CSI2P, "bggr10p" },
++	{ formats::SGBRG10_CSI2P, "gbrg10p" },
++	{ formats::SGRBG10_CSI2P, "grbg10p" },
++	{ formats::SRGGB10_CSI2P, "rggb10p" },
+ };
+ 
+ static const gchar *

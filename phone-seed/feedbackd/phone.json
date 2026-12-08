@@ -1,0 +1,15 @@
+{
+  "name": "phone",
+  "parent-theme": "default",
+  "profiles": [
+    {
+      "name": "full",
+      "feedbacks": [
+        { "event-name": "key-pressed", "type": "VibraRumble", "duration": 14 },
+        { "event-name": "button-pressed", "type": "VibraRumble", "duration": 14 },
+        { "event-name": "key-released", "type": "Dummy" },
+        { "event-name": "button-released", "type": "Dummy" }
+      ]
+    }
+  ]
+}

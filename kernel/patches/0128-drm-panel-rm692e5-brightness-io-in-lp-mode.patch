@@ -1,0 +1,55 @@
+From: display lane (2026-10-19)
+Subject: [PATCH] drm/panel: rm692e5 (OnePlus 10T): brightness writes and reads in LP mode
+
+DRAFT for main (display kernel request 2026-10-19). issue #379, aimed at #382.
+
+oneplus_boe_rm692e5_bl_begin() cleared MIPI_DSI_MODE_LPM, so the page select (fe 00), the DCS 51h
+brightness write and the 52h read with its 37h max-return-size went out in high speed mode. Stock sends
+all of them in low power mode: qcom,bl-dsc-cmd-state = "dsi_lp_mode", set-backlight command
+"15 fe 00; 39 51 hi lo" with qcom,mdss-dsi-set-backlight-command-state = "dsi_lp_mode", and the panel
+status reads (06 0b/0a/..) with qcom,mdss-dsi-panel-status-command-state = "dsi_lp_mode" (stock live DT,
+panel node mdss_dsi_oplus_boe_rm692e5_1080_2412_dsc_cmd). The refresh writes (0071) already use LP.
+
+Since 0115 (ACK errors have their own state bit) every actual_brightness read on #142 logged
+"dsi_err_worker status=44 ... ack=01000800": the panel's error report, bit 11 = DSI data type not
+recognized. #150 logs none in normal use because nothing reads the backlight (no bus turnaround, so the
+panel never gets to report). Same-boot test on #150 (tmp/display/t382-150.out, 2026-10-19 11:1x, lit):
+read 1 after power-on +1 error, reads 2 and 3 with no writes between +0, one 51h write then a read +1,
+ten 51h writes then a read +1. So the reads and their fe 00 / 37h are accepted in HS, and the error comes
+from the 51h long write in HS (the power-on sequence ends with one, through backlight_enable).
+
+Test after boot (read-only, lit screen, owner idle): tmp/display/t382.sh: 3 reads of actual_brightness
+1.5 s apart, one write plus read, 10 brightness steps; count dsi_err_worker lines (expect 0, was 1 per read
+on #142), watch for flicker during the steps, and vbrate.py (TE still 8.3/16.7 ms). Revert = drop this.
+
+Applies on the panel driver as of 0114 (#142 to #150). git apply --check against the file rebuilt from
+kernel/patches 0004 0014 0020 0071 0074 0076 0113 0114.
+---
+diff --git a/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c b/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
+index f138e83..1a96c0c 100644
+--- a/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
++++ b/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
+@@ -712,15 +712,20 @@ static const struct drm_panel_funcs oneplus_boe_rm692e5_panel_funcs = {
+  *
+  * DCS 0x51/0x52 are page 0x00 registers. Every sequence in this driver ends on page 0x00
+  * under aod_lock, but one that failed half way (AOD, init) can leave another page
+- * selected, so the page is selected here too, as stock's bl_ctrl_dcs path does. The
+- * mode flags are put back as they were, also when a write fails.
++ * selected, so the page is selected here too, as stock's bl_ctrl_dcs path does.
++ *
++ * Both go out in low power mode, as stock sends them (qcom,bl-dsc-cmd-state and
++ * qcom,mdss-dsi-panel-status-command-state are dsi_lp_mode; its set-backlight command is
++ * "fe 00; 51 hi lo"). In high speed mode the panel answered every read with an error
++ * report (ack 0x0800, DSI data type not recognized, issue #382). The mode flags are put
++ * back as they were, also when a write fails.
+  */
+ static unsigned long oneplus_boe_rm692e5_bl_begin(struct oneplus_boe_rm692e5 *ctx,
+ 						  struct mipi_dsi_multi_context *dsi_ctx)
+ {
+ 	unsigned long lpm = ctx->dsi->mode_flags & MIPI_DSI_MODE_LPM;
+ 
+-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
++	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+ 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0x00);
+ 
+ 	return lpm;

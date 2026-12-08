@@ -1,0 +1,20 @@
+--- a/drivers/watchdog/gunyah_wdt.c	2026-10-15 17:38:38.739683595 +0000
++++ b/drivers/watchdog/gunyah_wdt.c	2026-10-15 17:38:38.745683551 +0000
+@@ -69,11 +69,13 @@
+ 	struct device *dev = wdd->parent;
+ 	int ret;
+ 
++	/*
++	 * Disabling an already stopped watchdog fails (resume after suspend
++	 * stopped it). That must not keep us from arming it again.
++	 */
+ 	ret = gunyah_wdt_call(GUNYAH_WDT_CONTROL, WDT_CTRL_DISABLE, 0);
+-	if (ret && watchdog_active(wdd)) {
+-		dev_err(dev, "%s: Failed to stop gunyah wdt %d\n", __func__, ret);
+-		return ret;
+-	}
++	if (ret)
++		dev_dbg(dev, "%s: disable before start: %d\n", __func__, ret);
+ 
+ 	timeout_ms = wdd->timeout * 1000;
+ 	ret = gunyah_wdt_call(GUNYAH_WDT_SET_TIME, timeout_ms, timeout_ms);

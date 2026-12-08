@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""migrate-logins [APP...]: copy the cookies of the old per-app web app profiles
+(~/.local/share/phone/webapps/<id>/chromium) into the shared browser profile
+(~/.local/share/phone/browser/chromium), so the browser and every web app start signed in where
+the old apps were (docs/BROWSER.md). Run it with the browser closed, after the browser was
+started once (that creates the shared cookie store).
+
+The old profiles are opened read only (immutable) and never changed or deleted. Cookies already
+in the shared profile win (INSERT OR IGNORE); the first app listed wins over later ones. Both
+sides use --password-store=basic, so cookie values (v10) stay readable after the copy. A copy of
+the shared store before the change is kept next to it (Cookies.before-migrate-<time>).
+Prints counts only, never cookie names or values."""
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+OLD = os.path.join(HOME, ".local/share/phone/webapps")
+NEW = os.path.join(HOME, ".local/share/phone/browser/chromium")
+DEFAULT_ORDER = ["yt-music", "x", "youtube", "instagram", "yt-music-2"]
+
+
+def main(argv):
+    dst = os.path.join(NEW, "Default/Cookies")
+    if not os.path.exists(dst):
+        print("no shared cookie store yet: start the browser once, close it, run this again")
+        return 2
+    if subprocess.run(["pgrep", "-f", "--", "--user-data-dir=" + NEW], stdout=subprocess.DEVNULL).returncode == 0:
+        print("the browser is running: close it first (swipe it away, or python3 ~/phone/shell/memd.py ctl stop app-phone-browser)")
+        return 3
+    apps = list(argv)
+    if not apps and os.path.isdir(OLD):
+        apps = [a for a in DEFAULT_ORDER if os.path.isdir(os.path.join(OLD, a))]
+        apps += sorted(a for a in os.listdir(OLD) if a not in DEFAULT_ORDER)
+    backup = dst + ".before-migrate-%d" % int(time.time())
+    shutil.copy2(dst, backup)
+    db = sqlite3.connect("file:%s" % dst, uri=True)     # URI mode: the old stores attach read only (immutable)
+    dcols = [r[1] for r in db.execute("PRAGMA table_info(cookies)")]
+    dver = (db.execute("SELECT value FROM meta WHERE key='version'").fetchone() or [None])[0]
+    total = 0
+    for app in apps:
+        src = os.path.join(OLD, app, "chromium/Default/Cookies")
+        if not os.path.exists(src):
+            continue
+        db.execute("ATTACH DATABASE ? AS s", ("file:%s?immutable=1" % src,))
+        try:
+            sver = (db.execute("SELECT value FROM s.meta WHERE key='version'").fetchone() or [None])[0]
+            if sver != dver:
+                print("%s: cookie store version %s, shared %s: skipped" % (app, sver, dver))
+                continue
+            scols = {r[1] for r in db.execute("PRAGMA s.table_info(cookies)")}
+            cols = ", ".join('"%s"' % c for c in dcols if c in scols)
+            before = db.total_changes
+            db.execute("INSERT OR IGNORE INTO main.cookies (%s) SELECT %s FROM s.cookies" % (cols, cols))
+            n = db.total_changes - before
+            total += n
+            have = db.execute("SELECT count(*) FROM s.cookies").fetchone()[0]
+            print("%s: %d of %d cookies copied" % (app, n, have))
+        finally:
+            db.commit()
+            db.execute("DETACH DATABASE s")
+    db.commit()
+    db.close()
+    print("done: %d cookies copied; old profiles untouched; backup %s" % (total, backup))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

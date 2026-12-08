@@ -1,0 +1,45 @@
+/* name: Ristretto, mode: dark, accent: #F38D70 */
+:root {
+  --bg: #2C2525;
+  --bg-outer: #181414;
+  --surface: #373030;
+  --surface-2: #433D3D;
+  --surface-3: #3A3333;
+  --card: #322C2C;
+  --border: #413B3B;
+  --border-2: #4A4444;
+  --track: #413B3B;
+  --dot-off: #5A5555;
+  --text: #E6D9DB;
+  --text-dim: #B2AAAB;
+  --text-dim-2: #B9AEAF;
+  --text-dim-3: #B3ABAC;
+  --text-dim-4: #B3ABAC;
+  --text-dim-5: #B2A9AA;
+  --text-label: #CABEC0;
+  --accent: #F38D70;
+  --accent-text: #2C2525;
+  --danger: #FF879B;
+  --ok: #C8E292;
+  --tile-from: #4A4444;
+  --tile-to: #373030;
+  --tile-border: rgba(255, 255, 255, 0.07);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --wallpaper: radial-gradient(120% 55% at 50% 110%, #68443C 0%, transparent 60%), linear-gradient(var(--bg), var(--bg));
+}

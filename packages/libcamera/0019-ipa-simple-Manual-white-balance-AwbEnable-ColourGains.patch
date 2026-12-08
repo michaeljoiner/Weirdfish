@@ -1,0 +1,102 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] ipa: simple: manual white balance (AwbEnable, ColourGains)
+
+The simple IPA's Awb had no controls at all, so an application could not turn
+auto white balance off or choose a preset: libcamerasrc listed awb-enable and
+colour-gains, but the IPA ignored them. With AwbEnable false the statistics no
+longer move the gains; ColourGains (R and B, green is 1) sets them, and the
+colour temperature for the colour matrix is taken from the illuminant those
+gains would remove. AwbEnable true goes back to the vote.
+
+---
+--- a/src/ipa/simple/algorithms/awb.cpp	2026-10-29 20:40:42
++++ b/src/ipa/simple/algorithms/awb.cpp	2026-10-29 20:40:52
+@@ -44,8 +44,12 @@
+  * a screen) cannot pull the white point off the locus the way grey world
+  * does. The estimate is then smoothed over time.
+  */
+-int Awb::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++int Awb::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	/* Manual white balance: AwbEnable false plus ColourGains (R and B, G is 1) */
++	context.ctrlMap[&controls::AwbEnable] = ControlInfo(false, true, true);
++	context.ctrlMap[&controls::ColourGains] = ControlInfo(0.5f, 6.0f, 1.0f);
++
+ 	strength_ = tuningData["strength"].get<float>(strength_);
+ 	sigma_ = tuningData["sigma"].get<float>(sigma_);
+ 
+@@ -174,10 +178,38 @@
+ 	auto &gains = context.activeState.awb.gains;
+ 	gains = { { 1.0, 1.0, 1.0 } };
+ 	valid_ = false;
++	manual_ = false;
+ 
+ 	return 0;
+ }
+ 
++void Awb::queueRequest(typename Module::Context &context,
++		       [[maybe_unused]] const uint32_t frame,
++		       [[maybe_unused]] typename Module::FrameContext &frameContext,
++		       const ControlList &controls)
++{
++	const auto &enable = controls.get(controls::AwbEnable);
++	if (enable.has_value()) {
++		manual_ = !enable.value();
++		LOG(IPASoftAwb, Debug) << "Auto white balance " << (manual_ ? "off" : "on");
++	}
++
++	const auto &colourGains = controls.get(controls::ColourGains);
++	if (colourGains.has_value() && manual_) {
++		manualGains_ = { { std::clamp((*colourGains)[0], 0.5f, 6.0f), 1.0f,
++				   std::clamp((*colourGains)[1], 0.5f, 6.0f) } };
++		/*
++		 * The gains are the whole correction: the colour matrix follows the
++		 * illuminant they would remove.
++		 */
++		context.activeState.awb.gains = manualGains_;
++		RGB<double> illuminant{ { 1.0 / manualGains_.r(), 1.0, 1.0 / manualGains_.b() } };
++		context.activeState.awb.temperatureK = estimateCCT(illuminant);
++		LOG(IPASoftAwb, Debug) << "Manual gains R/B: " << manualGains_
++				       << "; temperature: " << context.activeState.awb.temperatureK;
++	}
++}
++
+ void Awb::prepare(IPAContext &context,
+ 		  [[maybe_unused]] const uint32_t frame,
+ 		  IPAFrameContext &frameContext,
+@@ -201,6 +233,11 @@
+ 	metadata.set(controls::ColourGains, { frameContext.gains.r(),
+ 					      frameContext.gains.b() });
+ 
++	if (manual_) {
++		metadata.set(controls::ColourTemperature, context.activeState.awb.temperatureK);
++		return;
++	}
++
+ 	if (!stats->valid)
+ 		return;
+ 
+--- a/src/ipa/simple/algorithms/awb.h	2026-10-29 20:40:42
++++ b/src/ipa/simple/algorithms/awb.h	2026-10-29 20:40:42
+@@ -23,6 +23,10 @@
+ 
+ 	int init(IPAContext &context, const ValueNode &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
++	void queueRequest(typename Module::Context &context,
++			  const uint32_t frame,
++			  typename Module::FrameContext &frameContext,
++			  const ControlList &controls) override;
+ 	void prepare(IPAContext &context,
+ 		     const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+@@ -49,6 +53,10 @@
+ 	/* Smoothed estimate (log2 R/G and B/G of the illuminant) */
+ 	bool valid_ = false;
+ 	float u_ = 0.0f, v_ = 0.0f;
++
++	/* Manual white balance (AwbEnable false): the gains the application set */
++	bool manual_ = false;
++	RGB<float> manualGains_{ { 1.0f, 1.0f, 1.0f } };
+ };
+ 
+ } /* namespace ipa::soft::algorithms */

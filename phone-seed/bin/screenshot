@@ -1,0 +1,46 @@
+#!/bin/sh
+# screenshot: grim of the whole output to ~/Pictures/Screenshots/Screenshot_<timestamp>.png (the
+# camera roll: the Camera gallery and the Screenshots app both list it), a click haptic, and an iOS
+# style thumbnail in the bottom left corner for 5 s (overlay page, shell/ui/capture.js): swipe it
+# away to keep it, tap it to crop, mark up, save, delete or share it (Photos' editor), long press
+# to share at once.
+# Bound to power + volume up or down (bin/power-key, bin/vol-key); also runnable by hand or from
+# the shell: `~/phone/bin/screenshot`. Prints the file path.
+ptok=@${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-api-header; [ -r "${ptok#@}" ] || ptok="X-Phone-Token:"   # phone-server's token (docs/API.md "Token")
+if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+  export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+  export WAYLAND_DISPLAY=$(ls "$XDG_RUNTIME_DIR" 2>/dev/null | grep '^wayland-[0-9]*$' | head -1)
+fi
+api=${PHONE_API:-http://127.0.0.1:7777}
+run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+haptic() { curl -H "$ptok" -s -m 1 -X POST "$api/api/haptic" -H 'content-type: application/json' -d "{\"pattern\":\"$1\"}" >/dev/null 2>&1; }
+
+# One shot per 2 seconds, so a held chord does not take a burst.
+now=$(date +%s)
+last=$(cat "$run/phone-screenshot-ts" 2>/dev/null || echo 0)
+[ $((now - last)) -lt 2 ] && exit 0
+echo "$now" > "$run/phone-screenshot-ts"
+
+# The thumbnail of the last shot must not end up in this one: hide it first (it shows for 5 s).
+if [ -n "$(find "$run/phone-shot-thumb" -newermt '7 seconds ago' 2>/dev/null)" ]; then
+  curl -H "$ptok" -s -m 1 -X POST "$api/api/shots/thumb" -H 'content-type: application/json' -d '{"hide":true}' >/dev/null 2>&1
+  sleep 0.12
+fi
+
+dir=${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots
+mkdir -p "$dir"
+file="$dir/Screenshot_$(date +%Y%m%d-%H%M%S).png"
+# grim waits for ever on a dark screen: 5 s at most.
+if ! timeout 5 grim "$file" 2>/dev/null; then
+  rm -f "$file"
+  haptic error
+  notify-send -a Screenshots -u low "Screenshot failed" "grim could not read the screen"
+  exit 1
+fi
+haptic click
+name=$(basename "$file")
+touch "$run/phone-shot-thumb"
+curl -H "$ptok" -s -m 2 -X POST "$api/api/shots/taken" -H 'content-type: application/json' -d "{\"name\":\"$name\"}" >/dev/null 2>&1
+# Read the text now (niced, about 3 s of one core) so Live Text in the editor answers at once.
+curl -H "$ptok" -s -m 90 -X POST "$api/api/shots/ocr" -H 'content-type: application/json' -d "{\"name\":\"$name\"}" >/dev/null 2>&1 &
+echo "$file"

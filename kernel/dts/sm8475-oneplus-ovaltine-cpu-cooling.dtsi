@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * OnePlus 10T (ovaltine): bind the CPU clusters to the mainline CPU thermal zones. Applied in build #59
+ * (2026-10-15). Lives in kernel/dts/sm8475-oneplus-ovaltine-cpu-cooling.dtsi, included from
+ * the board dts (T3-board-include.patch). Needs a kernel rebuild (device tree only).
+ *
+ * Why. sm8450.dtsi gives every CPU zone two passive trips (90 and 95 C, hysteresis 2 C) and a
+ * critical trip at 110 C, but no cooling-maps and no polling-delay-passive (sm8450.dtsi:5799-6190).
+ * So today a passive trip changes nothing: no cooling device is bound, and with both delays
+ * zero thermal_core schedules no re-evaluation after a trip is crossed (monitor_thermal_zone,
+ * drivers/thermal/thermal_core.c; fetched from torvalds/linux master, see README). Only the
+ * critical trip does anything (shutdown). The GPU zones are the only ones with a map
+ * (sm8450.dtsi:6020, 6053) and they set polling-delay-passive = 10.
+ *
+ * What it does. Binds cpufreq cooling device cpu0 (A510 cluster), cpu4 (A710) and cpu7 (X2) to
+ * every zone of that cluster at both passive trips, and sets polling-delay-passive to 200 ms so
+ * step_wise keeps stepping the cpufreq state up while a trip is crossed and back down after.
+ * Polling runs only while tz->passive > 0, so there is no cost at idle. At 90 C the SoC is
+ * already far beyond what the skin allows; this is the kernel's last line before the hardware
+ * limiter and the 110 C shutdown, with the userspace policy (T1) acting much earlier.
+ *
+ * The three cpufreq cooling devices already exist in the running kernel (snapshot: cooling_device0
+ * cpufreq-cpu0 0/15, cpufreq-cpu4 0/19, cpufreq-cpu7 0/20), created because cpu0/4/7 carry
+ * #cooling-cells (sm8450.dtsi:64 and following).
+ *
+ * T9 (2026-10-18, thermal2-1019.md 20:53-20:58, issue #368). Measured under an 8-thread load: the
+ * X2's real clock (EPSS domain state, cpuinfo_cur_freq, and the AMU average agree) never drops below
+ * the A710 cluster's level. With its own cap at 787 MHz the X2 still ran 2995 MHz while the A710s ran
+ * 2745.6, so a cap on cpu7 alone cannot cool the X2 hot spot while the A710s run high; only the
+ * firmware limiter (dcvsh, CPUCP) caught it at about 95 C. So:
+ *  - the A510 and A710 zones trip at 85 and 90 C (mainline 90 and 95);
+ *  - the X2 zones keep 90 and 95 C and cap the A710 cluster as well as the X2.
+ * With the 85/90 C trips (applied at run time) the same load held the X2 zones at 89-93 C for 60 s
+ * and the firmware limiter never fired. Stock has no kernel CPU trip below its 110 C emergency stop
+ * (it leaves the junction to the firmware limiter and keeps the skin cool from userspace); these
+ * trips are ours and act only on sustained all-core loads. Critical 110 C unchanged.
+ */
+
+#include <dt-bindings/thermal/thermal.h>
+
+/* T9: A510 and A710 zones trip at 85 and 90 C */
+&cpu0_alert0 { temperature = <85000>; };
+&cpu0_alert1 { temperature = <90000>; };
+&cpu1_alert0 { temperature = <85000>; };
+&cpu1_alert1 { temperature = <90000>; };
+&cpu2_alert0 { temperature = <85000>; };
+&cpu2_alert1 { temperature = <90000>; };
+&cpu3_alert0 { temperature = <85000>; };
+&cpu3_alert1 { temperature = <90000>; };
+&cpu4_top_alert0 { temperature = <85000>; };
+&cpu4_top_alert1 { temperature = <90000>; };
+&cpu4_bottom_alert0 { temperature = <85000>; };
+&cpu4_bottom_alert1 { temperature = <90000>; };
+&cpu5_top_alert0 { temperature = <85000>; };
+&cpu5_top_alert1 { temperature = <90000>; };
+&cpu5_bottom_alert0 { temperature = <85000>; };
+&cpu5_bottom_alert1 { temperature = <90000>; };
+&cpu6_top_alert0 { temperature = <85000>; };
+&cpu6_top_alert1 { temperature = <90000>; };
+&cpu6_bottom_alert0 { temperature = <85000>; };
+&cpu6_bottom_alert1 { temperature = <90000>; };
+
+/* A510 cluster, cpu0 to cpu3 */
+&{/thermal-zones/cpu0-thermal} {
+	polling-delay-passive = <200>;
+	cooling-maps {
+		map0 {
+			trip = <&cpu0_alert0>;
+			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+		map1 {
+			trip = <&cpu0_alert1>;
+			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu1-thermal} {
+	polling-delay-passive = <200>;
+	cooling-maps {
+		map0 {
+			trip = <&cpu1_alert0>;
+			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+		map1 {
+			trip = <&cpu1_alert1>;
+			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu2-thermal} {
+	polling-delay-passive = <200>;
+	cooling-maps {
+		map0 {
+			trip = <&cpu2_alert0>;
+			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+		map1 {
+			trip = <&cpu2_alert1>;
+			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu3-thermal} {
+	polling-delay-passive = <200>;
+	cooling-maps {
+		map0 {
+			trip = <&cpu3_alert0>;
+			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+		map1 {
+			trip = <&cpu3_alert1>;
+			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+/* A710 cluster, cpu4 to cpu6 (two sensors per core) */
+&{/thermal-zones/cpu4-top-thermal} {
+	polling-delay-passive = <200>;
+	cooling-maps {
+		map0 {
+			trip = <&cpu4_top_alert0>;
+			cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+		map1 {
+			trip = <&cpu4_top_alert1>;
+			cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu4-bottom-thermal} {
+	polling-delay-passive = <200>;
+	cooling-maps {
+		map0 {
+			trip = <&cpu4_bottom_alert0>;
+			cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+		map1 {
+			trip = <&cpu4_bottom_alert1>;
+			cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu5-top-thermal} {
+	polling-delay-passive = <200>;
+	cooling-maps {
+		map0 {
+			trip = <&cpu5_top_alert0>;
+			cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+		map1 {
+			trip = <&cpu5_top_alert1>;
+			cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu5-bottom-thermal} {
+	polling-delay-passive = <200>;
+	cooling-maps {
+		map0 {
+			trip = <&cpu5_bottom_alert0>;
+			cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+		map1 {
+			trip = <&cpu5_bottom_alert1>;
+			cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu6-top-thermal} {
+	polling-delay-passive = <200>;
+	cooling-maps {
+		map0 {
+			trip = <&cpu6_top_alert0>;
+			cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+		map1 {
+			trip = <&cpu6_top_alert1>;
+			cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu6-bottom-thermal} {
+	polling-delay-passive = <200>;
+	cooling-maps {
+		map0 {
+			trip = <&cpu6_bottom_alert0>;
+			cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+		map1 {
+			trip = <&cpu6_bottom_alert1>;
+			cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+/* X2, cpu7 (three sensors): cap the A710 cluster too (T9), the X2 runs at least at its level */
+&{/thermal-zones/cpu7-top-thermal} {
+	polling-delay-passive = <200>;
+	cooling-maps {
+		map0 {
+			trip = <&cpu7_top_alert0>;
+			cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+					 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+		map1 {
+			trip = <&cpu7_top_alert1>;
+			cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+					 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu7-middle-thermal} {
+	polling-delay-passive = <200>;
+	cooling-maps {
+		map0 {
+			trip = <&cpu7_middle_alert0>;
+			cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+					 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+		map1 {
+			trip = <&cpu7_middle_alert1>;
+			cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+					 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu7-bottom-thermal} {
+	polling-delay-passive = <200>;
+	cooling-maps {
+		map0 {
+			trip = <&cpu7_bottom_alert0>;
+			cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+					 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+		map1 {
+			trip = <&cpu7_bottom_alert1>;
+			cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+					 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};

@@ -1,0 +1,62 @@
+From: hygiene lane <draft>
+Subject: [PATCH] ASoC: qcom: q6apm: complete the shared memory unmap command
+
+The DSP acknowledges APM_CMD_SHARED_MEM_UNMAP_REGIONS with
+GPR_BASIC_RSP_RESULT, whose payload carries the command opcode. The
+handler stored hdr->opcode (GPR_BASIC_RSP_RESULT) in apm->result.opcode,
+while audioreach_send_cmd_sync() waits for the command opcode, so every
+unmap waited out its full 5 s and returned -ETIMEDOUT although the DSP had
+answered. Removing the sound card unmaps each PCM's buffers, which on the
+OnePlus 10T (SM8475) cost 4 x 5 s:
+
+  11:20:34.685 qcom-apm gprsvc:service:2:1: CMD timeout for [100100d] opcode
+  11:20:39.806 ... 11:20:44.925 ... 11:20:50.046 (same)
+
+The unmap also ignored which mapping it released: the command token was
+the bare graph id and the reply always cleared mem_map_handle, so after a
+position-buffer unmap pos_buf_mem_map_handle stayed set and the next map of
+that buffer was skipped. Tag the token like the map command does and clear
+the matching handle, and report the DSP status instead of 0.
+
+Fixes: the "ASoC: qcom: q6dsp: few fixes and enhancements" series (2026-03, moved the unmap reply into
+apm_callback); look up the exact commit before sending.
+---
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -326,8 +326,9 @@
+ 	struct q6apm *apm = dev_get_drvdata(dev->parent);
+ 	struct audioreach_graph_info *info;
+ 	uint32_t mem_map_handle;
++	uint32_t pos_mask = is_pos_buf ? APM_MMAP_TOKEN_MAP_TYPE_POS_BUF : 0;
+ 	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(sizeof(*cmd),
+-						APM_CMD_SHARED_MEM_UNMAP_REGIONS, graph_id);
++					APM_CMD_SHARED_MEM_UNMAP_REGIONS, (graph_id | pos_mask));
+ 	if (IS_ERR(pkt))
+ 		return PTR_ERR(pkt);
+ 
+@@ -952,14 +953,18 @@
+ 			wake_up(&apm->wait);
+ 			break;
+ 		case APM_CMD_SHARED_MEM_UNMAP_REGIONS:
+-			apm->result.opcode = hdr->opcode;
+-			apm->result.status = 0;
+-			rsp = data->payload;
++			apm->result.opcode = result->opcode;
++			apm->result.status = result->status;
++			graph_id = hdr->token & APM_MMAP_TOKEN_GID_MASK;
++			is_pos_buf = hdr->token & APM_MMAP_TOKEN_MAP_TYPE_POS_BUF;
+ 
+-			info = idr_find(&apm->graph_info_idr, hdr->token);
+-			if (info)
+-				info->mem_map_handle = 0;
+-			else
++			info = idr_find(&apm->graph_info_idr, graph_id);
++			if (info) {
++				if (is_pos_buf)
++					info->pos_buf_mem_map_handle = 0;
++				else
++					info->mem_map_handle = 0;
++			} else
+ 				dev_err(dev, "Error (%d) Processing 0x%08x cmd\n", result->status,
+ 					result->opcode);
+ 

@@ -1,0 +1,45 @@
+/* name: Everforest, mode: dark, accent: #7FBBB3 */
+:root {
+  --bg: #2D353B;
+  --bg-outer: #191D20;
+  --surface: #383F45;
+  --surface-2: #444B51;
+  --surface-3: #3B4248;
+  --card: #333B41;
+  --border: #42494F;
+  --border-2: #4A5156;
+  --track: #42494F;
+  --dot-off: #5B6166;
+  --text: #EDE8DD;
+  --text-dim: #BCBCB8;
+  --text-dim-2: #BFBDB6;
+  --text-dim-3: #BCBCBA;
+  --text-dim-4: #BCBCBA;
+  --text-dim-5: #BBBBB8;
+  --text-label: #D0CDC5;
+  --accent: #7FBBB3;
+  --accent-text: #2D353B;
+  --danger: #EFAAAB;
+  --ok: #ACC488;
+  --tile-from: #4A5156;
+  --tile-to: #383F45;
+  --tile-border: rgba(255, 255, 255, 0.07);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --wallpaper: radial-gradient(120% 55% at 50% 110%, #465D5F 0%, transparent 60%), linear-gradient(var(--bg), var(--bg));
+}

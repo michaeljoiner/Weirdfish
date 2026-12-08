@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# ovaltine-haptics-cal DEVPATH: hand the factory LRA calibration of this phone's vibration motor to the
+# haptics driver (kernel/drafts/haptics, driver v2), as the stock vibrator HAL does at boot.
+# Stock keeps it in the oplusreserve1 partition at 0x47e000: u32 cl_t_lra_us, s16 rc_clk_cal_count
+# (little endian; found by disassembling odm/bin/hw/vendor.qti.hardware.vibrator.service; this phone:
+# 5761 us = 173.6 Hz and 588). Run by udev (82-phone-haptics.rules) when the driver binds. Read only.
+set -eu
+DEV=/sys${1:?devpath}
+PART=/dev/disk/by-partlabel/oplusreserve1
+[ -w "$DEV/lra_cal_cl_t_lra_us" ] || exit 0
+[ -r "$PART" ] || exit 0
+T=$(dd if="$PART" bs=4096 skip=$((0x47e000 / 4096)) count=1 status=none | od -An -t u4 -j 0 -N 4 | tr -d ' ')
+C=$(dd if="$PART" bs=4096 skip=$((0x47e000 / 4096)) count=1 status=none | od -An -t d2 -j 4 -N 2 | tr -d ' ')
+# Plausible values only: within 25% of the nominal 5882 us, a 10-bit count.
+if [ "$T" -ge 4412 ] && [ "$T" -le 7352 ] && [ "$C" -gt 0 ] && [ "$C" -lt 1024 ]; then
+	echo "$C" > "$DEV/lra_cal_rc_clk_cal_count"
+	echo "$T" > "$DEV/lra_cal_cl_t_lra_us"
+	echo "haptics: factory calibration T_LRA $T us, RC_CLK_CAL_COUNT $C"
+else
+	echo "haptics: no factory calibration in oplusreserve1 ($T, $C), keeping the boot calibration"
+fi

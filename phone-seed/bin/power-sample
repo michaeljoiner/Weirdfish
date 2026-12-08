@@ -1,0 +1,38 @@
+#!/bin/sh
+# Measure battery power for N seconds (default 60) and the sleep counters around it.
+#   power-sample [seconds] [label]
+# Unplug USB first (or the number is the charger's, not the phone's): while "status" is Charging
+# the script says so. Samples voltage_now x current_now once per second, prints average, min and
+# max in mW, then CPU idle residency, the qcom_stats counters (root needed for debugfs) and the
+# governor limits. Append the one-line summary to ~/power-log.txt for before/after comparisons.
+# Needs no extra tools; powertop (if installed) gives the per-wakeup view: sudo powertop --time=30.
+N=${1:-60}
+LABEL=${2:-run}
+B=/sys/class/power_supply/qcom-battmgr-bat
+st=$(cat $B/status 2>/dev/null)
+[ "$st" = Charging ] && echo "warning: status is Charging, unplug USB for a real number" >&2
+SUDO=; [ "$(id -u)" = 0 ] || SUDO="sudo -n"
+stats() { for f in aosd cxsd ddr; do printf '%s ' "$f"; $SUDO cat /sys/kernel/debug/qcom_stats/$f 2>/dev/null | tr '\n' ' '; echo; done; }
+idle() { for c in 0 4 7; do for s in /sys/devices/system/cpu/cpu$c/cpuidle/state*; do
+  printf 'cpu%s %s usage=%s time_us=%s\n' $c "$(cat $s/name)" "$(cat $s/usage)" "$(cat $s/time)"; done; done; }
+stats > /tmp/ps.stats0 2>/dev/null; idle > /tmp/ps.idle0
+cap0=$(cat $B/capacity 2>/dev/null)
+i=0; sum=0; min=999999; max=0; cnt=0
+while [ $i -lt "$N" ]; do
+  v=$(cat $B/voltage_now); a=$(cat $B/current_now)
+  a=${a#-}
+  mw=$(( v / 1000 * a / 1000000 ))      # uV/1000 = mV, uA/1000000 -> mV*uA/1e6 = mW
+  sum=$((sum + mw)); cnt=$((cnt + 1))
+  [ $mw -lt $min ] && min=$mw
+  [ $mw -gt $max ] && max=$mw
+  i=$((i + 1)); sleep 1
+done
+echo "== $LABEL: ${N}s, avg $((sum / cnt)) mW, min $min, max $max, status $(cat $B/status), cap $cap0 -> $(cat $B/capacity)%"
+echo "== cpuidle delta (usage, time_us)"
+idle > /tmp/ps.idle1
+paste -d' ' /tmp/ps.idle0 /tmp/ps.idle1 | awk '{split($3,a,"=");split($4,b,"=");split($7,c,"=");split($8,d,"="); printf "%s %s +%d entries, +%d us\n",$1,$2,c[2]-a[2],d[2]-b[2]}'
+echo "== qcom_stats before / after"
+cat /tmp/ps.stats0; echo --; stats
+echo "== limits"
+"$(dirname "$0")/power-profile" status
+echo "$(date +%F-%T) $LABEL ${N}s avg $((sum / cnt)) mW" >> "$HOME/power-log.txt"

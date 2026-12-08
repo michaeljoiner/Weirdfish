@@ -1,0 +1,26 @@
+From: hygiene lane <draft>
+Subject: [PATCH] clk: qcom: gcc-sm8450: parent the eUSB3_0 clkref gate on bi_tcxo
+
+GCC_EUSB3_0_CLKREF_EN gates the CXO reference into the eUSB2 PHY on SM8475
+(the vendor DT gives the PHY "ref_clk" = this gate, "ref_clk_src" = CXO).
+Modeled without a parent its rate reads 0, so phy-snps-eusb2 cannot use it
+as "ref" (qcom_eusb2_ref_clk_init() matches 19.2 or 38.4 MHz). Give it the
+bi_tcxo parent, like tcsrcc-sm8550 does for TCSR_USB2_CLKREF_EN, the same
+gate on SM8550.
+
+Pairs with 0010 (sm8475.dtsi uses it as the PHY reference). With both, the
+eUSB2 PHY owns the gate and clk_keep_unused needs no gcc_eusb3_0_clkref_en.
+---
+--- a/drivers/clk/qcom/gcc-sm8450.c
++++ b/drivers/clk/qcom/gcc-sm8450.c
+@@ -1500,6 +1500,10 @@
+ 		.enable_mask = BIT(0),
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "gcc_eusb3_0_clkref_en",
++			.parent_data = &(const struct clk_parent_data){
++				.fw_name = "bi_tcxo",
++			},
++			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+ 	},

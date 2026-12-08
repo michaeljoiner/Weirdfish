@@ -1,0 +1,61 @@
+#!/usr/bin/python3
+"""Contacts with phone numbers from evolution-data-server (the address books GNOME Contacts edits), as JSON on
+stdout: [{"name": ..., "phones": [{"number": ..., "type": ...}]}]. shell/contacts.mjs runs it once, for the first import
+into the phone's own address book, and when the Phone app's Contacts menu asks (docs/CALLS.md). Read only; no sync. Prints [] when EDS or its
+GObject bindings are missing."""
+import json
+import sys
+
+try:
+    import gi
+    gi.require_version("EDataServer", "1.2")
+    gi.require_version("EBook", "1.2")
+    gi.require_version("EBookContacts", "1.2")
+    from gi.repository import EBook, EBookContacts, EDataServer
+except (ImportError, ValueError):
+    print("[]")
+    sys.exit(0)
+
+MAX = 3000
+TYPES = (("HOME", "home"), ("WORK", "work"), ("CELL", "mobile"), ("FAX", "fax"))
+
+
+def kind(attr):
+    for t, name in TYPES:
+        try:
+            if attr.has_type(t):
+                return name
+        except Exception:
+            pass
+    return ""
+
+
+def main():
+    out = []
+    try:
+        reg = EDataServer.SourceRegistry.new_sync(None)
+        books = [s for s in reg.list_sources(EDataServer.SOURCE_EXTENSION_ADDRESS_BOOK) if s.get_enabled()]
+    except Exception:
+        books = []
+    for src in books:
+        try:
+            client = EBook.BookClient.connect_sync(src, 5, None)
+            ok, contacts = client.get_contacts_sync('(exists "tel")', None)
+        except Exception:
+            continue
+        for c in contacts or []:
+            name = c.get_property("full-name") or c.get_property("file-as") or ""
+            phones = []
+            for a in c.get_attributes(EBookContacts.ContactField.TEL) or []:
+                v = a.get_value() or ""
+                if v.strip():
+                    phones.append({"number": v.strip(), "type": kind(a)})
+            if phones:
+                out.append({"name": name.strip(), "phones": phones})
+            if len(out) >= MAX:
+                break
+    out.sort(key=lambda x: x["name"].lower())
+    print(json.dumps(out))
+
+
+main()

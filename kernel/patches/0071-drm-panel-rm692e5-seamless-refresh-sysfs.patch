@@ -1,0 +1,172 @@
+From: refresh lane (2026-10-18)
+Subject: [PATCH] drm/panel: rm692e5 (OnePlus 10T): seamless refresh switch through sysfs
+
+DRAFT, NOT BUILT. Replaces kernel/drafts/gpu/0002 (the gpu lane's first version): same switch, plus
+a ceiling (the DRM mode's rate, "refresh_max"), a clean error path and the lock/LPM bookkeeping.
+Applies after kernel/patches 0004, 0014 and 0020 (tools/refresh/kcheck.sh: git apply and gcc -fsyntax-only
+with the tree's own flags).
+
+Adds /sys/bus/mipi-dsi/devices/ae94000.dsi.0/refresh (60, 90, 120; read shows the rate now) and
+refresh_max (read only, the rate of the DRM mode in use). A write sends stock's timing switch
+"fe 40; bd 00|06|05; fe 00" in LP mode with no modeset: the panel's own scan rate changes, the DRM
+mode, the 1.1 Gbps link and the DPU stay as they are (stock does the same; qcom,dynamic-mode-switch-type
+"dynamic-resolution-switch-immediate"). Frames and vblank events follow the panel's TE.
+
+Why not a DRM mode switch: every mode change on this driver is a modeset (unprepare, prepare, 0.3 s
+black), clients read the CRTC mode (WebKit's DisplayVBlankMonitorDRM) once when they start, and the DPU
+sets the DSI link from the mode clock, so a 60 Hz mode also halves the link. docs: logs/night/refresh-1018.md.
+
+Test after build (main):
+  P=/sys/bus/mipi-dsi/devices/ae94000.dsi.0; cat $P/refresh $P/refresh_max       # 120 120
+  echo 60 > $P/refresh; python3 /var/tmp/gpu/vbrate.py                            # median ~16.7 ms
+  echo 90 > $P/refresh; echo 120 > $P/refresh; python3 /var/tmp/gpu/vbrate.py     # ~8.3 ms
+  echo 121 > $P/refresh   # EINVAL; with the panel off ENODEV; in AOD EBUSY
+  dmesg | grep -iE "dsi|pp_done|underrun|frame done"                              # nothing new
+Risk: if the DPU's tear check misbehaves with a 60 Hz TE under a 120 Hz mode (pp_done timeouts, a tear
+line) the attribute is unused until userspace writes it, so the default path is unchanged.
+---
+--- a/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
++++ b/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
+@@ -48,11 +48,14 @@
+ 	/*
+ 	 * Refresh switching. drm_panel has no mode argument and no connector pointer, so the
+ 	 * connector handed to get_modes() is kept and its committed CRTC state is read in
+-	 * prepare(). bd is the "fe 40; bd <val>" refresh register, aod_wait_ms the idle-mode
+-	 * settle time (two frames), both set in prepare() under aod_lock.
++	 * prepare(). bd is the "fe 40; bd <val>" refresh register as the panel runs it now,
++	 * bd_mode the one of the DRM mode in use (the fastest rate the link and the DPU are set
++	 * up for), aod_wait_ms the idle-mode settle time (two frames). prepare() sets all three,
++	 * the sysfs "refresh" write changes bd and aod_wait_ms, both under aod_lock.
+ 	 */
+ 	struct drm_connector *connector;
+ 	u8 bd;
++	u8 bd_mode;
+ 	unsigned int aod_wait_ms;
+ };
+ 
+@@ -387,9 +390,117 @@
+ 	return ret ? ret : len;
+ }
+ static DEVICE_ATTR_RW(aod);
++
++/*
++ * Seamless refresh (sysfs "refresh": 60, 90 or 120). Stock switches the panel's own scan rate with
++ * qcom,mdss-dsi-timing-switch-command "fe 40; bd <val>; fe 00", sent in LP mode with no modeset
++ * (qcom,dynamic-mode-switch-type "dynamic-resolution-switch-immediate" in the panel node), and keeps
++ * the 1.1 Gbps link at every rate: the three stock timings share qcom,mdss-dsi-panel-clockrate and
++ * their on-commands differ in the bd byte only.
++ *
++ * The DRM mode is left as it is and is the ceiling ("refresh_max"): the DSI link, the DPU and the
++ * 228 line porch trick above are set up for it, so a write above it is refused. In command mode the
++ * DPU starts every transfer on the panel's TE, so frames and vblank events simply follow the panel's
++ * rate; a transfer (about 7.5 ms at 1.1 Gbps) fits a 60 Hz scan with room to spare, and the write
++ * stays ahead of the scan, so the tear check needs no change. A still screen sends no frames, but
++ * the panel keeps scanning its RAM: at 60 Hz the battery drew 12 to 27 mA less with nothing
++ * drawing (docs/POWER.md). Userspace lowers the rate when the screen is still and raises it on
++ * touch (phone-idled); prepare() (screen on, modeset) goes back to the DRM mode's rate. Refused in
++ * AOD (the idle mode has its own timing) and while the panel is off.
++ *
++ * The page select (fe 40 ... fe 00) must not interleave with a brightness write (0x51 on page 0),
++ * so the backlight's update_lock is held around it (the backlight core takes it around
++ * update_status, and nothing here takes aod_lock under it: no lock order problem).
++ */
++static u8 oneplus_boe_rm692e5_hz_to_bd(unsigned int hz)
++{
++	return hz <= 65 ? 0x00 : hz <= 95 ? 0x06 : 0x05;
++}
++
++static unsigned int oneplus_boe_rm692e5_bd_to_hz(u8 bd)
++{
++	return bd == 0x00 ? 60 : bd == 0x06 ? 90 : 120;
++}
++
++static int oneplus_boe_rm692e5_set_refresh(struct oneplus_boe_rm692e5 *ctx, u8 bd)
++{
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++	struct backlight_device *bl = ctx->panel.backlight;
++	const u8 page0[] = { 0xfe, 0x00 };
++	unsigned long flags = ctx->dsi->mode_flags;
++
++	if (bl)
++		mutex_lock(&bl->update_lock);
++	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;	/* stock: dsi_lp_mode */
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x40);
++	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, (const u8[]){ 0xbd, bd }, 2);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
++	if (dsi_ctx.accum_err)	/* do not leave the panel on page 0x40 */
++		mipi_dsi_dcs_write_buffer(ctx->dsi, page0, sizeof(page0));
++	ctx->dsi->mode_flags = (ctx->dsi->mode_flags & ~MIPI_DSI_MODE_LPM) |
++			       (flags & MIPI_DSI_MODE_LPM);
++	if (bl)
++		mutex_unlock(&bl->update_lock);
++
++	return dsi_ctx.accum_err;
++}
+ 
++static ssize_t refresh_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct oneplus_boe_rm692e5 *ctx = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", oneplus_boe_rm692e5_bd_to_hz(READ_ONCE(ctx->bd)));
++}
++
++static ssize_t refresh_store(struct device *dev, struct device_attribute *attr,
++			     const char *buf, size_t len)
++{
++	struct oneplus_boe_rm692e5 *ctx = dev_get_drvdata(dev);
++	unsigned int hz;
++	u8 bd;
++	int ret;
++
++	ret = kstrtouint(buf, 10, &hz);
++	if (ret)
++		return ret;
++	if (hz != 60 && hz != 90 && hz != 120)
++		return -EINVAL;
++	bd = oneplus_boe_rm692e5_hz_to_bd(hz);
++
++	mutex_lock(&ctx->aod_lock);
++	if (!ctx->prepared) {
++		ret = -ENODEV;		/* panel off: prepare() sets the mode's rate */
++	} else if (ctx->aod) {
++		ret = -EBUSY;
++	} else if (hz > oneplus_boe_rm692e5_bd_to_hz(ctx->bd_mode)) {
++		ret = -EINVAL;		/* above the DRM mode: the link is not set up for it */
++	} else if (bd != ctx->bd) {
++		ret = oneplus_boe_rm692e5_set_refresh(ctx, bd);
++		if (!ret) {
++			WRITE_ONCE(ctx->bd, bd);
++			/* AOD entry waits two frames of the current rate (pick_refresh()) */
++			ctx->aod_wait_ms = hz == 60 ? 34 : hz == 90 ? 23 : 17;
++			dev_dbg(dev, "refresh %u Hz, bd %02x\n", hz, bd);
++		}
++	}
++	mutex_unlock(&ctx->aod_lock);
++
++	return ret ? ret : len;
++}
++static DEVICE_ATTR_RW(refresh);
++
++static ssize_t refresh_max_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct oneplus_boe_rm692e5 *ctx = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", oneplus_boe_rm692e5_bd_to_hz(READ_ONCE(ctx->bd_mode)));
++}
++static DEVICE_ATTR_RO(refresh_max);
++
+ static struct attribute *oneplus_boe_rm692e5_attrs[] = {
+ 	&dev_attr_aod.attr,
++	&dev_attr_refresh.attr,
++	&dev_attr_refresh_max.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(oneplus_boe_rm692e5);
+@@ -418,6 +529,7 @@
+ 		ctx->bd = 0x05;
+ 		ctx->aod_wait_ms = 17;
+ 	}
++	ctx->bd_mode = ctx->bd;
+ 	dev_dbg(&ctx->dsi->dev, "refresh %d Hz, bd %02x\n", fps, ctx->bd);
+ }
+ 

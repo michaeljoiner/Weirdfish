@@ -1,0 +1,152 @@
+From 65874856c108b35f6daaf23517b0a20ae67f7785 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 17:50:01 -0700
+Subject: [PATCH 2/9] power: supply: qcom_battmgr: cache SM8350 property
+ answers for one second
+
+On the SM8350-style firmware every power_supply property read is its own
+synchronous round trip to the DSP, 5 to 40 ms each, serialized by the
+driver's lock. One change event already costs a burst: the power_supply
+core reads every property for the uevent, then udev, upowerd and other
+readers ask again for the same values within milliseconds. Measured on a
+OnePlus 10T (SM8475) with the screen on: about 200 property requests a
+minute, a third of them from uevent processing and udev.
+
+Keep each answer for one second and drop all of them whenever the
+firmware sends a notification or the service restarts, so a reader never
+sees a value older than the last change the firmware told us about, and
+never older than a second. The SC8280XP-style firmware reads its status
+in bulk and is not changed.
+
+Closes the property cache request (issue #178).
+---
+ drivers/power/supply/qcom_battmgr.c | 59 ++++++++++++++++++++++++++++-
+ 1 file changed, 57 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 695e6ab..e8831c6 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -105,6 +105,16 @@ enum qcom_battmgr_variant {
+ #define CHARGE_CTRL_END_THR_MAX		100
+ #define CHARGE_CTRL_DELTA_SOC		5
+ 
++/*
++ * The SM8350-style firmware answers one property per request, and every
++ * request is a synchronous round trip to the DSP (5 to 40 ms, serialized
++ * by @lock). A change event makes the power_supply core, udev and
++ * userspace daemons read the same properties within a few milliseconds of
++ * each other, so keep each answer for a short while; any notification from
++ * the firmware drops the cache.
++ */
++#define BATTMGR_PROP_CACHE_MS		1000
++
+ struct qcom_battmgr_enable_request {
+ 	struct pmic_glink_hdr hdr;
+ 	__le32 battery_id;
+@@ -334,6 +344,10 @@ struct qcom_battmgr {
+ 
+ 	struct work_struct enable_work;
+ 
++	/* jiffies of the last answer per power_supply property, 0 = none */
++	unsigned long bat_prop_at[POWER_SUPPLY_PROP_MODEL_NAME + 1];
++	unsigned long usb_prop_at[POWER_SUPPLY_PROP_USB_TYPE + 1];
++
+ 	/*
+ 	 * @lock is used to prevent concurrent power supply requests to the
+ 	 * firmware, as it then stops responding.
+@@ -376,6 +390,37 @@ static int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcod
+ 	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+ }
+ 
++/*
++ * Ask the firmware for one SM8350-style property unless the answer to the
++ * same question is younger than BATTMGR_PROP_CACHE_MS. Called with @lock.
++ */
++static int qcom_battmgr_request_property_cached(struct qcom_battmgr *battmgr,
++						unsigned long *at, int opcode,
++						int property)
++{
++	unsigned long stamp = READ_ONCE(*at);
++	int ret;
++
++	if (stamp && time_before(jiffies, stamp + msecs_to_jiffies(BATTMGR_PROP_CACHE_MS)))
++		return 0;
++
++	ret = qcom_battmgr_request_property(battmgr, opcode, property, 0);
++	if (!ret)
++		WRITE_ONCE(*at, jiffies ?: 1);
++
++	return ret;
++}
++
++static void qcom_battmgr_prop_cache_drop(struct qcom_battmgr *battmgr)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(battmgr->bat_prop_at); i++)
++		WRITE_ONCE(battmgr->bat_prop_at[i], 0);
++	for (i = 0; i < ARRAY_SIZE(battmgr->usb_prop_at); i++)
++		WRITE_ONCE(battmgr->usb_prop_at[i], 0);
++}
++
+ static int qcom_battmgr_update_status(struct qcom_battmgr *battmgr)
+ {
+ 	struct qcom_battmgr_update_request request = {
+@@ -458,13 +503,15 @@ static int qcom_battmgr_bat_sm8350_update(struct qcom_battmgr *battmgr,
+ 	unsigned int prop;
+ 	int ret;
+ 
++	BUILD_BUG_ON(ARRAY_SIZE(sm8350_bat_prop_map) > ARRAY_SIZE(battmgr->bat_prop_at));
+ 	if (psp >= ARRAY_SIZE(sm8350_bat_prop_map))
+ 		return -EINVAL;
+ 
+ 	prop = sm8350_bat_prop_map[psp];
+ 
+ 	mutex_lock(&battmgr->lock);
+-	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, prop, 0);
++	ret = qcom_battmgr_request_property_cached(battmgr, &battmgr->bat_prop_at[psp],
++						   BATTMGR_BAT_PROPERTY_GET, prop);
+ 	mutex_unlock(&battmgr->lock);
+ 
+ 	return ret;
+@@ -984,13 +1031,15 @@ static int qcom_battmgr_usb_sm8350_update(struct qcom_battmgr *battmgr,
+ 	unsigned int prop;
+ 	int ret;
+ 
++	BUILD_BUG_ON(ARRAY_SIZE(sm8350_usb_prop_map) > ARRAY_SIZE(battmgr->usb_prop_at));
+ 	if (psp >= ARRAY_SIZE(sm8350_usb_prop_map))
+ 		return -EINVAL;
+ 
+ 	prop = sm8350_usb_prop_map[psp];
+ 
+ 	mutex_lock(&battmgr->lock);
+-	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET, prop, 0);
++	ret = qcom_battmgr_request_property_cached(battmgr, &battmgr->usb_prop_at[psp],
++						   BATTMGR_USB_PROPERTY_GET, prop);
+ 	mutex_unlock(&battmgr->lock);
+ 
+ 	return ret;
+@@ -1202,6 +1251,10 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
+ 
+ 	notification = le32_to_cpu(msg->notification);
+ 	notification &= 0xff;
++
++	/* something changed: the next reads go to the firmware */
++	qcom_battmgr_prop_cache_drop(battmgr);
++
+ 	switch (notification) {
+ 	case NOTIF_BAT_INFO:
+ 		battmgr->info.valid = false;
+@@ -1603,6 +1656,8 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
+ {
+ 	struct qcom_battmgr *battmgr = priv;
+ 
++	qcom_battmgr_prop_cache_drop(battmgr);
++
+ 	if (state == SERVREG_SERVICE_STATE_UP) {
+ 		battmgr->service_up = true;
+ 		schedule_work(&battmgr->enable_work);
+-- 
+2.50.1 (Apple Git-155)
+

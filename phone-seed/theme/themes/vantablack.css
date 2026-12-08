@@ -1,0 +1,45 @@
+/* name: Vantablack, mode: dark, accent: #8D8D8D */
+:root {
+  --bg: #000000;
+  --bg-outer: #000000;
+  --surface: #0D0D0D;
+  --surface-2: #1C1C1C;
+  --surface-3: #111111;
+  --card: #080808;
+  --border: #1A1A1A;
+  --border-2: #242424;
+  --track: #1A1A1A;
+  --dot-off: #383838;
+  --text: #FFFFFF;
+  --text-dim: #9E9E9E;
+  --text-dim-2: #C2C2C2;
+  --text-dim-3: #949494;
+  --text-dim-4: #949494;
+  --text-dim-5: #999999;
+  --text-label: #D9D9D9;
+  --accent: #8D8D8D;
+  --accent-text: #000000;
+  --danger: #A4A4A4;
+  --ok: #B6B6B6;
+  --tile-from: #242424;
+  --tile-to: #0D0D0D;
+  --tile-border: rgba(255, 255, 255, 0.07);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --wallpaper: radial-gradient(120% 55% at 50% 110%, #2A2A2A 0%, transparent 60%), linear-gradient(var(--bg), var(--bg));
+}

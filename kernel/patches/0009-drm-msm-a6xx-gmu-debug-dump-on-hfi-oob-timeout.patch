@@ -1,0 +1,225 @@
+From: draft
+Subject: [PATCH] drm/msm/a6xx: dump GMU, RSC and HFI state when the GMU stops answering
+
+Diagnostics only. Prints GMU interrupt/fence/RSC/TCS registers, the GPUCC GX and CX GDSC state,
+HFI queue indices and the tail of the GMU log on the first HFI response or OOB timeout, then polls
+for the late response for up to 8 s and reports how late it arrived. Also logs every HFI message
+that took more than 20 ms to be answered.
+---
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+@@ -235,6 +235,7 @@
+ int a6xx_hfi_set_freq(struct a6xx_gmu *gmu, u32 perf_index, u32 bw_index);
+ 
+ bool a6xx_gmu_gx_is_on(struct adreno_gpu *adreno_gpu);
++void a6xx_gmu_dump_debug(struct a6xx_gmu *gmu, const char *why);
+ bool a7xx_gmu_gx_is_on(struct adreno_gpu *adreno_gpu);
+ bool a8xx_gmu_gx_is_on(struct adreno_gpu *adreno_gpu);
+ bool a6xx_gmu_sptprac_is_on(struct a6xx_gmu *gmu);
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -3,6 +3,8 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/io.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/interconnect.h>
+ #include <linux/of_platform.h>
+@@ -390,6 +392,134 @@
+ };
+ 
+ /* Trigger a OOB (out of band) request to the GMU */
++/*
++ * Debug aid for the A730 GMU stall (HFI response late, OOB timeout, then
++ * hangcheck and the GMU watchdog). Dumps enough state to tell a slow GMU
++ * from a dead one and to see what it was doing. Only the first few calls
++ * print. Not meant for upstream.
++ */
++#define GMU_DIAG_REG(g, r) \
++	DRM_DEV_ERROR((g)->dev, "GMU DIAG   %-40s = 0x%08x\n", #r, gmu_read((g), (r)))
++#define GMU_DIAG_RSCC(g, r) \
++	DRM_DEV_ERROR((g)->dev, "GMU DIAG   rscc %-35s = 0x%08x\n", #r, gmu_read_rscc((g), (r)))
++
++static void a6xx_gmu_dump_log_tail(struct a6xx_gmu *gmu)
++{
++	const u32 *log = gmu->log.virt;
++	u32 dwords = gmu->log.size / 4, last = 0, start, i;
++
++	if (!log)
++		return;
++
++	for (i = dwords; i > 0; i--) {
++		if (log[i - 1]) {
++			last = i;
++			break;
++		}
++	}
++
++	DRM_DEV_ERROR(gmu->dev, "GMU DIAG   log: %zu bytes, last nonzero dword %u, GENERAL_9 (wptr?) = 0x%08x\n",
++		gmu->log.size, last, gmu_read(gmu, REG_A7XX_GMU_GENERAL_9));
++
++	/* The tail of what the firmware wrote last; most entries are text */
++	start = last > 256 ? last - 256 : 0;
++	print_hex_dump(KERN_ERR, "gmu-log: ", DUMP_PREFIX_OFFSET, 16, 4,
++		       &log[start], (last - start) * 4, true);
++}
++
++void a6xx_gmu_dump_debug(struct a6xx_gmu *gmu, const char *why)
++{
++	static atomic_t count = ATOMIC_INIT(0);
++	void __iomem *gpucc;
++	ktime_t t0;
++	u32 val;
++	int i, ret;
++
++	if (atomic_inc_return(&count) > 6)
++		return;
++
++	DRM_DEV_ERROR(gmu->dev, "GMU DIAG ---- %s (dump %d) ----\n", why, atomic_read(&count));
++
++	GMU_DIAG_REG(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO);
++	GMU_DIAG_REG(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK);
++	GMU_DIAG_REG(gmu, REG_A6XX_GMU_HOST2GMU_INTR_RAW_INFO);
++	GMU_DIAG_REG(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_STATUS);
++	GMU_DIAG_REG(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_MASK);
++	GMU_DIAG_REG(gmu, REG_A6XX_GMU_AHB_FENCE_STATUS);
++	GMU_DIAG_REG(gmu, REG_A6XX_GMU_AO_AHB_FENCE_CTRL);
++	GMU_DIAG_REG(gmu, REG_A6XX_GMU_CM3_FW_INIT_RESULT);
++	GMU_DIAG_REG(gmu, REG_A6XX_GMU_HFI_CTRL_STATUS);
++	GMU_DIAG_REG(gmu, REG_A6XX_GMU_GENERAL_0);
++	GMU_DIAG_REG(gmu, REG_A6XX_GMU_GENERAL_1);
++	GMU_DIAG_REG(gmu, REG_A6XX_GMU_GENERAL_6);
++	GMU_DIAG_REG(gmu, REG_A6XX_GMU_SPTPRAC_PWR_CLK_STATUS);
++	GMU_DIAG_REG(gmu, REG_A6XX_GMU_GMU_PWR_COL_KEEPALIVE);
++	GMU_DIAG_REG(gmu, REG_A6XX_GMU_RSCC_CONTROL_REQ);
++	GMU_DIAG_REG(gmu, REG_A6XX_GMU_RSCC_CONTROL_ACK);
++	GMU_DIAG_REG(gmu, REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS);
++	GMU_DIAG_REG(gmu, REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS2);
++
++	/* RSC: a TCS status with bit 0 clear still has a vote in flight */
++	GMU_DIAG_RSCC(gmu, REG_A6XX_GPU_RSCC_RSC_STATUS0_DRV0);
++	GMU_DIAG_RSCC(gmu, REG_A6XX_RSCC_SEQ_BUSY_DRV0);
++	GMU_DIAG_RSCC(gmu, REG_A6XX_RSCC_TCS0_DRV0_STATUS);
++	GMU_DIAG_RSCC(gmu, REG_A6XX_RSCC_TCS1_DRV0_STATUS);
++	GMU_DIAG_RSCC(gmu, REG_A6XX_RSCC_TCS2_DRV0_STATUS);
++	GMU_DIAG_RSCC(gmu, REG_A6XX_RSCC_TCS3_DRV0_STATUS);
++	GMU_DIAG_RSCC(gmu, REG_A7XX_RSCC_TCS4_DRV0_STATUS);
++	GMU_DIAG_RSCC(gmu, REG_A7XX_RSCC_TCS5_DRV0_STATUS);
++	GMU_DIAG_RSCC(gmu, REG_A7XX_RSCC_TCS6_DRV0_STATUS);
++	GMU_DIAG_RSCC(gmu, REG_A7XX_RSCC_TCS7_DRV0_STATUS);
++	GMU_DIAG_RSCC(gmu, REG_A7XX_RSCC_TCS8_DRV0_STATUS);
++	GMU_DIAG_RSCC(gmu, REG_A7XX_RSCC_TCS9_DRV0_STATUS);
++
++	/*
++	 * GPU CC GDSC status, SM8450/SM8475 offsets (gpucc-sm8450.c):
++	 * GX 0x905c, CX 0x9108 from 0x03d90000. Bit 31 is PWR_ON, bit 0 SW_COLLAPSE.
++	 */
++	gpucc = ioremap(0x03d99000, 0x200);
++	if (gpucc) {
++		DRM_DEV_ERROR(gmu->dev, "GMU DIAG   gpucc GX_GDSCR = 0x%08x CX_GDSCR = 0x%08x\n",
++			readl(gpucc + 0x05c), readl(gpucc + 0x108));
++		iounmap(gpucc);
++	}
++
++	for (i = 0; i < HFI_MAX_QUEUES; i++) {
++		struct a6xx_hfi_queue *q = &gmu->queues[i];
++		int h;
++
++		if (!q->header)
++			continue;
++		DRM_DEV_ERROR(gmu->dev, "GMU DIAG   hfi queue %d: rd %u wr %u status %u dropped %u rx_req %u tx_req %u\n",
++			i, q->header->read_index, q->header->write_index, q->header->status,
++			q->header->dropped, q->header->rx_request, q->header->tx_request);
++		for (h = 0; h < HFI_HISTORY_SZ; h++)
++			if (q->history[h] != -1)
++				DRM_DEV_ERROR(gmu->dev, "GMU DIAG     hist[%d] = %d\n", h, q->history[h]);
++	}
++
++	a6xx_gmu_dump_log_tail(gmu);
++
++	/*
++	 * Slow or dead? Keep polling for the missing response for a while and
++	 * report how late it was. Leaves the message pending, the HFI code
++	 * copes with a stale response afterwards.
++	 */
++	t0 = ktime_get();
++	ret = -ETIMEDOUT;
++	for (i = 0; i < 400; i++) {
++		val = gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO);
++		if (val & A6XX_GMU_GMU2HOST_INTR_INFO_MSGQ) {
++			ret = 0;
++			break;
++		}
++		msleep(20);
++	}
++	DRM_DEV_ERROR(gmu->dev, "GMU DIAG   extra poll: %s after %lld ms (INTR_INFO 0x%x)\n",
++		ret ? "no response" : "response arrived", ktime_to_ms(ktime_sub(ktime_get(), t0)),
++		gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO));
++}
++
+ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
+ {
+ 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
+@@ -442,11 +572,13 @@
+ 		wait_for_completion(&a6xx_gpu->base.fault_coredump_done);
+ 	} while (true);
+ 
+-	if (ret)
++	if (ret) {
+ 		DRM_DEV_ERROR(gmu->dev,
+ 			"Timeout waiting for GMU OOB set %s: 0x%x\n",
+ 				a6xx_gmu_oob_bits[state].name,
+ 				gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO));
++		a6xx_gmu_dump_debug(gmu, "OOB set timeout");
++	}
+ 
+ 	/* Clear the acknowledge interrupt */
+ 	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, 1 << ack);
+--- a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+@@ -3,7 +3,9 @@
+ 
+ #include <linux/completion.h>
+ #include <linux/circ_buf.h>
++#include <linux/delay.h>
+ #include <linux/list.h>
++#include <linux/module.h>
+ 
+ #include <soc/qcom/cmd-db.h>
+ #include <soc/qcom/tcs.h>
+@@ -136,6 +138,7 @@
+ 		DRM_DEV_ERROR(gmu->dev,
+ 			"Message %s id %d timed out waiting for response\n",
+ 			a6xx_hfi_msg_id[id], seqnum);
++		a6xx_gmu_dump_debug(gmu, a6xx_hfi_msg_id[id]);
+ 		return -ETIMEDOUT;
+ 	}
+ 
+@@ -215,6 +218,8 @@
+ 	struct a6xx_hfi_queue *queue = &gmu->queues[HFI_COMMAND_QUEUE];
+ 	int ret, dwords = size >> 2;
+ 	u32 seqnum;
++	ktime_t t0 = ktime_get();
++	s64 ms;
+ 
+ 	seqnum = atomic_inc_return(&queue->seqnum) % 0xfff;
+ 
+@@ -229,7 +234,15 @@
+ 		return ret;
+ 	}
+ 
+-	return a6xx_hfi_wait_for_ack(gmu, id, seqnum, payload, payload_size);
++	ret = a6xx_hfi_wait_for_ack(gmu, id, seqnum, payload, payload_size);
++
++	/* How long does the GMU take to answer? Anything over 20 ms is unusual. */
++	ms = ktime_to_ms(ktime_sub(ktime_get(), t0));
++	if (ms > 20)
++		DRM_DEV_INFO(gmu->dev, "HFI %s id %d answered after %lld ms (ret %d)\n",
++			a6xx_hfi_msg_id[id], seqnum, ms, ret);
++
++	return ret;
+ }
+ 
+ static int a6xx_hfi_send_gmu_init(struct a6xx_gmu *gmu, int boot_state)

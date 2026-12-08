@@ -1,0 +1,215 @@
+diff --git a/src/libssc-cli.c b/src/libssc-cli.c
+index 5560862..4eb4310 100644
+--- a/src/libssc-cli.c
++++ b/src/libssc-cli.c
+@@ -164,12 +164,14 @@ int main(int argc, char *argv[])
+ 	gboolean print_version = FALSE;
+ 	gboolean debug = FALSE;
+ 	gchar *sensor_str = "";
++	gdouble rate = 0.0;
+ 	gint64 timeout = DEFAULT_ENABLE_SECONDS;
+ 	const GOptionEntry options[] = {
+ 		{ "version", 0, 0, G_OPTION_ARG_NONE, &print_version, "Print version information and exit.", NULL },
+ 		{ "debug", 'v', 0, G_OPTION_ARG_NONE, &debug, "Enable debug logs.", NULL },
+ 		{ "sensor", 0, 0, G_OPTION_ARG_STRING, &sensor_str, "Enable a sensor. Supported sensors: 'proximity', 'light', 'accelerometer', 'magnetometer', 'compass'", NULL },
+ 		{ "timeout", 0, 0, G_OPTION_ARG_INT64, &timeout, "Number of seconds before this will timeout [default 10]", NULL },
++		{ "rate", 0, 0, G_OPTION_ARG_DOUBLE, &rate, "Sample rate in Hz for continuous sensors [default: the sensor's first advertised rate]", NULL },
+ 		{ NULL, 0, 0, G_OPTION_ARG_NONE, NULL, NULL, NULL }
+ 	};
+ 
+@@ -239,6 +241,8 @@ int main(int argc, char *argv[])
+ 			  	  "measurement",
+ 			  	  G_CALLBACK (accelerometer_measurement),
+ 			  	  NULL);
++		if (rate > 0.0)
++			g_object_set (accelerometer, SSC_SENSOR_REQUESTED_SAMPLE_RATE, (gfloat) rate, NULL);
+ 		if (!ssc_sensor_accelerometer_open_sync (accelerometer, NULL, &err)) {
+ 			g_printf ("Unable to open accelerometer sensor: %s\n", err ? err->message : "UNKNOWN");
+ 			return OPEN_FAIL_EXIT_CODE;
+@@ -254,6 +258,8 @@ int main(int argc, char *argv[])
+ 			  	  "measurement",
+ 			  	  G_CALLBACK (magnetometer_measurement),
+ 			  	  NULL);
++		if (rate > 0.0)
++			g_object_set (magnetometer, SSC_SENSOR_REQUESTED_SAMPLE_RATE, (gfloat) rate, NULL);
+ 		if (!ssc_sensor_magnetometer_open_sync (magnetometer, NULL, &err)) {
+ 			g_printf ("Unable to open magnetometer sensor: %s\n", err ? err->message : "UNKNOWN");
+ 			return OPEN_FAIL_EXIT_CODE;
+@@ -269,6 +275,8 @@ int main(int argc, char *argv[])
+ 			  	  "measurement",
+ 			  	  G_CALLBACK (compass_measurement),
+ 			  	  NULL);
++		if (rate > 0.0)
++			g_object_set (compass, SSC_SENSOR_REQUESTED_SAMPLE_RATE, (gfloat) rate, NULL);
+ 		if (!ssc_sensor_compass_open_sync (compass, NULL, &err)) {
+ 			g_printf ("Unable to open compass sensor: %s\n", err ? err->message : "UNKNOWN");
+ 			return OPEN_FAIL_EXIT_CODE;
+@@ -284,6 +292,8 @@ int main(int argc, char *argv[])
+ 			  	  "measurement",
+ 			  	  G_CALLBACK (gyroscope_measurement),
+ 			  	  NULL);
++		if (rate > 0.0)
++			g_object_set (gyroscope, SSC_SENSOR_REQUESTED_SAMPLE_RATE, (gfloat) rate, NULL);
+ 		if (!ssc_sensor_gyroscope_open_sync (gyroscope, NULL, &err)) {
+ 			g_printf ("Unable to open gyroscope sensor: %s\n", err ? err->message : "UNKNOWN");
+ 			return OPEN_FAIL_EXIT_CODE;
+diff --git a/src/libssc-sensor.c b/src/libssc-sensor.c
+index 5947dba..bacdba3 100644
+--- a/src/libssc-sensor.c
++++ b/src/libssc-sensor.c
+@@ -37,6 +37,9 @@ enum {
+ 	PROP_CLIENT = 9,
+ 	PROP_FILE = 10,
+ 	PROP_MOUNT_MATRIX = 11,
++	PROP_REQUESTED_SAMPLE_RATE = 12,
++	PROP_MIN_SAMPLE_RATE = 13,
++	PROP_MAX_SAMPLE_RATE = 14,
+ 	N_PROPERTIES
+ };
+ static GParamSpec *properties[N_PROPERTIES];
+@@ -55,6 +58,9 @@ typedef struct _SSCSensorPrivate {
+ 	guint stream_type;
+ 	gboolean available;
+ 	gfloat sample_rate;
++	gfloat min_sample_rate;
++	gfloat max_sample_rate;
++	gfloat requested_sample_rate;
+ 	gfloat mount_matrix[3][3];
+ 
+ 	SSCClient *client;
+@@ -222,6 +228,22 @@ sensor_open (SSCSensor *self, GCancellable *cancellable, GAsyncReadyCallback cal
+ 		}
+ 
+ 		msg.sample_rate = priv->sample_rate;
++		/*
++		 * A client may ask for its own rate (requested-sample-rate), for
++		 * example a slow one for screen orientation or a fast one for a
++		 * game. At most the top advertised rate; below the lowest one is
++		 * fine (the 10T accelerometer advertises 25 Hz up and runs at 5 Hz).
++		 */
++		if (priv->requested_sample_rate > 0.0) {
++			msg.sample_rate = priv->requested_sample_rate;
++			if (msg.sample_rate < 1.0)
++				msg.sample_rate = 1.0;
++			if (priv->max_sample_rate > 0.0 && msg.sample_rate > priv->max_sample_rate)
++				msg.sample_rate = priv->max_sample_rate;
++			g_info ("Sample rate %f Hz requested, asking for %f Hz (sensor %f to %f Hz)",
++				priv->requested_sample_rate, msg.sample_rate,
++				priv->min_sample_rate, priv->max_sample_rate);
++		}
+ 		buf = g_array_new (FALSE, FALSE, 1);
+ 		g_array_set_size (buf, ssc_enable_config_request__get_packed_size (&msg));
+ 		ssc_enable_config_request__pack (&msg, (unsigned char*) buf->data);
+@@ -391,13 +413,23 @@ report_received (SSCClient *self, guint32 msg_id, guint64 uid_high, guint64 uid_
+ 						priv->available = attr_msg->attr[i]->value_array->v[0]->b;
+ 					break;
+ 				case SSC_ATTRIBUTE_SAMPLE_RATE:
+-					/* Only a single sample rate is supported for now. */
++					/*
++					 * The default rate stays the first one advertised; the
++					 * range bounds requested-sample-rate.
++					 */
+ 					for (gsize j = 0; j < attr_msg->attr[i]->value_array->n_v; j++) {
+-						if (attr_msg->attr[i]->value_array->v[j]->has_f
+-						 && attr_msg->attr[i]->value_array->v[j]->f > 0) {
+-							priv->sample_rate = attr_msg->attr[i]->value_array->v[j]->f;
+-							break;
+-						}
++						gfloat f;
++
++						if (!attr_msg->attr[i]->value_array->v[j]->has_f
++						 || attr_msg->attr[i]->value_array->v[j]->f <= 0)
++							continue;
++						f = attr_msg->attr[i]->value_array->v[j]->f;
++						if (priv->sample_rate <= 0.0)
++							priv->sample_rate = f;
++						if (priv->min_sample_rate <= 0.0 || f < priv->min_sample_rate)
++							priv->min_sample_rate = f;
++						if (f > priv->max_sample_rate)
++							priv->max_sample_rate = f;
+ 					}
+ 					break;
+ 				case SSC_ATTRIBUTE_STREAM_TYPE:
+@@ -764,6 +796,9 @@ sensor_set_property (GObject *object, guint prop_id, const GValue *value, GParam
+ 		case PROP_CLIENT:
+ 			priv->client = g_value_dup_object (value);
+ 			break;
++		case PROP_REQUESTED_SAMPLE_RATE:
++			priv->requested_sample_rate = g_value_get_float (value);
++			break;
+ 		default:
+ 			G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+ 			break;
+@@ -801,6 +836,15 @@ sensor_get_property (GObject *object, guint prop_id, GValue *value, GParamSpec *
+ 		case PROP_SAMPLE_RATE:
+ 			g_value_set_float (value, priv->sample_rate);
+ 			break;
++		case PROP_REQUESTED_SAMPLE_RATE:
++			g_value_set_float (value, priv->requested_sample_rate);
++			break;
++		case PROP_MIN_SAMPLE_RATE:
++			g_value_set_float (value, priv->min_sample_rate);
++			break;
++		case PROP_MAX_SAMPLE_RATE:
++			g_value_set_float (value, priv->max_sample_rate);
++			break;
+ 		case PROP_MOUNT_MATRIX:
+ 			g_value_set_pointer (value, priv->mount_matrix);
+ 			break;
+@@ -909,13 +953,37 @@ ssc_sensor_class_init (SSCSensorClass *klass)
+ 	g_object_class_install_property (object_class, PROP_AVAILABLE, properties[PROP_AVAILABLE]);
+ 
+ 	properties[PROP_SAMPLE_RATE] =
+-		g_param_spec_string (SSC_SENSOR_SAMPLE_RATE,
+-				     "Sample rate",
+-				     "The sample rate in Hz supported by the sensor.",
+-				     NULL,
+-				     G_PARAM_READABLE);
++		g_param_spec_float (SSC_SENSOR_SAMPLE_RATE,
++				    "Sample rate",
++				    "The default sample rate in Hz (the first one the sensor advertises).",
++				    0.0, G_MAXFLOAT, 0.0,
++				    G_PARAM_READABLE);
+ 	g_object_class_install_property (object_class, PROP_SAMPLE_RATE, properties[PROP_SAMPLE_RATE]);
+ 
++	properties[PROP_REQUESTED_SAMPLE_RATE] =
++		g_param_spec_float (SSC_SENSOR_REQUESTED_SAMPLE_RATE,
++				    "Requested sample rate",
++				    "The sample rate in Hz this client wants, 0 for the default. Applied on the next open.",
++				    0.0, G_MAXFLOAT, 0.0,
++				    G_PARAM_READWRITE);
++	g_object_class_install_property (object_class, PROP_REQUESTED_SAMPLE_RATE, properties[PROP_REQUESTED_SAMPLE_RATE]);
++
++	properties[PROP_MIN_SAMPLE_RATE] =
++		g_param_spec_float (SSC_SENSOR_MIN_SAMPLE_RATE,
++				    "Minimum sample rate",
++				    "The lowest sample rate in Hz the sensor advertises.",
++				    0.0, G_MAXFLOAT, 0.0,
++				    G_PARAM_READABLE);
++	g_object_class_install_property (object_class, PROP_MIN_SAMPLE_RATE, properties[PROP_MIN_SAMPLE_RATE]);
++
++	properties[PROP_MAX_SAMPLE_RATE] =
++		g_param_spec_float (SSC_SENSOR_MAX_SAMPLE_RATE,
++				    "Maximum sample rate",
++				    "The highest sample rate in Hz the sensor advertises.",
++				    0.0, G_MAXFLOAT, 0.0,
++				    G_PARAM_READABLE);
++	g_object_class_install_property (object_class, PROP_MAX_SAMPLE_RATE, properties[PROP_MAX_SAMPLE_RATE]);
++
+ 	properties[PROP_MOUNT_MATRIX] =
+ 		g_param_spec_pointer (SSC_SENSOR_MOUNT_MATRIX,
+ 			      "Mount matrix",
+diff --git a/src/libssc-sensor.h b/src/libssc-sensor.h
+index 698be9c..7436d74 100644
+--- a/src/libssc-sensor.h
++++ b/src/libssc-sensor.h
+@@ -47,6 +47,9 @@ GQuark ssc_sensor_error_quark(void);
+ #define SSC_SENSOR_STREAM_TYPE "stream-type"
+ #define SSC_SENSOR_AVAILABLE "available"
+ #define SSC_SENSOR_SAMPLE_RATE "sample-rate"
++#define SSC_SENSOR_REQUESTED_SAMPLE_RATE "requested-sample-rate"
++#define SSC_SENSOR_MIN_SAMPLE_RATE "min-sample-rate"
++#define SSC_SENSOR_MAX_SAMPLE_RATE "max-sample-rate"
+ #define SSC_SENSOR_CLIENT "client"
+ #define SSC_SENSOR_MOUNT_MATRIX "mount-matrix"
+ 

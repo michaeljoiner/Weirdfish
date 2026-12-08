@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * OnePlus 10T (ovaltine) front camera: Samsung S5K3P9 (Sunny module, 16 MP),
+ * stock cam-sensor2. DRAFT, not built.
+ *
+ * Include after sm8475-oneplus-ovaltine-camera.dtsi and -camss.dtsi (it
+ * reopens their regulators-4 block and &camss ports). It replaces the front
+ * part of ../more-sensors/sm8475-oneplus-ovaltine-more-cameras.dtsi: do not
+ * include both, the labels clash.
+ *
+ * Wiring from the stock A.09 DT and the odm module settings (MODULES.md):
+ * CCI1 (ac16000) master 1 on gpio208/209, 7-bit address 0x10, CSIPHY 4 with
+ * 4 D-PHY lanes in order (laneAssign 0x3210), MCLK3 on gpio103 at 19.2 MHz,
+ * reset gpio108, vio pm8350c_l2 1.8 V, vana pm8010i_l4 2.8 V, vdig a
+ * GPIO-switched LDO (tlmm gpio60, input pm8350_s12) at 1.104 V. Fixed focus.
+ * EEPROM gt24p64 at 0x54 on the same master.
+ *
+ * Media path: sensor -> msm_csiphy4 -> msm_csid1 -> msm_vfe1_rdi0. CSID N only
+ * feeds VFE N in our camss, and the ultrawide holds csid0/vfe0, so the front
+ * camera takes csid1/vfe1 (both in the sm8450 tables of patch 0012).
+ */
+
+/ {
+	/*
+	 * Stock camera_vdig0_ldo (cam-res-mgr): front DVDD, enabled by tlmm
+	 * gpio60, fed from pm8350_s12. Stock ramp 135 us.
+	 */
+	vreg_cam_vdig0: regulator-cam-vdig0 {
+		compatible = "regulator-fixed";
+		regulator-name = "camera_vdig0_ldo";
+		regulator-min-microvolt = <1104000>;
+		regulator-max-microvolt = <1104000>;
+		gpio = <&tlmm 60 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <135>;
+		vin-supply = <&vreg_s12b_1p25>;
+		pinctrl-0 = <&cam_vdig0_en_default>;
+		pinctrl-names = "default";
+	};
+};
+
+&apps_rsc {
+	/* Reopens the PM8010 "i" block of -camera.dtsi (vdd-l3-l4-supply is set there). */
+	regulators-4 {
+		/* Front AVDD, stock cam_vana of cam-sensor2. */
+		vreg_l4i_2p8: ldo4 {
+			regulator-name = "vreg_l4i_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+&tlmm {
+	/* Stock cam_sensor_mclk3_active / cam_sensor_active_rst3. */
+	cam_mclk3_default: cam-mclk3-default-state {
+		pins = "gpio103";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_front_rst_default: cam-front-rst-default-state {
+		pins = "gpio108";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	/* Stock cam_sensor_vdig0_default. */
+	cam_vdig0_en_default: cam-vdig0-en-default-state {
+		pins = "gpio60";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+/*
+ * CCI1 has never run on this board. Same clock order as &cci0 in
+ * -camera.dtsi: the GCC camera AXI branches first, so clk_bulk turns them off
+ * last, after camnoc_axi, when the CCI autosuspends after a stream. See the
+ * comment there (it did not cure the cci0 hang alone, but it is the right
+ * order).
+ */
+&cci1 {
+	clocks = <&gcc GCC_CAMERA_HF_AXI_CLK>,
+		 <&gcc GCC_CAMERA_SF_AXI_CLK>,
+		 <&camcc CAM_CC_CAMNOC_AXI_CLK>,
+		 <&camcc CAM_CC_SLOW_AHB_CLK_SRC>,
+		 <&camcc CAM_CC_CPAS_AHB_CLK>,
+		 <&camcc CAM_CC_CCI_1_CLK>,
+		 <&camcc CAM_CC_CCI_1_CLK_SRC>;
+	clock-names = "gcc_hf_axi",
+		      "gcc_sf_axi",
+		      "camnoc_axi",
+		      "slow_ahb_src",
+		      "cpas_ahb",
+		      "cci",
+		      "cci_src";
+	status = "okay";
+};
+
+&cci1_i2c1 {
+	/* 1 MHz (sm8450.dtsi default) matches the stock FAST_PLUS setting. */
+
+	cam_front: camera@10 {
+		compatible = "samsung,s5k3p9";
+		reg = <0x10>;
+
+		/* The driver's register lists are the stock ones for 19.2 MHz. */
+		clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		reset-gpios = <&tlmm 108 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&cam_mclk3_default>, <&cam_front_rst_default>;
+		pinctrl-names = "default";
+
+		vdda-supply = <&vreg_l4i_2p8>;
+		vddd-supply = <&vreg_cam_vdig0>;
+		vddio-supply = <&vreg_l2c_1p8>;
+
+		orientation = <0>;	/* front */
+		/*
+		 * Stock says roll 270, but stock also streams with 0x0101 = 3
+		 * (H and V flip, a 180 degree turn). The driver streams unflipped
+		 * by default, so the unflipped image is 270 - 180 = 90. If the
+		 * picture comes out upside down, this is the value to change.
+		 */
+		rotation = <90>;
+
+		port {
+			cam_front_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				/* Full 4608x3456 mode, then the 2x2 binned mode. */
+				link-frequencies = /bits/ 64 <716800000 563200000>;
+				remote-endpoint = <&camss_csiphy4_ep>;
+			};
+		};
+	};
+
+	/*
+	 * Module EEPROM (stock eeprom2, GT24P64, 64 kbit), powered by the same
+	 * rails as the sensor, so it only answers while the sensor is on.
+	 * Calibration data for later tuning; left off for the first bring-up.
+	 */
+	eeprom@54 {
+		compatible = "atmel,24c64";
+		reg = <0x54>;
+		read-only;
+		vcc-supply = <&vreg_l2c_1p8>;
+		status = "disabled";
+	};
+};
+
+&camss {
+	ports {
+		/* Stock cam-sensor2 csiphy-sd-index 4; lanes in order (laneAssign 0x3210). */
+		port@4 {
+			reg = <4>;
+
+			camss_csiphy4_ep: endpoint {
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&cam_front_ep>;
+			};
+		};
+	};
+};

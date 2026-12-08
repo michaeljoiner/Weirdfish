@@ -1,0 +1,11 @@
+# OnePlus 10T: the accelerometer and proximity sensor are behind the sensor
+# DSP (SSC). The stock rule only tags light and compass for fastrpc-sdsp.
+# Proximity and light need SMEM item 130 (oplus_sensor_devinfo driver).
+SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-accel ssc-proximity"
+# The SSC reports in Android axes (upright portrait = +Y, X to the right
+# edge); iio-sensor-proxy wants upright = -Y. Rotate 180 degrees about Z.
+SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp", ENV{ACCEL_MOUNT_MATRIX}="-1, 0, 0; 0, -1, 0; 0, 0, 1"
+# Start hexagonrpcd-sdsp whenever /dev/fastrpc-sdsp appears, also after an SLPI crash and recovery
+# removed and re-added it (hexagonrpcd-sdsp.service.d/10-recover.conf). The packaged
+# 80-iio-sensor-proxy.rules appends iio-sensor-proxy.service to the same list.
+SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp", TAG+="systemd", ENV{SYSTEMD_WANTS}+="hexagonrpcd-sdsp.service"

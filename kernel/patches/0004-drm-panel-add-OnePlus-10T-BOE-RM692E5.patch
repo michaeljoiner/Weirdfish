@@ -1,0 +1,609 @@
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index 91533ea3b..cc1d7838e 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -740,6 +740,18 @@ config DRM_PANEL_OLIMEX_LCD_OLINUXINO
+ 	  Say Y here if you want to enable support for Olimex Ltd.
+ 	  LCD-OLinuXino panel.
+ 
++config DRM_PANEL_ONEPLUS_BOE_RM692E5
++	tristate "OnePlus 10T BOE RM692E5 DSC command mode panel"
++	depends on OF
++	depends on DRM_MIPI_DSI
++	depends on BACKLIGHT_CLASS_DEVICE
++	select DRM_DISPLAY_DSC_HELPER
++	select DRM_DISPLAY_HELPER
++	help
++	  Say Y here if you want to enable support for the BOE panel with a
++	  Raydium RM692E5 controller (1080x2412, DSC, command mode) found in
++	  the OnePlus 10T (ovaltine).
++
+ config DRM_PANEL_ORISETECH_OTA5601A
+         tristate "Orise Technology ota5601a RGB/SPI panel"
+         depends on SPI
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+index d92856b1a..b0b62806d 100644
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -72,6 +72,7 @@ obj-$(CONFIG_DRM_PANEL_NOVATEK_NT37801) += panel-novatek-nt37801.o
+ obj-$(CONFIG_DRM_PANEL_NOVATEK_NT39016) += panel-novatek-nt39016.o
+ obj-$(CONFIG_DRM_PANEL_MANTIX_MLAF057WE51) += panel-mantix-mlaf057we51.o
+ obj-$(CONFIG_DRM_PANEL_OLIMEX_LCD_OLINUXINO) += panel-olimex-lcd-olinuxino.o
++obj-$(CONFIG_DRM_PANEL_ONEPLUS_BOE_RM692E5) += panel-boe-rm692e5-oneplus.o
+ obj-$(CONFIG_DRM_PANEL_ORISETECH_OTA5601A) += panel-orisetech-ota5601a.o
+ obj-$(CONFIG_DRM_PANEL_ORISETECH_OTM8009A) += panel-orisetech-otm8009a.o
+ obj-$(CONFIG_DRM_PANEL_OSD_OSD101T2587_53TS) += panel-osd-osd101t2587-53ts.o
+diff --git a/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c b/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
+new file mode 100644
+index 000000000..9bc61c42e
+--- /dev/null
++++ b/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
+@@ -0,0 +1,568 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * DRM panel driver for the BOE 1080x2412 DSC command mode panel in the
++ * OnePlus 10T (codename ovaltine, SM8475).
++ *
++ * It is a BOE AMOLED panel driven by a Raydium RM692E5 controller (same IC
++ * as the Fairphone 5 panel, see panel-raydium-rm692e5.c), vendor name
++ * "BOE1024" / "RM692E5". Downstream panel node:
++ * qcom,mdss_dsi_oplus_boe_rm692e5_1080_2412_dsc_cmd.
++ *
++ * Init sequence, timings and DSC parameters were taken from the stock
++ * (downstream) device tree, see NOTES.md next to this file for sources.
++ *
++ * DRAFT: not compiled or tested yet.
++ */
++
++#include <linux/backlight.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/regulator/consumer.h>
++
++#include <drm/display/drm_dsc.h>
++#include <drm/display/drm_dsc_helper.h>
++#include <drm/drm_mipi_dsi.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_panel.h>
++#include <drm/drm_probe_helper.h>
++
++struct oneplus_boe_rm692e5 {
++	struct drm_panel panel;
++	struct mipi_dsi_device *dsi;
++	struct drm_dsc_config dsc;
++	struct regulator_bulk_data *supplies;
++	struct gpio_desc *reset_gpio;
++	/* Downstream qcom,platform-panel-vout-gpio (tlmm 90), purpose unconfirmed */
++	struct gpio_desc *vout_gpio;
++};
++
++/* Downstream qcom,panel-supply-entries: vddio 1.8 V (pm8350c L12), vci 3.1 V (pm8350c L13) */
++static const struct regulator_bulk_data oneplus_boe_rm692e5_supplies[] = {
++	{ .supply = "vddio" },
++	{ .supply = "vci" },
++};
++
++static inline
++struct oneplus_boe_rm692e5 *to_oneplus_boe_rm692e5(struct drm_panel *panel)
++{
++	return container_of(panel, struct oneplus_boe_rm692e5, panel);
++}
++
++/*
++ * Downstream qcom,mdss-dsi-reset-sequence = <1 10  0 5  1 32> (level, ms
++ * pairs, level 1 = line high = released): high 10 ms, low 5 ms, high 32 ms.
++ */
++static void oneplus_boe_rm692e5_reset(struct oneplus_boe_rm692e5 *ctx)
++{
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	usleep_range(10000, 11000);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	usleep_range(5000, 6000);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	msleep(32);
++}
++
++/*
++ * qcom,mdss-dsi-on-command, first part: every entry is a type 0x15 packet
++ * (DCS short write, 1 parameter), no delay. "fe xx" selects the register
++ * page. The panel decoder is also programmed with its own copy of the PPS
++ * through page 0xd2 (0x50..0x6f etc, 1.2 version byte, 10 bpc / 10 bpp,
++ * 1080x2412, 540x12 slices, pre-SCR RC values), see NOTES.md.
++ */
++static void oneplus_boe_rm692e5_init_regs(struct mipi_dsi_multi_context *dsi_ctx)
++{
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0xf4);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x00, 0xff);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x01, 0xb3);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x02, 0xcc);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x03, 0x29);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x04, 0x74);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x05, 0x72);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x06, 0xdd);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x07, 0x25);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x08, 0x18);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x09, 0x61);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x0a, 0x35);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x0b, 0x01);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x0c, 0xf4);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x0d, 0x0c);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0xf4);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x1b, 0xf0);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x1c, 0x7f);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x1d, 0xde);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x1e, 0x13);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x1f, 0x13);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x20, 0x2a);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x21, 0xd7);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x22, 0x5d);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x23, 0x82);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x24, 0x11);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x25, 0x56);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x26, 0x13);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x27, 0x40);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x28, 0xcf);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x29, 0x00);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0xf4);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x0d, 0xc0);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x0e, 0xff);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x0f, 0xf9);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x10, 0x0b);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x11, 0x5e);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x12, 0xb2);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x13, 0x5c);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x14, 0x77);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x15, 0x09);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x16, 0x46);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x17, 0x58);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x18, 0x4d);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x19, 0x00);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x1a, 0x3d);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x1b, 0x03);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0xd2);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x50, 0x12);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x51, 0xa0);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x52, 0x30);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x53, 0x09);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x54, 0x6c);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x55, 0x04);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x56, 0x38);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x58, 0x00);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x59, 0x0c);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x5a, 0x02);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x5b, 0x1c);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x5c, 0x01);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x5d, 0x9a);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x5e, 0x19);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x5f, 0x01);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x60, 0x03);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x61, 0x00);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x62, 0x0a);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x63, 0x0c);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x64, 0x08);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x65, 0xbb);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x66, 0x0a);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x67, 0x5f);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x68, 0x16);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x69, 0x00);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x6a, 0x10);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x6b, 0xec);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x6c, 0x07);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x6d, 0x10);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x6e, 0x20);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x6f, 0x00);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x70, 0x06);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x71, 0x0f);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x72, 0x0f);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x73, 0x33);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x74, 0x0e);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x75, 0x1c);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x76, 0x2a);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x77, 0x38);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x78, 0x46);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x79, 0x54);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x7a, 0x62);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x7b, 0x69);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x7c, 0x70);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x7d, 0x77);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x7e, 0x79);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x7f, 0x7b);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x80, 0x7d);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x81, 0x7e);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x82, 0x01);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x83, 0xc2);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x84, 0x22);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x85, 0x00);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x86, 0x2a);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x87, 0x40);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x88, 0x32);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x89, 0xbe);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x8a, 0x3a);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x8b, 0xfc);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x8c, 0x3a);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x8d, 0xfa);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x8e, 0x3a);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x8f, 0xf8);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x90, 0x3b);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x91, 0x38);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x92, 0x3b);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x93, 0x78);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x94, 0x3b);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x95, 0x76);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x96, 0x4b);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x97, 0xb6);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x98, 0x4b);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x99, 0xb6);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x9a, 0x4b);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x9b, 0xf4);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x9c, 0x5b);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x9d, 0xf4);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x9e, 0x7c);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x9f, 0x34);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xa2, 0x02);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xa3, 0xa3);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xa4, 0x00);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xa5, 0x00);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xa6, 0x00);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xa7, 0x00);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xa9, 0x00);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xaa, 0x00);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xa0, 0xa0);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0xd4);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x40, 0x03);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0xfd);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x80, 0x06);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x83, 0x00);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0xa0);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x06, 0x36);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0xa1);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb3, 0x7f);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x74, 0x70);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0xa1);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc3, 0xc3);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc4, 0x9c);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc5, 0x1e);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc6, 0x23);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0x38);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x18, 0x13);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0x40);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xbd, 0x05);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0xd0);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x86, 0x14);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0xa1);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xca, 0x80);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0xa1);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb3, 0x1f);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0x40);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x84, 0x22);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0x00);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfa, 0x01);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc2, 0x08);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x35, 0x00);
++}
++
++/*
++ * qcom,mdss-dsi-on-command, tail: 05 01 00 00 64 00 01 11 (sleep out, 100 ms
++ * after) and 05 01 00 00 0a 00 01 29 (display on, 10 ms after).
++ */
++static int oneplus_boe_rm692e5_on(struct oneplus_boe_rm692e5 *ctx)
++{
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++	struct drm_dsc_picture_parameter_set pps;
++
++	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++
++	oneplus_boe_rm692e5_init_regs(&dsi_ctx);
++
++	/*
++	 * Downstream sends the PPS and enables compression from the DSI host
++	 * code, not as part of the on-command. Doing it before sleep out is
++	 * a guess, see NOTES.md.
++	 */
++	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
++	mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
++	mipi_dsi_compression_mode_ext_multi(&dsi_ctx, true,
++					    MIPI_DSI_COMPRESSION_DSC, 0);
++
++	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
++	mipi_dsi_msleep(&dsi_ctx, 100);
++	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
++	mipi_dsi_msleep(&dsi_ctx, 10);
++
++	return dsi_ctx.accum_err;
++}
++
++/* qcom,mdss-dsi-off-command: fe 00; 28 (10 ms); 10 (100 ms) */
++static int oneplus_boe_rm692e5_off(struct oneplus_boe_rm692e5 *ctx)
++{
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++
++	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
++
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
++	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
++	mipi_dsi_msleep(&dsi_ctx, 10);
++	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
++	mipi_dsi_msleep(&dsi_ctx, 100);
++
++	return dsi_ctx.accum_err;
++}
++
++static int oneplus_boe_rm692e5_prepare(struct drm_panel *panel)
++{
++	struct oneplus_boe_rm692e5 *ctx = to_oneplus_boe_rm692e5(panel);
++	struct device *dev = &ctx->dsi->dev;
++	int ret;
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(oneplus_boe_rm692e5_supplies),
++				    ctx->supplies);
++	if (ret < 0) {
++		dev_err(dev, "Failed to enable regulators: %d\n", ret);
++		return ret;
++	}
++
++	gpiod_set_value_cansleep(ctx->vout_gpio, 1);
++
++	/* qcom,mdss-dsi-init-delay-us = <1000> */
++	usleep_range(1000, 1500);
++
++	oneplus_boe_rm692e5_reset(ctx);
++
++	ret = oneplus_boe_rm692e5_on(ctx);
++	if (ret < 0) {
++		dev_err(dev, "Failed to initialize panel: %d\n", ret);
++		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++		gpiod_set_value_cansleep(ctx->vout_gpio, 0);
++		regulator_bulk_disable(ARRAY_SIZE(oneplus_boe_rm692e5_supplies),
++				       ctx->supplies);
++		return ret;
++	}
++
++	return 0;
++}
++
++static int oneplus_boe_rm692e5_unprepare(struct drm_panel *panel)
++{
++	struct oneplus_boe_rm692e5 *ctx = to_oneplus_boe_rm692e5(panel);
++	struct device *dev = &ctx->dsi->dev;
++	int ret;
++
++	ret = oneplus_boe_rm692e5_off(ctx);
++	if (ret < 0)
++		dev_err(dev, "Failed to un-initialize panel: %d\n", ret);
++
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	gpiod_set_value_cansleep(ctx->vout_gpio, 0);
++	regulator_bulk_disable(ARRAY_SIZE(oneplus_boe_rm692e5_supplies),
++			       ctx->supplies);
++
++	return 0;
++}
++
++/*
++ * Downstream timing nodes sdc_fhd_120 / sdc_fhd_90 / sdc_fhd_60. Only the
++ * horizontal front porch differs (9 / 10 / 8). The panel refresh rate is
++ * selected with "fe 40; bd <val>; fe 00" (qcom,mdss-dsi-timing-switch-command:
++ * bd 05 = 120 Hz, 06 = 90 Hz, 00 = 60 Hz); the on-command already contains
++ * the 120 Hz one. drm_panel has no mode switch hook, so only 120 Hz is
++ * advertised until switching is implemented.
++ *
++ * Command mode has no real porches; msm's DSI host sizes the link from the
++ * mode clock and treats the porches as transfer overhead. It also counts
++ * 24 bits per DSC "pixel" while this panel's 10 bpc / 10 bpp DSC sends 30,
++ * so with the stock porches the link runs about 20% slower than a frame
++ * needs (9 ms per 8.3 ms frame) and the panel scan overtakes the write: a
++ * fixed tear line near the top during motion. A 228 front porch at 120 Hz
++ * gives 1.1 Gbps per lane, stock's qcom,mdss-dsi-panel-clockrate.
++ */
++#define OBR_HDISPLAY	1080
++#define OBR_VDISPLAY	2412
++#define OBR_HBP		21
++#define OBR_HSYNC	2
++#define OBR_VFP		52
++#define OBR_VSYNC	14
++#define OBR_VBP		22
++#define OBR_MODE(fps, hfp) {						\
++	.clock = (OBR_HDISPLAY + (hfp) + OBR_HSYNC + OBR_HBP) *		\
++		 (OBR_VDISPLAY + OBR_VFP + OBR_VSYNC + OBR_VBP) *	\
++		 (fps) / 1000,						\
++	.hdisplay = OBR_HDISPLAY,					\
++	.hsync_start = OBR_HDISPLAY + (hfp),				\
++	.hsync_end = OBR_HDISPLAY + (hfp) + OBR_HSYNC,			\
++	.htotal = OBR_HDISPLAY + (hfp) + OBR_HSYNC + OBR_HBP,		\
++	.vdisplay = OBR_VDISPLAY,					\
++	.vsync_start = OBR_VDISPLAY + OBR_VFP,				\
++	.vsync_end = OBR_VDISPLAY + OBR_VFP + OBR_VSYNC,		\
++	.vtotal = OBR_VDISPLAY + OBR_VFP + OBR_VSYNC + OBR_VBP,		\
++	.width_mm = 70,							\
++	.height_mm = 155,						\
++	.type = DRM_MODE_TYPE_DRIVER,					\
++}
++
++static const struct drm_display_mode oneplus_boe_rm692e5_modes[] = {
++	OBR_MODE(120, 228),	/* 399300 kHz (stock porch 9), bd 05 */
++	OBR_MODE(90, 10),	/* 250425 kHz, bd 06, not advertised yet */
++	OBR_MODE(60, 8),	/* 166650 kHz, bd 00, not advertised yet */
++};
++
++static int oneplus_boe_rm692e5_get_modes(struct drm_panel *panel,
++					 struct drm_connector *connector)
++{
++	return drm_connector_helper_get_modes_fixed(connector,
++						    &oneplus_boe_rm692e5_modes[0]);
++}
++
++static const struct drm_panel_funcs oneplus_boe_rm692e5_panel_funcs = {
++	.prepare = oneplus_boe_rm692e5_prepare,
++	.unprepare = oneplus_boe_rm692e5_unprepare,
++	.get_modes = oneplus_boe_rm692e5_get_modes,
++};
++
++/*
++ * Downstream: bl_ctrl_dcs, qcom,mdss-dsi-bl-max-level = 0xfff, 11/12 bit
++ * level sent as "fe 00" then DCS 0x51 with two bytes, big endian (the
++ * "bl-inverted-dbv" flag compensates the old little endian helper).
++ * Levels above oplus,dsi-bl-normal-max-level (0xdbb = 3515) are HBM; the
++ * downstream HBM enter/exit commands only change the 0x51 value (0x0fff /
++ * 0x0dbb), so the range is simply capped to the normal maximum here.
++ */
++#define OBR_BL_NORMAL_MAX	0xdbb
++#define OBR_BL_DEFAULT		0x666
++
++static int oneplus_boe_rm692e5_bl_update_status(struct backlight_device *bl)
++{
++	struct mipi_dsi_device *dsi = bl_get_data(bl);
++	u16 brightness = backlight_get_brightness(bl);
++	int ret;
++
++	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
++
++	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
++	if (ret < 0)
++		return ret;
++
++	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++
++	return 0;
++}
++
++static int oneplus_boe_rm692e5_bl_get_brightness(struct backlight_device *bl)
++{
++	struct mipi_dsi_device *dsi = bl_get_data(bl);
++	u16 brightness;
++	int ret;
++
++	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
++
++	ret = mipi_dsi_dcs_get_display_brightness_large(dsi, &brightness);
++	if (ret < 0)
++		return ret;
++
++	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++
++	return brightness;
++}
++
++static const struct backlight_ops oneplus_boe_rm692e5_bl_ops = {
++	.update_status = oneplus_boe_rm692e5_bl_update_status,
++	.get_brightness = oneplus_boe_rm692e5_bl_get_brightness,
++};
++
++static struct backlight_device *
++oneplus_boe_rm692e5_create_backlight(struct mipi_dsi_device *dsi)
++{
++	struct device *dev = &dsi->dev;
++	const struct backlight_properties props = {
++		.type = BACKLIGHT_RAW,
++		.brightness = OBR_BL_DEFAULT,
++		.max_brightness = OBR_BL_NORMAL_MAX,
++	};
++
++	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
++					      &oneplus_boe_rm692e5_bl_ops,
++					      &props);
++}
++
++static int oneplus_boe_rm692e5_probe(struct mipi_dsi_device *dsi)
++{
++	struct device *dev = &dsi->dev;
++	struct oneplus_boe_rm692e5 *ctx;
++	int ret;
++
++	ctx = devm_drm_panel_alloc(dev, struct oneplus_boe_rm692e5, panel,
++				   &oneplus_boe_rm692e5_panel_funcs,
++				   DRM_MODE_CONNECTOR_DSI);
++	if (IS_ERR(ctx))
++		return PTR_ERR(ctx);
++
++	ret = devm_regulator_bulk_get_const(dev,
++					    ARRAY_SIZE(oneplus_boe_rm692e5_supplies),
++					    oneplus_boe_rm692e5_supplies,
++					    &ctx->supplies);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "Failed to get regulators\n");
++
++	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(ctx->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
++				     "Failed to get reset-gpios\n");
++
++	ctx->vout_gpio = devm_gpiod_get_optional(dev, "vout", GPIOD_OUT_LOW);
++	if (IS_ERR(ctx->vout_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->vout_gpio),
++				     "Failed to get vout-gpios\n");
++
++	ctx->dsi = dsi;
++	mipi_dsi_set_drvdata(dsi, ctx);
++
++	/* qcom,mdss-dsi-lane-{0..3}-state, bpp 0x1e (30) is the DSC input depth */
++	dsi->lanes = 4;
++	dsi->format = MIPI_DSI_FMT_RGB888;
++	dsi->mode_flags = MIPI_DSI_MODE_NO_EOT_PACKET |
++			  MIPI_DSI_CLOCK_NON_CONTINUOUS;
++
++	ctx->panel.prepare_prev_first = true;
++
++	ctx->panel.backlight = oneplus_boe_rm692e5_create_backlight(dsi);
++	if (IS_ERR(ctx->panel.backlight))
++		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
++				     "Failed to create backlight\n");
++
++	drm_panel_add(&ctx->panel);
++
++	/* This panel only supports DSC; unconditionally enable it */
++	dsi->dsc = &ctx->dsc;
++
++	/*
++	 * qcom,mdss-dsc-version = <0x12>: version byte 1.2. The panel's own
++	 * PPS copy (page 0xd2) uses the pre-SCR rate control set (first line
++	 * bpg offset 12, nfl_bpg_offset 2235), which is what
++	 * drm/msm/dsi computes when first_line_bpg_offset is left at 0.
++	 */
++	ctx->dsc.dsc_version_major = 1;
++	ctx->dsc.dsc_version_minor = 2;
++	/* qcom,mdss-dsc-slice-height / slice-width, 2 slices per line */
++	ctx->dsc.slice_height = 12;
++	ctx->dsc.slice_width = 540;
++	WARN_ON(OBR_HDISPLAY % ctx->dsc.slice_width);
++	ctx->dsc.slice_count = OBR_HDISPLAY / ctx->dsc.slice_width;
++	ctx->dsc.bits_per_component = 10;
++	ctx->dsc.bits_per_pixel = 10 << 4; /* 4 fractional bits */
++	ctx->dsc.block_pred_enable = true;
++	/* qcom,mdss-dsc-slice-per-pkt = <1> is the host default (no ALL_SLICES_IN_PKT) */
++
++	ret = devm_mipi_dsi_attach(dev, dsi);
++	if (ret < 0) {
++		drm_panel_remove(&ctx->panel);
++		return dev_err_probe(dev, ret, "Failed to attach to DSI host\n");
++	}
++
++	return 0;
++}
++
++static void oneplus_boe_rm692e5_remove(struct mipi_dsi_device *dsi)
++{
++	struct oneplus_boe_rm692e5 *ctx = mipi_dsi_get_drvdata(dsi);
++
++	drm_panel_remove(&ctx->panel);
++}
++
++static const struct of_device_id oneplus_boe_rm692e5_of_match[] = {
++	{ .compatible = "oneplus,ovaltine-boe-rm692e5" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, oneplus_boe_rm692e5_of_match);
++
++static struct mipi_dsi_driver oneplus_boe_rm692e5_driver = {
++	.probe = oneplus_boe_rm692e5_probe,
++	.remove = oneplus_boe_rm692e5_remove,
++	.driver = {
++		.name = "panel-oneplus-boe-rm692e5",
++		.of_match_table = oneplus_boe_rm692e5_of_match,
++	},
++};
++module_mipi_dsi_driver(oneplus_boe_rm692e5_driver);
++
++MODULE_DESCRIPTION("DRM driver for the OnePlus 10T BOE RM692E5 DSC cmd mode panel");
++MODULE_LICENSE("GPL");

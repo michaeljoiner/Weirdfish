@@ -1,0 +1,107 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Wed, 4 Nov 2026 01:52:00 -0800
+Subject: [PATCH] PCI: qcom: keep the link up across s2idle while an endpoint
+ is armed for wakeup
+
+issue #190, option A of kernel/drafts/kernel/WOWLAN-S2IDLE.md. On #162
+a WoWLAN s2idle (iw wowlan magic-packet + disconnect) never woke on magic
+packets, and on resume the WCN6855 was gone ("Device not found", MHI
+stuck in M3). Cause from the code: the wakeup-enabled endpoint reports
+PME from D3cold, so dw_pcie_suspend_noirq() takes the link to L2 and
+spares the endpoint's supply, but qcom_pcie_host_deinit() asserts PERST#
+for the whole sleep. The chip sits in reset and can't wake anything.
+
+Add keep_link_for_wake (bool, 0644, default off). When it is set and an
+s2idle starts with a bound, wakeup-enabled device below the host bridge,
+skip dw_pcie_suspend_noirq(). pci->suspended stays false, so the existing
+branch keeps the link with a 1 kBps PCIe-MEM vote and drops the CPU-PCIe
+path, as for any host where DWC declines D3cold. Resume takes the
+matching branch. With the knob off, or with no armed endpoint, nothing
+changes.
+
+Not run. Unknowns the daytime test answers (after the MHI fix 0151, which
+is in, and under risky-lock): whether a magic packet then wakes the SoC
+(in-band PME through the root port's PME service, or WAKE# through
+gpio-keys key-wlan-wake), what s2idle costs with PHY and refclk on (does
+CX still collapse), and whether ath11k resumes from M3 cleanly.
+---
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -20,6 +20,7 @@
+ #include <linux/kernel.h>
+ #include <linux/limits.h>
+ #include <linux/init.h>
++#include <linux/moduleparam.h>
+ #include <linux/of.h>
+ #include <linux/of_pci.h>
+ #include <linux/pci.h>
+@@ -2346,7 +2347,49 @@
+ 
+ 	return ret;
+ }
++
++/*
++ * OnePlus 10T (WCN6855 on pcie0), issue #190: an endpoint armed for
++ * wakeup (ath11k with WoWLAN) can't wake the system through the D3cold path.
++ * dw_pcie_suspend_noirq() takes the link to L2 and keeps the endpoint powered
++ * when it reports PME from D3cold, but qcom_pcie_host_deinit() then asserts
++ * PERST# for the whole sleep: the chip is held in reset, can't drive WAKE# or
++ * send a PME, and loses its WoW state. With keep_link_for_wake set, an s2idle
++ * with a wakeup-enabled endpoint skips that and keeps the link up (L1 under
++ * ASPM) with the minimal interconnect vote this driver already uses when DWC
++ * declines D3cold. That costs PHY, refclk and GDSC power while asleep, so it
++ * is off by default.
++ */
++static bool keep_link_for_wake;
++module_param(keep_link_for_wake, bool, 0644);
++MODULE_PARM_DESC(keep_link_for_wake,
++		 "Keep the link up across s2idle while an endpoint is armed for wakeup");
+ 
++static int qcom_pcie_dev_may_wake(struct pci_dev *pdev, void *data)
++{
++	bool *armed = data;
++
++	if (pdev->dev.driver && device_may_wakeup(&pdev->dev)) {
++		*armed = true;
++		return 1;
++	}
++	return 0;
++}
++
++static bool qcom_pcie_keep_link_for_wake(struct qcom_pcie *pcie)
++{
++	struct pci_host_bridge *bridge = pcie->pci->pp.bridge;
++	bool armed = false;
++
++	if (!READ_ONCE(keep_link_for_wake) ||
++	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
++	    !bridge || !bridge->bus)
++		return false;
++
++	pci_walk_bus(bridge->bus, qcom_pcie_dev_may_wake, &armed);
++	return armed;
++}
++
+ static int qcom_pcie_suspend_noirq(struct device *dev)
+ {
+ 	struct qcom_pcie *pcie;
+@@ -2356,9 +2399,13 @@
+ 	if (!pcie)
+ 		return 0;
+ 
+-	ret = dw_pcie_suspend_noirq(pcie->pci);
+-	if (ret)
+-		return ret;
++	if (qcom_pcie_keep_link_for_wake(pcie)) {
++		dev_info(dev, "endpoint armed for wakeup: link kept up across s2idle\n");
++	} else {
++		ret = dw_pcie_suspend_noirq(pcie->pci);
++		if (ret)
++			return ret;
++	}
+ 
+ 	if (pcie->pci->suspended) {
+ 		ret = icc_disable(pcie->icc_mem);
+-- 
+2.47.0

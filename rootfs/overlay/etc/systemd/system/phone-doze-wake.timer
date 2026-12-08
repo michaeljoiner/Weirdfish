@@ -1,0 +1,13 @@
+[Unit]
+Description=Wake from suspend every 30 minutes for a short sync window (off by default)
+
+[Timer]
+# WakeSystem arms the PMIC RTC alarm (CLOCK_REALTIME_ALARM). The PMIC RTC counts from
+# power-up, so this is relative: it is fine for "in 30 minutes", not for wall-clock times.
+OnUnitInactiveSec=30min
+OnBootSec=30min
+WakeSystem=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

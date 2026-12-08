@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A mods file (docs/MODS.md "Sharing mods"): JSON, format weirdfish-mods. Its own type so Files and the share sheet
+     offer Mods for it (share/applications/phone-mods.desktop) and not for every .json. Installed into
+     ~/.local/share/mime/packages, then update-mime-database ~/.local/share/mime. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-phone-mod">
+    <comment>Phone mod</comment>
+    <sub-class-of type="application/json"/>
+    <glob pattern="*.phonemod"/>
+  </mime-type>
+</mime-info>

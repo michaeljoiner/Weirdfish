@@ -1,0 +1,3 @@
+#!/bin/sh
+echo "phone-sudo: refused: su is not available. Run the command directly with sudo <command>. Ask the owner if this is really needed." >&2
+exit 77

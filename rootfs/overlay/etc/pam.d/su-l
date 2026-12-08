@@ -1,0 +1,14 @@
+#%PAM-1.0
+auth            sufficient      pam_rootok.so
+# Not to phonepin (the lock screen passcode's account): su would check the passcode with no counted wait (review
+# R2, 2026-11-04). requisite fails before any password prompt.
+auth            requisite       pam_succeed_if.so user != phonepin quiet_success
+# Uncomment the following line to implicitly trust users in the "wheel" group.
+#auth           sufficient      pam_wheel.so trust use_uid
+# Uncomment the following line to require a user to be in the "wheel" group.
+#auth           required        pam_wheel.so use_uid
+auth            required        pam_unix.so
+account         required        pam_unix.so
+session         required        pam_unix.so
+session         required        pam_limits.so
+password        include         system-auth

@@ -1,0 +1,182 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Fri, 30 Oct 2026 12:00:00 -0700
+Subject: [PATCH] media: i2c: imx766: add the 8192x6144 full mode
+
+Add the sensor's full-resolution mode, stock mode 0 of the Qtech main
+module list: 8192x6144, 1x1 (quad Bayer remosaic done on chip), 10 bit,
+24 fps. Line length 11552, frame length 6314, VT 1751.04 Mpix/s, C-PHY
+2534.4 Msym/s per trio on three trios (link frequency 1267.2 MHz).
+
+The list is stock mode 1 with the same registers; the values that change
+are the line and frame length, the binning registers (0x0900 to 0x0902),
+digital crop and output size, the VT and OP PLLs (0x0306 = 0x156,
+0x030b = 1, 0x030e = 0x108) and a few mode specific tuning registers.
+The mode is only offered when the endpoint lists link-frequencies
+1267200000.
+
+Not built or run: draft.
+---
+diff --git a/drivers/media/i2c/imx766.c b/drivers/media/i2c/imx766.c
+index c75f44d..ba2cc82 100644
+--- a/drivers/media/i2c/imx766.c
++++ b/drivers/media/i2c/imx766.c
+@@ -41,20 +41,28 @@
+  *   4096x2304: 19.2 / 2 * 228 / 2 = 1094.4 Msym/s, link 547.2 MHz
+  *   2048x1536: 19.2 / 2 * 245 / 2 = 1176.0 Msym/s, link 588.0 MHz
+  *   slow 4096x3072 (0x030b = 4):     573.6 Msym/s, link 286.8 MHz
++ *   8192x6144 (stock mode 0, 1x1, 0x030b = 1): 19.2 / 2 * 264 / 1 =
++ *                                    2534.4 Msym/s, link 1267.2 MHz
++ *
++ * The full mode's VT PLL is 19.2 / 3 * 342 / 5 * 16 / 4 = 1751.04 Mpix/s
++ * (11552 * 6314 at 24.007 fps).
+  */
+ #define IMX766_PIXEL_RATE_2X2		1484800000ULL
+ #define IMX766_PIXEL_RATE_4X4		2252800000ULL
++#define IMX766_PIXEL_RATE_FULL		1751040000ULL
+ 
+ #define IMX766_LINK_FREQ_574M		573600000ULL
+ #define IMX766_LINK_FREQ_547M		547200000ULL
+ #define IMX766_LINK_FREQ_588M		588000000ULL
+ #define IMX766_LINK_FREQ_287M		286800000ULL
++#define IMX766_LINK_FREQ_1267M		1267200000ULL
+ 
+ enum {
+ 	IMX766_LINK_FREQ_574M_INDEX,
+ 	IMX766_LINK_FREQ_547M_INDEX,
+ 	IMX766_LINK_FREQ_588M_INDEX,
+ 	IMX766_LINK_FREQ_287M_INDEX,
++	IMX766_LINK_FREQ_1267M_INDEX,
+ };
+ 
+ #define IMX766_REG_CHIP_ID		CCI_REG16(0x0016)
+@@ -109,7 +117,7 @@ enum {
+  */
+ #define IMX766_MIN_OFF_US		(500 * USEC_PER_MSEC)
+ 
+-#define IMX766_NUM_MODES		4
++#define IMX766_NUM_MODES		5
+ 
+ #define to_imx766(_sd)			container_of(_sd, struct imx766, sd)
+ 
+@@ -118,6 +126,7 @@ static const s64 imx766_link_freq_menu[] = {
+ 	[IMX766_LINK_FREQ_547M_INDEX] = IMX766_LINK_FREQ_547M,
+ 	[IMX766_LINK_FREQ_588M_INDEX] = IMX766_LINK_FREQ_588M,
+ 	[IMX766_LINK_FREQ_287M_INDEX] = IMX766_LINK_FREQ_287M,
++	[IMX766_LINK_FREQ_1267M_INDEX] = IMX766_LINK_FREQ_1267M,
+ };
+ 
+ /*
+@@ -957,6 +966,94 @@ static const struct cci_reg_sequence imx766_4096x3072_slow_fixup[] = {
+ 	{ CCI_REG16(0x0342), 0x7a00 },	/* line_length_pck 31232 */
+ };
+ 
++/*
++ * Stock mode 0: 8192x6144, 1x1 (quad Bayer, the sensor remosaics to a Bayer
++ * output on chip), 24 fps, 2534.4 Msym/s per trio (5.79 Gbit/s per trio).
++ * Same register set as mode 1; 0x0900 = 0x0011 and 0x0902 = 0x0a select
++ * no binning.
++ */
++static const struct cci_reg_sequence imx766_8192x6144_regs[] = {
++	{ CCI_REG16(0x0112), 0x0a0a },
++	{ CCI_REG8(0x0114), 0x02 },
++	{ CCI_REG16(0x0342), 0x2d20 },
++	{ CCI_REG16(0x0340), 0x18aa },
++	{ CCI_REG16(0x0344), 0x0000 },
++	{ CCI_REG16(0x0346), 0x0000 },
++	{ CCI_REG16(0x0348), 0x1fff },
++	{ CCI_REG16(0x034a), 0x17ff },
++	{ CCI_REG16(0x0900), 0x0011 },
++	{ CCI_REG8(0x0902), 0x0a },
++	{ CCI_REG8(0x3005), 0x00 },
++	{ CCI_REG16(0x3120), 0x0001 },
++	{ CCI_REG16(0x3200), 0x0000 },
++	{ CCI_REG8(0x32d6), 0x01 },
++	{ CCI_REG16(0x0408), 0x0000 },
++	{ CCI_REG16(0x040a), 0x0000 },
++	{ CCI_REG16(0x040c), 0x2000 },
++	{ CCI_REG16(0x040e), 0x1800 },
++	{ CCI_REG16(0x034c), 0x2000 },
++	{ CCI_REG16(0x034e), 0x1800 },
++	{ CCI_REG8(0x0301), 0x05 },
++	{ CCI_REG8(0x0303), 0x04 },
++	{ CCI_REG8(0x0305), 0x03 },
++	{ CCI_REG16(0x0306), 0x0156 },
++	{ CCI_REG8(0x030b), 0x01 },
++	{ CCI_REG8(0x030d), 0x02 },
++	{ CCI_REG16(0x030e), 0x0108 },
++	{ CCI_REG8(0x30cb), 0x00 },
++	{ CCI_REG16(0x30cc), 0x1000 },
++	{ CCI_REG16(0x30ce), 0x0300 },
++	{ CCI_REG8(0x319c), 0x00 },
++	{ CCI_REG16(0x3800), 0x0000 },
++	{ CCI_REG8(0x3802), 0x04 },
++	{ CCI_REG8(0x3847), 0x00 },
++	{ CCI_REG16(0x38b0), 0x0000 },
++	{ CCI_REG16(0x38b2), 0x0000 },
++	{ CCI_REG16(0x38c4), 0x0226 },
++	{ CCI_REG16(0x38e0), 0x0000 },
++	{ CCI_REG16(0x8be4), 0x0000 },
++	{ CCI_REG16(0x3890), 0x0000 },
++	{ CCI_REG16(0x3894), 0x0000 },
++	{ CCI_REG16(0x4c3a), 0x02d2 },
++	{ CCI_REG16(0x4c68), 0x047e },
++	{ CCI_REG16(0x4cf8), 0x079e },
++	{ CCI_REG16(0x4db8), 0x0898 },
++	{ CCI_REG16(0x0202), 0x187a },
++	{ CCI_REG16(0x0224), 0x01f4 },
++	{ CCI_REG16(0x313a), 0x01f4 },
++	{ CCI_REG8(0x3803), 0x01 },
++	{ CCI_REG16(0x3804), 0x16b0 },
++	{ CCI_REG16(0x0204), 0x0000 },
++	{ CCI_REG16(0x020e), 0x0100 },
++	{ CCI_REG16(0x0216), 0x0000 },
++	{ CCI_REG16(0x0218), 0x0100 },
++	{ CCI_REG16(0x313c), 0x0000 },
++	{ CCI_REG16(0x313e), 0x0100 },
++	{ CCI_REG8(0x30b4), 0x01 },
++	{ CCI_REG16(0x3066), 0x0030 },
++	{ CCI_REG16(0x3068), 0x0030 },
++	{ CCI_REG16(0x33d0), 0x0000 },
++	{ CCI_REG8(0x33d4), 0x01 },
++	{ CCI_REG16(0x33dc), 0x0a0a },
++	{ CCI_REG16(0x33de), 0x0a0a },
++	{ CCI_REG8(0x3070), 0x01 },
++	{ CCI_REG8(0x3077), 0x01 },
++	{ CCI_REG16(0x3078), 0x3001 },
++	{ CCI_REG16(0x307a), 0x3001 },
++	{ CCI_REG8(0x3080), 0x02 },
++	{ CCI_REG8(0x3087), 0x02 },
++	{ CCI_REG16(0x3088), 0x3002 },
++	{ CCI_REG16(0x308a), 0x3002 },
++	{ CCI_REG8(0x3901), 0x2b },
++	{ CCI_REG16(0x3902), 0x0012 },
++	{ CCI_REG8(0x3905), 0x2b },
++	{ CCI_REG16(0x3906), 0x0112 },
++	{ CCI_REG8(0x3909), 0x2b },
++	{ CCI_REG16(0x390a), 0x0212 },
++	{ CCI_REG8(0x3911), 0x00 },
++	{ CCI_REG8(0x0110), 0x00 },
++};
++
+ #define IMX766_REG_LIST(_regs) {			\
+ 	.regs = _regs,					\
+ 	.num_regs = ARRAY_SIZE(_regs),			\
+@@ -1013,6 +1110,18 @@ static const struct imx766_mode imx766_supported_modes[] = {
+ 		.reg_list = IMX766_REG_LIST(imx766_4096x3072_regs),
+ 		.fixup = IMX766_REG_LIST(imx766_4096x3072_slow_fixup),
+ 	},
++	{
++		/* Stock mode 0: full resolution, remosaic, 24 fps */
++		.width = 8192,
++		.height = 6144,
++		.hts = 11552,
++		.vts = 6314,
++		.vts_min = 6314,
++		.pixel_rate = IMX766_PIXEL_RATE_FULL,
++		.link_freq_index = IMX766_LINK_FREQ_1267M_INDEX,
++		.crop = { 0, 0, 8192, 6144 },
++		.reg_list = IMX766_REG_LIST(imx766_8192x6144_regs),
++	},
+ };
+ 
+ static_assert(ARRAY_SIZE(imx766_supported_modes) == IMX766_NUM_MODES);

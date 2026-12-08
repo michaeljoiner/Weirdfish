@@ -1,0 +1,31 @@
+From: 10t port <port@localhost>
+Date: Sun, 18 Oct 2026 18:00:00 -0700
+Subject: [PATCH] software_isp: swstats: Fewer lines on big frames
+
+Statistics on a 12 MP raw frame read every other line pair from uncached
+memory, about 25 ms of CPU per run. Above 2000 lines one pair in four is
+plenty.
+---
+ src/libcamera/software_isp/swstats_cpu.cpp | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 7fb77ce..58850e2 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -570,6 +570,15 @@ void SwStatsCpu::setWindow(const Rectangle &window)
+ 	window_.width = (window_.width > xShift_ ? window_.width - xShift_ : 0);
+ 	window_.width &= ~(patternSize_.width - 1);
+ 	window_.height &= ~(patternSize_.height - 1);
++
++	/*
++	 * Fewer lines on big frames (a 12 MP raw frame took about 25 ms of
++	 * CPU per statistics run with every other line pair): one line pair
++	 * in four above 2000 lines still gives over 750 rows of samples.
++	 * Only for the Bayer patterns that use the default 0x02 mask.
++	 */
++	if (ySkipMask_ == 0x02 || ySkipMask_ == 0x06)
++		ySkipMask_ = window_.height > 2000 ? 0x06 : 0x02;
+ }
+ 
+ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)

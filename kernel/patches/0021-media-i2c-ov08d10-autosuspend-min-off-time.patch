@@ -1,0 +1,144 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Subject: [PATCH] media: i2c: ov08d10: autosuspend and a minimum power-off time
+
+A camera stop followed by a start within about a second once failed on the
+OnePlus 10T: the first SCCB write after power-up (the soft reset in
+ov08d10_start_streaming) timed out on the CCI ("master 1 queue 0 timeout",
+"failed to reset sensor") and the stream never started. A 600 ms gap between
+the pipelines avoids it.
+
+The driver has no autosuspend, so every stream stop turns the rails off at
+once (pm_runtime_put, no delay) and the next start turns them on again,
+however soon. The board's camera LDOs (RPMh, PM8010 and PM8350C) are switched
+off by a fire-and-forget RPMh vote with no regulator off_on_delay, and the
+sensor in XSHUTDN draws almost nothing, so a quick restart powers the sensor
+up from half-discharged rails. Also, power_off stopped MCLK only after the
+rails, so the clock briefly drove an unpowered sensor.
+
+- Use runtime PM autosuspend (1 s, the same as the CCI): a quick stop and
+  start keeps the sensor powered and only repeats the soft reset.
+- Keep the rails off at least 500 ms before turning them on again.
+- Turn MCLK off before the rails in power_off (reset, clock, rails).
+
+Draft for the 10T port, not sent upstream. Upstream base: torvalds/linux
+master, drivers/media/i2c/ov08d10.c last changed in cb70fee76eee.
+---
+--- a/drivers/media/i2c/ov08d10.c
++++ b/drivers/media/i2c/ov08d10.c
+@@ -5,6 +5,7 @@
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/i2c.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+@@ -17,6 +18,18 @@
+ #define OV08D10_ROWCLK			36000
+ #define OV08D10_DATA_LANES		2
+ #define OV08D10_RGB_DEPTH		10
++
++/*
++ * Keep the sensor powered this long after the last user, so a stop and start in
++ * quick succession reuses the running sensor instead of cycling its rails.
++ */
++#define OV08D10_AUTOSUSPEND_MS		1000
++/*
++ * Minimum time with the rails off before they come back. Without a
++ * discharge path the rails decay slowly; re-enabling them early left the
++ * sensor's SCCB dead (CCI timeout on the first write) on a 10T.
++ */
++#define OV08D10_MIN_OFF_US		(500 * USEC_PER_MSEC)
+ 
+ #define OV08D10_REG_PAGE		0xfd
+ #define OV08D10_REG_GLOBAL_EFFECTIVE		0x01
+@@ -554,6 +567,8 @@
+ 	struct reset_control *reset;
+ 	struct regulator_bulk_data supplies[ARRAY_SIZE(ov08d10_supply_names)];
+ 	u8 xvclk_index;
++	/* When the rails were last turned off, 0 if never */
++	ktime_t off_time;
+ 
+ 	struct v4l2_subdev sd;
+ 	struct media_pad pad;
+@@ -950,7 +965,7 @@
+ 		break;
+ 	}
+ 
+-	pm_runtime_put(ov08d10->dev);
++	pm_runtime_put_autosuspend(ov08d10->dev);
+ 
+ 	return ret;
+ }
+@@ -1161,11 +1176,13 @@
+ 		if (ret) {
+ 			enable = 0;
+ 			ov08d10_stop_streaming(ov08d10);
+-			pm_runtime_put(ov08d10->dev);
++			pm_runtime_mark_last_busy(ov08d10->dev);
++			pm_runtime_put_autosuspend(ov08d10->dev);
+ 		}
+ 	} else {
+ 		ov08d10_stop_streaming(ov08d10);
+-		pm_runtime_put(ov08d10->dev);
++		pm_runtime_mark_last_busy(ov08d10->dev);
++		pm_runtime_put_autosuspend(ov08d10->dev);
+ 	}
+ 
+ 	/* vflip and hflip cannot change during streaming */
+@@ -1323,11 +1340,13 @@
+ 
+ 	reset_control_assert(ov08d10->reset);
+ 
++	/* MCLK off before the rails, so it never drives an unpowered sensor */
++	clk_disable_unprepare(ov08d10->clk);
++
+ 	regulator_bulk_disable(ARRAY_SIZE(ov08d10->supplies),
+ 			       ov08d10->supplies);
++	ov08d10->off_time = ktime_get();
+ 
+-	clk_disable_unprepare(ov08d10->clk);
+-
+ 	return 0;
+ }
+ 
+@@ -1336,7 +1355,14 @@
+ 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+ 	struct ov08d10 *ov08d10 = to_ov08d10(sd);
+ 	int ret;
++
++	if (ov08d10->off_time) {
++		s64 off_us = ktime_us_delta(ktime_get(), ov08d10->off_time);
+ 
++		if (off_us < OV08D10_MIN_OFF_US)
++			fsleep(OV08D10_MIN_OFF_US - off_us);
++	}
++
+ 	ret = regulator_bulk_enable(ARRAY_SIZE(ov08d10->supplies),
+ 				    ov08d10->supplies);
+ 	if (ret < 0) {
+@@ -1472,6 +1498,7 @@
+ 	media_entity_cleanup(&sd->entity);
+ 	v4l2_ctrl_handler_free(sd->ctrl_handler);
+ 	pm_runtime_disable(ov08d10->dev);
++	pm_runtime_dont_use_autosuspend(ov08d10->dev);
+ 	if (!pm_runtime_status_suspended(ov08d10->dev)) {
+ 		ov08d10_power_off(ov08d10->dev);
+ 		pm_runtime_set_suspended(ov08d10->dev);
+@@ -1562,6 +1589,8 @@
+ 	}
+ 
+ 	pm_runtime_set_active(ov08d10->dev);
++	pm_runtime_set_autosuspend_delay(ov08d10->dev, OV08D10_AUTOSUSPEND_MS);
++	pm_runtime_use_autosuspend(ov08d10->dev);
+ 	pm_runtime_enable(ov08d10->dev);
+ 
+ 	ret = v4l2_async_register_subdev_sensor(&ov08d10->sd);
+@@ -1577,6 +1606,7 @@
+ 
+ probe_error_media_entity_cleanup:
+ 	pm_runtime_disable(ov08d10->dev);
++	pm_runtime_dont_use_autosuspend(ov08d10->dev);
+ 	pm_runtime_set_suspended(ov08d10->dev);
+ 	media_entity_cleanup(&ov08d10->sd.entity);
+ 

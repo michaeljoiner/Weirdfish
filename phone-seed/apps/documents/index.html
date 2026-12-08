@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Documents</title>
+<link rel="stylesheet" href="/theme/fonts.css">
+<link rel="stylesheet" href="/theme/theme.css">
+<link rel="stylesheet" href="/theme/app-kit.css">
+<link rel="stylesheet" href="style.css">
+</head><body>
+<div class="pk-app">
+  <header class="pk-header" id="hdr">
+    <div class="pk-nav">
+      <span class="pk-ib" aria-hidden="true"></span>
+      <span class="pk-nav-title">Documents</span>
+      <span class="pk-ib" aria-hidden="true"></span>
+    </div>
+    <h1 class="pk-title">Documents</h1>
+    <div class="pk-search"><input id="q" type="search" placeholder="Search PDFs" autocomplete="off" autocorrect="off" enterkeyhint="search"><button id="q-x" aria-label="Clear search" hidden></button></div>
+  </header>
+  <main id="home" class="pk-scroll">
+    <div class="pk-skel-list" id="loading">
+      <div class="pk-skel"></div><div class="pk-skel"></div><div class="pk-skel"></div>
+    </div>
+    <div class="pk-empty" id="empty" hidden>
+      <i class="g g-big" style="--m:url(ic/doc.png)" aria-hidden="true"></i>
+      <b>No PDFs yet</b>
+      <span>PDFs you download, save or receive show up here.</span>
+    </div>
+    <div class="pk-empty" id="none" hidden>
+      <b>No matches</b>
+      <span>No PDF has that in its name.</span>
+    </div>
+    <h2 class="pk-section-h" id="recent-h" hidden>Recently opened</h2>
+    <div class="pk-group" id="recent" hidden></div>
+    <h2 class="pk-section-h" id="all-h" hidden>All PDFs</h2>
+    <div class="pk-group" id="list" hidden></div>
+  </main>
+</div>
+<script src="/theme/app-kit.js"></script>
+<script type="module" src="app.js"></script>
+</body></html>

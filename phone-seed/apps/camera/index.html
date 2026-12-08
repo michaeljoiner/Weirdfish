@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<title>Camera</title>
+<link rel="stylesheet" href="/theme/fonts.css">
+<link rel="stylesheet" href="/theme/theme.css">
+<link rel="stylesheet" href="/theme/app-kit.css">
+<link rel="stylesheet" href="style.css">
+</head><body>
+<main id="finder">
+  <img id="live" alt="">
+  <div id="crop" class="crop"><div id="grid" class="grid" hidden></div><div id="level" class="level" hidden><div class="lvl-ref"><i></i><i></i></div><b id="lvl-line"></b><span id="lvl-x"></span><span id="lvl-c"></span></div></div>
+  <div id="flash"></div>
+  <div id="sflash"></div>
+  <div id="focus" class="focus" hidden><i class="track"></i><i class="sun"></i><b id="ev-label"></b></div>
+  <div id="lock-badge" class="lock-badge" hidden>AE/AF LOCK</div>
+  <div id="top" class="top">
+    <button id="torch" class="round-btn rot" aria-label="Flash" hidden><span class="bolt"></span><span class="slash"></span><b id="flash-a">A</b></button>
+    <button id="night" class="round-btn rot" aria-label="Night mode" hidden><span class="moon"></span></button>
+    <button id="res" class="round-btn rot res" aria-label="Video size" hidden>HD</button>
+    <button id="fps" class="round-btn rot res" aria-label="Frame rate" hidden>30</button>
+    <i class="grow"></i>
+    <button id="timer" class="round-btn rot" aria-label="Timer" hidden><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="13.5" r="7.5"/><path d="M12 9.5v4.5l2.5 1.5M9.5 3h5"/></svg><b id="timer-n"></b></button>
+    <button id="aspect" class="round-btn rot res" aria-label="Aspect ratio">4:3</button>
+    <button id="gear" class="round-btn rot" aria-label="Camera settings"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></button>
+  </div>
+  <div id="rec-time" class="rec-time" hidden><i></i><span>00:00</span></div>
+  <div id="hint" class="hint" hidden>Hold still</div>
+  <div id="count" class="count" hidden></div>
+  <div id="zoom-badge" class="zoom-badge" hidden></div>
+  <div id="dial" class="dial" hidden><div id="dial-track" class="dial-track"></div><i class="dial-mark"></i></div>
+  <button id="wb" class="round-btn rot res wb-btn" aria-label="White balance" hidden>AWB</button>
+  <div id="wbbar" class="wbbar" hidden></div>
+  <div id="lenses" class="lenses" hidden></div>
+  <button id="snap" class="snap rot" aria-label="Take a photo while recording" hidden><i></i></button>
+  <div id="msg" class="msg">
+    <div class="spin" id="spin"></div>
+    <b id="msg-title">Starting camera</b>
+    <p id="msg-text"></p>
+    <button id="retry" class="pk-btn on-dark" hidden>Try again</button>
+  </div>
+</main>
+<nav id="modes" class="modes" hidden>
+  <button data-mode="video">Video</button>
+  <button data-mode="photo" class="on">Photo</button>
+  <button data-mode="scan">Scan</button>
+</nav>
+<footer>
+  <button id="thumb" class="thumb rot" aria-label="Photos" disabled><img id="thumb-img" alt=""><span class="ring"></span></button>
+  <button id="shutter" class="shutter" aria-label="Take photo" disabled><i></i></button>
+  <button id="flip" class="round-btn rot" aria-label="Switch camera" disabled><span class="flip"></span></button>
+</footer>
+<div id="viewer" hidden>
+  <div class="viewer-top">
+    <button id="v-close" class="pk-ib on-dark" aria-label="Close"><svg class="pk-i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <span id="v-name"></span>
+    <span id="v-count"></span>
+  </div>
+  <div id="strip" class="strip"></div>
+  <div class="viewer-bar">
+    <button id="v-share" class="pk-btn on-dark">Share</button>
+    <button id="v-photos" class="pk-btn on-dark">All photos</button>
+    <button id="v-delete" class="pk-btn on-dark pk-danger">Delete</button>
+  </div>
+</div>
+<script src="/theme/app-kit.js"></script>
+<script src="app.js"></script>
+<script src="qr.js"></script>
+<script src="scan.js"></script>
+</body></html>

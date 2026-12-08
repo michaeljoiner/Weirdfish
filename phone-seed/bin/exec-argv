@@ -1,0 +1,46 @@
+#!/usr/bin/python3
+"""exec-argv TOKEN: run the argv phone-server stored for TOKEN, with no shell (shell/execargv.mjs).
+
+phone-server writes $XDG_RUNTIME_DIR/phone-launch/TOKEN.json (0600, a JSON list of strings) and starts this through
+`bin/hypr exec`; only the random token is in the command line, so nothing a notification or an app sent is parsed by
+a shell, Lua or Hyprland. Refuses anything but a 24-hex token, a private directory and a plain file of ours."""
+import json
+import os
+import re
+import stat
+import sys
+
+
+def main(args):
+    if len(args) != 1 or not re.fullmatch(r"[0-9a-f]{24}", args[0]):
+        print("exec-argv: bad token", file=sys.stderr)
+        return 2
+    run = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+    d = os.path.join(run, "phone-launch")
+    f = os.path.join(d, args[0] + ".json")
+    try:
+        sd, sf = os.lstat(d), os.lstat(f)
+    except OSError:
+        print("exec-argv: no such launch", file=sys.stderr)
+        return 3
+    for st in (sd, sf):
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            print("exec-argv: not private", file=sys.stderr)
+            return 3
+    if not stat.S_ISDIR(sd.st_mode) or not stat.S_ISREG(sf.st_mode):
+        print("exec-argv: not a plain file", file=sys.stderr)
+        return 3
+    try:
+        with open(f) as fh:
+            argv = json.load(fh)
+    except (OSError, ValueError):
+        return 4
+    if not (isinstance(argv, list) and argv and all(isinstance(a, str) and a and "\0" not in a for a in argv[:1])
+            and all(isinstance(a, str) and "\0" not in a for a in argv)):
+        print("exec-argv: bad argv", file=sys.stderr)
+        return 4
+    os.execvp(argv[0], argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

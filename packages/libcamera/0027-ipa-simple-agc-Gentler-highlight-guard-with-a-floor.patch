@@ -1,0 +1,56 @@
+From 83c6918abea439fec27cfb2aa06ced503f5a8d78 Mon Sep 17 00:00:00 2001
+From: camera lane <noreply@anthropic.com>
+Date: Sat, 7 Nov 2026 18:02:08 -0800
+Subject: [PATCH] ipa: simple: agc: Gentler highlight guard with a floor
+
+The guard (0023) took raw clipping of 2% and 5% as its limits and had no
+floor: a window or a lamp in the frame darkened the whole room. At the zoom
+handoff the ultrawide, which sees the window the main camera does not, came
+out a stop darker than the main camera on the same part of the scene.
+Hold at 4%, lower at 8%, and never more than 0.6 bins under the target.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/ipa/simple/algorithms/agc.cpp | 18 ++++++++++++------
+ 1 file changed, 12 insertions(+), 6 deletions(-)
+
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index 99e7d62..a2aada7 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -62,10 +62,15 @@ static constexpr double kMeterGamma = 2.2;
+ /*
+  * Highlight guard: with more than kClipHigh of the samples clipped exposure
+  * goes down even when the mean is on target; between kClipLow and kClipHigh
+- * it is not raised. A backlit scene can still be lifted with ExposureValue.
++ * it is not raised. It never takes the mean more than kGuardMaxBins under the
++ * target: a lamp or a window in the frame must not darken the whole room (the
++ * ultrawide, which sees the window the main camera does not, came out a stop
++ * darker at the zoom handoff with 2% and 5% and no floor). A backlit scene can
++ * still be lifted with ExposureValue.
+  */
+-static constexpr double kClipLow = 0.02;
+-static constexpr double kClipHigh = 0.05;
++static constexpr double kClipLow = 0.04;
++static constexpr double kClipHigh = 0.08;
++static constexpr double kGuardMaxBins = 0.6;
+ 
+ Agc::Agc()
+ {
+@@ -135,9 +140,10 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ 				   1.2, 4.6);
+ 	double error = target - exposureMSV;
+ 
+-	if (clipped > kClipHigh && context.activeState.agc.ev <= 0.0f)
+-		error = std::min(error, -std::min(1.0, 4.0 * (clipped - kClipHigh)) - kExposureSatisfactory - 0.05);
+-	else if (clipped > kClipLow && error > 0.0)
++	if (clipped > kClipHigh && context.activeState.agc.ev <= 0.0f && exposureMSV > target - kGuardMaxBins)
++		error = std::min(error, std::max(-std::min(1.0, 4.0 * (clipped - kClipHigh)) - kExposureSatisfactory - 0.05,
++						 (target - kGuardMaxBins) - exposureMSV));
++	else if (clipped > kClipLow && error > 0.0 && exposureMSV > target - kGuardMaxBins)
+ 		error = 0.0;
+ 
+ 	if (std::abs(error) <= kExposureSatisfactory)
+-- 
+2.54.0 (Apple Git-157)
+

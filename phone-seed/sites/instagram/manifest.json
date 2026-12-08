@@ -1,0 +1,9 @@
+{
+  "type": "webapp",
+  "name": "Instagram",
+  "url": "https://www.instagram.com/",
+  "themeColor": "#000000",
+  "color": "#ffffff",
+  "description": "Web app for www.instagram.com",
+  "icon": "icon.webp"
+}

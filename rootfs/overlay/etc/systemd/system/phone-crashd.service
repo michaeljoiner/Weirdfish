@@ -1,0 +1,26 @@
+# passcode (#120): records app and service crashes for Settings > Privacy > Diagnostics in /var/lib/phone-crash/app/
+# (format: tmp/passcode/diag120/FORMAT.md). Follows the journal with matches, so it sleeps between crashes.
+[Unit]
+Description=Phone crash recorder (Diagnostics)
+After=systemd-journald.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/lib/ovaltine/phone-crashd
+Restart=on-failure
+RestartSec=5
+Nice=10
+UMask=0022
+MemoryMax=128M
+NoNewPrivileges=yes
+ProtectSystem=strict
+# systemd makes /var/lib/phone-crash itself (world-readable: diagnostics.mjs reads it). Release images don't enable
+# phone-flightd, which used to be the only thing that created it, so without this the unit failed at NAMESPACE every
+# 5 s for ever on a fresh release image (seen in the 8.1 emulator walk on the PC, 2026-11-25).
+StateDirectory=phone-crash
+StateDirectoryMode=0755
+ReadWritePaths=/var/lib/phone-crash
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

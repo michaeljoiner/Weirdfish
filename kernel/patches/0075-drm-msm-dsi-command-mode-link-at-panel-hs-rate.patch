@@ -1,0 +1,90 @@
+From: dsi lane (2026-10-18)
+Subject: [PATCH 1/2] drm/msm/dsi: run command mode links at the panel's hs_rate
+
+DRAFT (dsi lane, Gemini analysis Part 1 bug 3). Applies to the #128 tree (patches 0002-0072).
+Pairs with 0002 (panel). Alone it changes nothing: no in-tree msm panel sets hs_rate.
+
+For a command mode panel, msm derives the DSI link rate from the mode clock: the porches stand for
+transfer overhead (see the comment above dsi_adjust_pclk_for_compression, and its FIXME about
+moving command mode to transfer time). A panel that is specified for a fixed lane rate has to
+express it as made-up porches, and the porch value then also depends on how the host counts the
+compressed bits. Downstream panels state the rate (qcom,mdss-dsi-panel-clockrate) and the SDE
+driver bursts every frame at it.
+
+struct mipi_dsi_device already carries this: hs_rate, "maximum lane frequency for high speed
+mode". mcde runs its HS clock at hs_rate and omapdrm uses it as the upper bound, both for
+command mode panels. Do the same in msm: in command mode with a D-PHY, run the byte clock at
+hs_rate / 8 when that is above what the mode needs, and scale the pixel clock by the same factor
+so the MDP keeps feeding the link. Video mode is untouched (the rate there is the pixel timing).
+The DSI OPP table check in dsi_mgr_bridge_mode_valid() goes through dsi_byte_clk_get_rate() and
+so sees the raised rate.
+
+On the OnePlus 10T (BOE RM692E5, 1080x2412, DSC 10 bpc / 10 bpp, 4 lanes) with stock porches,
+RGB101010 and hs_rate 1.1 GHz this gives byte 137.5 MHz (1.1 Gbps per lane, as today and as
+stock) and pclk 146.7 MHz (today 183.3 MHz with the 228 porch).
+
+Signed-off-by: (dsi lane draft, not for submission as is)
+---
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -174,6 +174,7 @@
+ 	unsigned int lanes;
+ 	enum mipi_dsi_pixel_format format;
+ 	unsigned long mode_flags;
++	unsigned long hs_rate;
+ 
+ 	/* lane data parsed via DT */
+ 	int dlane_swap;
+@@ -671,15 +672,41 @@
+ 	else
+ 		pclk_bpp = mult_frac(pclk_rate, bpp, 8 * lanes);
+ 
++	/*
++	 * A command mode panel has no pixel clock of its own: the mode only
++	 * gives the least link rate that still moves a frame within a refresh
++	 * period. When the panel states the lane rate it is specified for
++	 * (hs_rate), burst each frame at that rate instead, as downstream does
++	 * with qcom,mdss-dsi-panel-clockrate. A frame is then written well ahead
++	 * of the panel's scan-out, and the link goes back to LP sooner.
++	 */
++	if (!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) &&
++	    !msm_host->cphy_mode && msm_host->hs_rate)
++		pclk_bpp = max(pclk_bpp, msm_host->hs_rate / 8);
++
+ 	return pclk_bpp;
+ }
+ 
+ static void dsi_calc_pclk(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
+ {
+-	msm_host->pixel_clk_rate = dsi_get_pclk_rate(msm_host->mode, msm_host->dsc, is_bonded_dsi);
+-	msm_host->byte_clk_rate = dsi_byte_clk_get_rate(&msm_host->base, is_bonded_dsi,
+-							msm_host->mode);
++	unsigned long pclk_rate = dsi_get_pclk_rate(msm_host->mode, msm_host->dsc, is_bonded_dsi);
++	unsigned long byte_clk_rate = dsi_byte_clk_get_rate(&msm_host->base, is_bonded_dsi,
++							    msm_host->mode);
++	u32 bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);
++	unsigned long min_byte_clk_rate = mult_frac(pclk_rate, bpp,
++						    (msm_host->cphy_mode ? 16 : 8) *
++						    max_t(u32, msm_host->lanes, 1));
++
++	/*
++	 * If the byte clock was raised to the panel's hs_rate, raise the pixel
++	 * clock by the same factor, so that the MDP feeds the faster link.
++	 */
++	if (min_byte_clk_rate && byte_clk_rate > min_byte_clk_rate)
++		pclk_rate = mult_frac(pclk_rate, byte_clk_rate, min_byte_clk_rate);
+ 
++	msm_host->pixel_clk_rate = pclk_rate;
++	msm_host->byte_clk_rate = byte_clk_rate;
++
+ 	DBG("pclk=%lu, bclk=%lu", msm_host->pixel_clk_rate,
+ 				msm_host->byte_clk_rate);
+ }
+@@ -1726,6 +1753,7 @@
+ 	msm_host->lanes = dsi->lanes;
+ 	msm_host->format = dsi->format;
+ 	msm_host->mode_flags = dsi->mode_flags;
++	msm_host->hs_rate = dsi->hs_rate;
+ 	if (dsi->dsc) {
+ 		msm_host->dsc = dsi->dsc;
+ 		if (dsi->mode_flags & MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT)

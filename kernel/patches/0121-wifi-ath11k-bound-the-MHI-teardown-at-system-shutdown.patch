@@ -1,0 +1,47 @@
+From: hygiene lane <draft>
+Subject: [PATCH] wifi: ath11k: bound the MHI teardown at system shutdown
+
+ath11k_pci_shutdown() powers the device down with a graceful MHI teardown.
+mhi_pm_disable_transition() then polls MHICTRL.RESET and the ready bit, each
+with mhi_cntrl->timeout_ms, which ath11k sets to 20 s. A device whose
+firmware has stopped answering never acknowledges either, so the reboot
+waits 40 s in device_shutdown() before the SoC reset that follows anyway.
+
+On a OnePlus 10T (WCN6855) a clean reboot with the firmware wedged (89 "wmi
+command timeout" lines in the 5 minutes before it) took 53.5 s from the
+journal stopping to the next kernel, against 6.2 s for the clean reboots
+before and after with a working chip (issue #418).
+
+Cap the MHI timeouts at 2 s once shutdown starts. A healthy device answers
+in milliseconds, so the healthy path does not change.
+
+Draft (hygiene lane, 2026-10-18). Not compiled; passes git apply --check on
+the #138 tree. The 40 s figure is from the code; the kernel log of that
+shutdown was not captured (journald had stopped), so the match is by timing.
+---
+--- a/drivers/net/wireless/ath/ath11k/pci.c
++++ b/drivers/net/wireless/ath/ath11k/pci.c
+@@ -1207,6 +1207,8 @@
+ 	ath11k_ce_free_pipes(ab);
+ 	ath11k_core_free(ab);
+ }
++
++#define ATH11K_PCI_SHUTDOWN_MHI_TIMEOUT_MS	2000
+ 
+ static void ath11k_pci_shutdown(struct pci_dev *pdev)
+ {
+@@ -1221,6 +1223,14 @@
+ 
+ 	cancel_work_sync(&ab->reset_work);
+ 	cancel_work_sync(&ab->dump_work);
++
++	/* The system is going down and the SoC is reset right after the MHI
++	 * teardown. A healthy device acknowledges the MHI reset within
++	 * milliseconds; a hung one never does, and two polls of the default
++	 * 20 s timeout would hold the reboot for 40 s. Bound them.
++	 */
++	if (ab_pci->mhi_ctrl)
++		ab_pci->mhi_ctrl->timeout_ms = ATH11K_PCI_SHUTDOWN_MHI_TIMEOUT_MS;
+ 
+ 	ath11k_pci_power_down(ab, false);
+ }

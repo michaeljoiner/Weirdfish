@@ -1,0 +1,10 @@
+#!/bin/sh
+# Sleep hook (issue #1531, 2026-11-18): after a resume, check that ModemManager still lists the modem and restart
+# it if not (phone-cellular resume-check). ModemManager runs with --test-no-suspend-resume, which keeps the modem
+# across suspend; this is the guard if that ever fails. Costs one mmcli call per resume when all is well.
+# Never waits here: systemd keeps the system half-thawed until every hook returns.
+[ "$1" = post ] || exit 0
+systemctl is-active -q phone-cellular.service || exit 0
+systemd-run --no-block --quiet --collect --unit=phone-cellular-resume-check \
+  /usr/local/sbin/phone-cellular resume-check >/dev/null 2>&1
+exit 0

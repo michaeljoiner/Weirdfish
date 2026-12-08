@@ -1,0 +1,107 @@
+{
+  "ExtensionSettings": {
+    "ddkjiahejlhfcafbddmgiahcphecmpfh": {
+      "installation_mode": "normal_installed",
+      "update_url": "https://clients2.google.com/service/update2/crx"
+    }
+  },
+  "3rdparty": {
+    "extensions": {
+      "ddkjiahejlhfcafbddmgiahcphecmpfh": {
+        "disableFirstRunPage": true,
+        "showBlockedCount": false
+      }
+    }
+  },
+  "CommandLineFlagSecurityWarningsEnabled": false,
+  "AudioCaptureAllowedUrls": [
+    "https://voice.google.com"
+  ],
+  "NotificationsAllowedForUrls": [
+    "https://voice.google.com"
+  ],
+  "AutoplayAllowlist": [
+    "https://voice.google.com"
+  ],
+  "AutoLaunchProtocolsFromOrigins": [
+    {
+      "protocol": "intent",
+      "allowed_origins": [
+        "*"
+      ]
+    },
+    {
+      "protocol": "geo",
+      "allowed_origins": [
+        "*"
+      ]
+    },
+    {
+      "protocol": "maps",
+      "allowed_origins": [
+        "*"
+      ]
+    },
+    {
+      "protocol": "comgooglemaps",
+      "allowed_origins": [
+        "*"
+      ]
+    },
+    {
+      "protocol": "mailto",
+      "allowed_origins": [
+        "*"
+      ]
+    },
+    {
+      "protocol": "tel",
+      "allowed_origins": [
+        "*"
+      ]
+    },
+    {
+      "protocol": "sms",
+      "allowed_origins": [
+        "*"
+      ]
+    },
+    {
+      "protocol": "smsto",
+      "allowed_origins": [
+        "*"
+      ]
+    },
+    {
+      "protocol": "callto",
+      "allowed_origins": [
+        "*"
+      ]
+    },
+    {
+      "protocol": "market",
+      "allowed_origins": [
+        "*"
+      ]
+    },
+    {
+      "protocol": "itms-apps",
+      "allowed_origins": [
+        "*"
+      ]
+    },
+    {
+      "protocol": "itms-appss",
+      "allowed_origins": [
+        "*"
+      ]
+    }
+  ],
+  "ExternalProtocolDialogShowAlwaysOpenCheckbox": false,
+  "PromptForDownloadLocation": false,
+  "DefaultBrowserSettingEnabled": false,
+  "PrivacySandboxPromptEnabled": false,
+  "PromotionsEnabled": false,
+  "BrowserAddPersonEnabled": false,
+  "BrowserGuestModeEnabled": false
+}

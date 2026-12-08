@@ -1,0 +1,469 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# image-scan [ROOTFS_IMG] [BOOT_DIR]   (board task #320)
+# Read-only privacy audit of a built release rootfs image (ovaltine-root.img) and optional boot images
+# (boot.img, vendor_boot-release.img). Mounts the btrfs image read-only inside the ovaltine-build Docker
+# container and walks every subvolume (@, @home, @log, @cache, @var_tmp).
+# Reports file paths and counts ONLY. Never prints secrets, tokens, IMEIs, PINs, or matched lines.
+# Exit: 0 clean (0 blocking), 1 blocking hit, 2 usage/environment error.
+set -uo pipefail
+PORT=$(cd "$(dirname "$0")/../.." && pwd)
+IMG=${1:-$PORT/rootfs/out-release/ovaltine-root.img}
+BOOT_DIR=${2:-}
+DOCKER_IMAGE=${DOCKER_IMAGE:-ovaltine-build}
+
+[ -f "$IMG" ] || { echo "image-scan: rootfs image not found: $IMG" >&2; exit 2; }
+case "$IMG" in
+  "$PORT"/*) IMG_IN="/port/${IMG#"$PORT"/}" ;;
+  *) echo "image-scan: rootfs image must be under $PORT" >&2; exit 2 ;;
+esac
+BOOT_IN=""
+if [ -n "$BOOT_DIR" ]; then
+  case "$BOOT_DIR" in
+    "$PORT"/*) BOOT_IN="/port/${BOOT_DIR#"$PORT"/}" ;;
+    *) echo "image-scan: BOOT_DIR must be under $PORT" >&2; exit 2 ;;
+  esac
+fi
+
+docker image inspect "$DOCKER_IMAGE" >/dev/null 2>&1 || { echo "image-scan: Docker image $DOCKER_IMAGE not available" >&2; exit 2; }
+
+exec docker run --rm -i --privileged \
+  -v "$PORT":/port:ro \
+  -e IMG_IN="$IMG_IN" \
+  -e BOOT_IN="$BOOT_IN" \
+  "$DOCKER_IMAGE" python3 - <<'PY'
+import gzip, json, os, re, subprocess, sys, tempfile
+
+PORT = "/port"
+IMG = os.environ["IMG_IN"]
+BOOT_DIR = os.environ.get("BOOT_IN", "")
+
+block = 0
+def ok(msg):
+    print(f"ok     {msg}")
+
+def blk(msg, items=None):
+    global block
+    block += 1
+    print(f"BLOCK  {msg}")
+    if items:
+        for it in items[:15]:
+            print(f"         {it}")
+        if len(items) > 15:
+            print(f"         ... and {len(items) - 15} more")
+
+# Collect local deny literals from port/private/ (never printed!)
+needles = []
+def add_vals(obj):
+    if isinstance(obj, str) and len(obj.strip()) >= 6:
+        needles.append(obj.strip().encode())
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            add_vals(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            add_vals(v)
+
+priv_dir = os.path.join(PORT, "private")
+if os.path.isdir(priv_dir):
+    deny_f = os.path.join(priv_dir, "release-deny.txt")
+    if os.path.isfile(deny_f):
+        for line in open(deny_f, errors="replace"):
+            s = line.strip()
+            if len(s) >= 4:
+                needles.append(s.encode())
+    for fn in sorted(os.listdir(priv_dir)):
+        if fn.endswith(".json"):
+            try:
+                add_vals(json.load(open(os.path.join(priv_dir, fn))))
+            except Exception:
+                pass
+needles = list(dict.fromkeys(needles))
+
+dev_ssh_pub = None
+dev_pub_path = os.path.join(PORT, "keys/ovaltine_ed25519.pub")
+if os.path.isfile(dev_pub_path):
+    dev_ssh_pub = open(dev_pub_path, "rb").read().strip()
+
+mnt = tempfile.mkdtemp(prefix="imgscan-")
+try:
+    subprocess.run(["mount", "-o", "ro,loop", IMG, mnt], check=True)
+    print(f"image-scan: mounted {IMG} read-only (deny literals loaded: {len(needles)})")
+
+    root = os.path.join(mnt, "@")
+    home = os.path.join(mnt, "@home")
+    logd = os.path.join(mnt, "@log")
+
+    # 1. Accounts & shadow
+    shadow = os.path.join(root, "etc/shadow")
+    if os.path.isfile(shadow):
+        unlocked = []
+        for line in open(shadow, errors="replace"):
+            parts = line.strip().split(":")
+            if len(parts) >= 2 and parts[1] and not parts[1].startswith(("!", "*")):
+                unlocked.append(parts[0])
+        if unlocked:
+            blk(f"unlocked accounts in /etc/shadow: {len(unlocked)}", unlocked)
+        else:
+            ok("etc/shadow: all accounts locked")
+    else:
+        blk("etc/shadow missing")
+
+    # 2. sudoers.d
+    sudo_dir = os.path.join(root, "etc/sudoers.d")
+    if os.path.isdir(sudo_dir):
+        if os.path.exists(os.path.join(sudo_dir, "20-phone-agents")):
+            blk("etc/sudoers.d/20-phone-agents present in release image")
+        else:
+            ok("etc/sudoers.d/20-phone-agents absent")
+
+    # 3. Per-device system files: SSH host keys, machine-id, Wi-Fi, Bluetooth, sensors/registry, journals
+    ssh_hosts = []
+    ssh_dir = os.path.join(root, "etc/ssh")
+    if os.path.isdir(ssh_dir):
+        ssh_hosts = [f"etc/ssh/{f}" for f in sorted(os.listdir(ssh_dir)) if f.startswith("ssh_host_")]
+    if ssh_hosts:
+        blk(f"SSH host keys in image: {len(ssh_hosts)}", ssh_hosts)
+    else:
+        ok("etc/ssh: no ssh_host_* keys")
+
+    mid_path = os.path.join(root, "etc/machine-id")
+    mid_val = open(mid_path, errors="replace").read().strip() if os.path.isfile(mid_path) else ""
+    if mid_val in ("", "uninitialized"):
+        ok("etc/machine-id uninitialized")
+    else:
+        blk("etc/machine-id is initialized (non-empty machine id)")
+
+    nm_dir = os.path.join(root, "etc/NetworkManager/system-connections")
+    nm_files = [f for f in os.listdir(nm_dir)] if os.path.isdir(nm_dir) else []
+    if nm_files:
+        blk(f"Wi-Fi profiles in system-connections: {len(nm_files)}", [f"etc/NetworkManager/system-connections/{f}" for f in sorted(nm_files)])
+    else:
+        ok("etc/NetworkManager/system-connections empty")
+
+    bt_dir = os.path.join(root, "var/lib/bluetooth")
+    bt_files = []
+    if os.path.isdir(bt_dir):
+        for dp, _, fns in os.walk(bt_dir):
+            for fn in fns:
+                bt_files.append(os.path.relpath(os.path.join(dp, fn), root))
+    if bt_files:
+        blk(f"Bluetooth pairing files in image: {len(bt_files)}", sorted(bt_files))
+    else:
+        ok("var/lib/bluetooth empty")
+
+    reg_files = []
+    qcom_dir = os.path.join(root, "usr/share/qcom")
+    if os.path.isdir(qcom_dir):
+        for dp, _, fns in os.walk(qcom_dir):
+            if "/sensors/registry" in dp:
+                for fn in fns:
+                    reg_files.append(os.path.relpath(os.path.join(dp, fn), root))
+    if reg_files:
+        blk(f"per-device sensor calibration files in image: {len(reg_files)}", sorted(reg_files))
+    else:
+        ok("sensors/registry empty (0 files)")
+
+    j_files = []
+    for base in (os.path.join(root, "var/log/journal"), os.path.join(logd, "journal")):
+        if os.path.isdir(base):
+            for dp, _, fns in os.walk(base):
+                for fn in fns:
+                    j_files.append(os.path.relpath(os.path.join(dp, fn), mnt))
+    if j_files:
+        blk(f"systemd journal files in image: {len(j_files)}", sorted(j_files))
+    else:
+        ok("no systemd journal files")
+
+    # 4. Fingerprint templates / TA files
+    fp_hits = []
+    # 8.2: the image builds fpjv-backend, but its TA (OnePlus's uff_jv/uff_spi, copied from each phone's own odm at
+    # first boot into usr/local/lib/fpjv/ta) and the print store (var/lib/fp-jv) must be empty in a published image.
+    every = ("fprint", "fpjvd", "fp-jv", "fpjv/ta")
+    for base in (os.path.join(root, "var/lib/fprint"), os.path.join(root, "var/lib/fpjvd"), os.path.join(root, "var/lib/fp-jv"),
+                 os.path.join(root, "usr/local/lib/fpjv/ta"), os.path.join(root, "usr/lib/firmware")):
+        if not os.path.isdir(base):
+            continue
+        for dp, _, fns in os.walk(base):
+            for fn in fns:
+                if base.endswith(every) or fn.lower().endswith(".ta") or fn.startswith("uff_"):
+                    fp_hits.append(os.path.relpath(os.path.join(dp, fn), root))
+    if fp_hits:
+        blk(f"fingerprint/TA files in image: {len(fp_hits)}", sorted(fp_hits))
+    else:
+        ok("no fingerprint templates or .ta files")
+
+    # 5. @home clean-slate audit
+    users = sorted(os.listdir(home)) if os.path.isdir(home) else []
+    bad_home = []
+    for u in users:
+        uh = os.path.join(home, u)
+        if not os.path.isdir(uh):
+            continue
+        # Dev SSH key check
+        ak = os.path.join(uh, ".ssh/authorized_keys")
+        if dev_ssh_pub and os.path.isfile(ak) and dev_ssh_pub in open(ak, "rb").read():
+            bad_home.append(f"@home/{u}/.ssh/authorized_keys (matches dev key)")
+        # Forbidden user data dirs/files
+        for rel in (
+            ".ssh/id_rsa", ".ssh/id_ed25519", ".ssh/known_hosts",
+            ".claude", ".codex", ".gemini", ".config/opencode", ".config/gh",
+            ".config/chromium", ".local/share/phone/browser/chromium",
+            ".local/share/phone/maps.json", ".local/share/phone/notifications.json",
+            ".local/share/phone/accounts.json", ".local/share/phone/passwords.json",
+            ".local/share/phone/contacts.json", ".local/share/phone/calls.json",
+            ".local/share/phone/messages.json", ".local/share/phone/keyboard/user.tsv",
+            ".local/share/phone/keyboard/pinned.json", ".local/share/phone/keyboard/emoji-recent.json",
+            "phone/apps/instagram", "phone/apps/x",
+            "phone/apps/youtube", "phone/apps/yt-music", "phone/apps/yt-music-2",
+        ):
+            p = os.path.join(uh, rel)
+            if os.path.exists(p):
+                if os.path.isdir(p) and not os.listdir(p):
+                    continue
+                bad_home.append(f"@home/{u}/{rel}")
+        # Gmail ships on fresh images (board #355), but only as the stock web app: a manifest and an icon, nothing
+        # else (no profile, cookies or cached mail).
+        gm = os.path.join(uh, "phone/apps/gmail")
+        if os.path.isdir(gm):
+            extra = sorted(set(os.listdir(gm)) - {"manifest.json", "icon.png"})
+            if extra:
+                bad_home.append(f"@home/{u}/phone/apps/gmail: unexpected {', '.join(extra)}")
+        # Keyring: build-rootfs.sh creates an empty Default_keyring.keyring + default; block any stored secrets/items or other files.
+        kr_dir = os.path.join(uh, ".local/share/keyrings")
+        if os.path.isdir(kr_dir):
+            for kf in sorted(os.listdir(kr_dir)):
+                kp = os.path.join(kr_dir, kf)
+                if kf == "default":
+                    continue
+                if kf == "Default_keyring.keyring" and os.path.isfile(kp):
+                    raw = open(kp, "rb").read()
+                    if len(raw) <= 256 and b"secret=" not in raw.lower() and b"[1]" not in raw:
+                        continue
+                bad_home.append(f"@home/{u}/.local/share/keyrings/{kf}")
+        for media_dir in ("Pictures", "Videos", "Downloads", "Documents"):
+            md = os.path.join(uh, media_dir)
+            if os.path.isdir(md):
+                for dp, _, fns in os.walk(md):
+                    for fn in fns:
+                        bad_home.append(os.path.relpath(os.path.join(dp, fn), mnt))
+    if bad_home:
+        blk(f"personal/owner files in @home: {len(bad_home)}", sorted(bad_home))
+    else:
+        ok(f"@home clean ({', '.join(users) or 'empty'})")
+
+    # 6. Content scan in @home, /etc/phone, /usr/local for secrets & deny literals (paths + counts only!)
+    tok_rx = re.compile(
+        rb"(?:BEGIN [A-Z ]*PRIVATE KEY|sk-ant-[A-Za-z0-9_-]{20}|ghp_[A-Za-z0-9]{30}|"
+        rb"github_pat_[A-Za-z0-9_]{30}|xox[abp]-[0-9A-Za-z-]{10}|AKIA[0-9A-Z]{16}|"
+        rb"AIza[0-9A-Za-z_-]{35}|mgst_[A-Za-z0-9]{16}|oc_sk_[A-Za-z0-9]{16}|"
+        rb'^psk=|"refresh_token"\s*:\s*"[^"]|"access_token"\s*:\s*"[^"])',
+        re.M,
+    )
+    secret_hits = []
+    deny_hits = []
+    scan_roots = [home, os.path.join(root, "etc/phone"), os.path.join(root, "usr/local")]
+    for sr in scan_roots:
+        if not os.path.isdir(sr):
+            continue
+        for dp, dns, fns in os.walk(sr):
+            dns[:] = [d for d in dns if d not in ("node_modules", ".git", "__pycache__")]
+            for fn in fns:
+                fp = os.path.join(dp, fn)
+                if os.path.islink(fp) or not os.path.isfile(fp):
+                    continue
+                try:
+                    st = os.stat(fp)
+                    if st.st_size > 2 * 1024 * 1024:
+                        continue
+                    data = open(fp, "rb").read()
+                except OSError:
+                    continue
+                rel = os.path.relpath(fp, mnt)
+                if b"\x00" not in data[:4096]:
+                    n = len(tok_rx.findall(data))
+                    if n:
+                        secret_hits.append(f"{rel}: {n}")
+                if needles:
+                    dn = sum(data.count(x) for x in needles)
+                    if dn:
+                        deny_hits.append(f"{rel}: {dn}")
+    if secret_hits:
+        blk(f"secret/token patterns in image: {len(secret_hits)} files", secret_hits)
+    else:
+        ok("no secret/token patterns in @home, /etc/phone, /usr/local")
+    if deny_hits:
+        blk(f"private deny-list literals in image: {len(deny_hits)} files", deny_hits)
+    else:
+        ok("no private deny-list literals in @home, /etc/phone, /usr/local")
+
+    # 6b. An image whose account is not the build tree's has no leftovers of the tree's names: the port's account
+    # token "phoneuser" and the development phone's account (port/private/phone-user, never published).
+    old_names = ["phoneuser"]
+    try:
+        dn = open("/port/private/phone-user").readline().strip()
+        if re.fullmatch(r"[a-z][a-z0-9-]{0,30}", dn or ""):
+            old_names.append(dn)
+    except OSError:
+        pass
+    old_names = [n for n in old_names if n not in users]
+    if users and old_names:
+        m_rx = re.compile(b"|".join(re.escape(n.encode()) for n in old_names), re.I)
+        m_hits = []
+        for sr in scan_roots:
+            if not os.path.isdir(sr):
+                continue
+            for dp, dns, fns in os.walk(sr):
+                dns[:] = [d for d in dns if d not in ("node_modules", ".git", "__pycache__")]
+                for fn in fns:
+                    if fn == "en.words":
+                        continue
+                    fp = os.path.join(dp, fn)
+                    if os.path.islink(fp) or not os.path.isfile(fp):
+                        continue
+                    try:
+                        if os.stat(fp).st_size > 2 * 1024 * 1024:
+                            continue
+                        data = open(fp, "rb").read()
+                    except OSError:
+                        continue
+                    if b"\x00" in data[:4096]:
+                        continue
+                    n = len(m_rx.findall(data))
+                    if n:
+                        m_hits.append(f"{os.path.relpath(fp, mnt)}: {n}")
+        if m_hits:
+            blk(f"build-tree account name leftovers in the image: {len(m_hits)} files", m_hits)
+        else:
+            ok("no build-tree account name leftovers in @home, /etc/phone, /usr/local")
+
+    # 6b. Proprietary firmware (#322). An image without /var/lib/ovaltine-firmware/installed is a firmware-free image
+    # (the published one): it must hold no file whose sha256 is an "oem" row of tools/firmware/manifest.tsv, in the
+    # rootfs or in the boot ramdisk. An image built with the owner's firmware is marked installed and only reported.
+    import hashlib
+    oem = set()
+    mf = os.path.join(PORT, "tools/firmware/manifest.tsv")
+    if os.path.isfile(mf):
+        for line in open(mf, encoding="utf-8", errors="replace"):
+            f = line.rstrip("\n").split("\t")
+            if len(f) >= 3 and not line.startswith("#") and f[2] == "oem":
+                oem.add(f[1])
+    fw_free = not os.path.exists(os.path.join(root, "var/lib/ovaltine-firmware/installed"))
+    def sha_file(fp):
+        h = hashlib.sha256()
+        with open(fp, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    fw_hits = []
+    for d in ("usr/lib/firmware", "usr/lib/firmware-modem", "usr/share/qcom", "var/lib/phone-stock"):
+        base = os.path.join(root, d)
+        for dp, dn, fns in os.walk(base):
+            for fn in fns:
+                fp = os.path.join(dp, fn)
+                if os.path.isfile(fp) and not os.path.islink(fp):
+                    try:
+                        if sha_file(fp) in oem:
+                            fw_hits.append(os.path.relpath(fp, root))
+                    except OSError:
+                        pass
+    if not oem:
+        blk("tools/firmware/manifest.tsv has no oem rows: cannot check for proprietary firmware")
+    elif fw_free and fw_hits:
+        blk(f"firmware-free image (no var/lib/ovaltine-firmware/installed) holds proprietary oem firmware: {len(fw_hits)} files", fw_hits)
+    elif fw_free:
+        ok(f"firmware-free image: no oem firmware file in the rootfs ({len(oem)} manifest hashes checked)")
+    else:
+        print(f"note   image built with the owner's firmware: {len(fw_hits)} oem files (private image, never published)")
+
+    def cpio_oem(raw):
+        # newc entries: 110-byte header, name, file data, each 4-byte aligned
+        hits, i = [], 0
+        while i + 110 <= len(raw) and raw[i:i+6] in (b"070701", b"070702"):
+            fsz = int(raw[i+54:i+62], 16); nsz = int(raw[i+94:i+102], 16)
+            name = raw[i+110:i+110+nsz-1].decode(errors="replace")
+            j = (i + 110 + nsz + 3) & ~3
+            if name == "TRAILER!!!":
+                break
+            if fsz and hashlib.sha256(raw[j:j+fsz]).hexdigest() in oem:
+                hits.append(name)
+            i = (j + fsz + 3) & ~3
+        return hits
+
+    # 7. Optional boot images scan
+    boot_kver = None
+    if BOOT_DIR and os.path.isdir(BOOT_DIR):
+        vb = os.path.join(BOOT_DIR, "vendor_boot-release.img")
+        if os.path.isfile(vb):
+            r = subprocess.run(["unpack_bootimg", "--boot_img", vb, "--out", tempfile.mkdtemp(prefix="vb-")],
+                               capture_output=True, text=True)
+            out = r.stdout + "\n" + r.stderr
+            if "ovaltine.release=1" not in out:
+                blk("vendor_boot-release.img missing ovaltine.release=1 in cmdline")
+            elif re.search(r"androidboot\.serialno=[0-9a-f]+", out):
+                blk("vendor_boot-release.img cmdline contains androidboot.serialno")
+            else:
+                ok("vendor_boot-release.img cmdline has ovaltine.release=1 and no serialno")
+        bi = os.path.join(BOOT_DIR, "boot.img")
+        if os.path.isfile(bi):
+            bd = tempfile.mkdtemp(prefix="bi-")
+            subprocess.run(["unpack_bootimg", "--boot_img", bi, "--out", bd], capture_output=True, check=True)
+            rd = os.path.join(bd, "ramdisk")
+            if os.path.isfile(rd):
+                raw = gzip.decompress(open(rd, "rb").read())
+                bn = sum(raw.count(x) for x in needles) if needles else 0
+                rh = cpio_oem(raw)
+                if rh and fw_free:
+                    blk(f"boot.img ramdisk of a firmware-free release holds proprietary oem firmware: {len(rh)} files", rh)
+                elif oem:
+                    ok(f"boot.img ramdisk: {len(rh)} oem firmware files" + (" (firmware-free)" if not rh else ""))
+                if bn:
+                    blk(f"boot.img ramdisk matched private deny literals: {bn}")
+                elif b"PRIVATE KEY" in raw:
+                    blk("boot.img ramdisk contains PRIVATE KEY header")
+                else:
+                    ok("boot.img ramdisk clean (no private deny literals or keys)")
+            kf = os.path.join(bd, "kernel")
+            if os.path.isfile(kf):
+                kraw = open(kf, "rb").read()
+                if kraw[:2] == b"\x1f\x8b":
+                    kraw = gzip.decompress(kraw)
+                m = re.search(rb"Linux version (\S+)", kraw)
+                boot_kver = m.group(1).decode(errors="replace") if m else None
+
+    # 8. Kernel modules (#27: 8.2 shipped with an empty /usr/lib/modules: no dm-mod, so the firmware installer could
+    # not map vendor/odm, and no zram, fastrpc or camera modules). One kernel's modules, with .ko files and a
+    # modules.dep, and the same release as boot.img's kernel when the boot images are scanned.
+    mods = os.path.join(root, "usr/lib/modules")
+    kvers = sorted(d for d in os.listdir(mods) if os.path.isdir(os.path.join(mods, d))) if os.path.isdir(mods) else []
+    if len(kvers) != 1:
+        blk(f"/usr/lib/modules holds {len(kvers)} kernel releases (expected 1): {' '.join(kvers) or 'none'}")
+    else:
+        kd = os.path.join(mods, kvers[0])
+        nko = sum(1 for _, _, fs in os.walk(kd) for f in fs if re.search(r"\.ko(\.(xz|zst|gz))?$", f))
+        dep = os.path.join(kd, "modules.dep")
+        if nko == 0:
+            blk(f"/usr/lib/modules/{kvers[0]} has no .ko files")
+        elif not (os.path.isfile(dep) and os.path.getsize(dep) > 0):
+            blk(f"/usr/lib/modules/{kvers[0]} has {nko} .ko files but no modules.dep (depmod did not run)")
+        elif boot_kver is not None and boot_kver != kvers[0]:
+            blk(f"/usr/lib/modules/{kvers[0]} does not match boot.img's kernel {boot_kver}")
+        elif not (re.search(r"(^|/)dm[-_]mod\.ko(\.(xz|zst|gz))?:", open(dep, errors="replace").read(), re.M)
+                  or re.search(r"(^|/)dm[-_]mod\.ko$", open(os.path.join(kd, "modules.builtin"), errors="replace").read()
+                               if os.path.isfile(os.path.join(kd, "modules.builtin")) else "", re.M)):
+            # #44: the first-boot firmware copy maps vendor and odm with the device mapper
+            blk(f"/usr/lib/modules/{kvers[0]} has no dm-mod (modules.dep or modules.builtin): the firmware copy needs it")
+        else:
+            ok(f"/usr/lib/modules/{kvers[0]}: {nko} .ko files, modules.dep, dm-mod"
+               + (f", matches boot.img" if boot_kver else " (boot.img not scanned)"))
+
+finally:
+    subprocess.run(["umount", "-R", mnt], stderr=subprocess.DEVNULL)
+    try:
+        os.rmdir(mnt)
+    except OSError:
+        pass
+
+print(f"image-scan result: {block} blocking")
+sys.exit(0 if block == 0 else 1)
+PY

@@ -1,0 +1,338 @@
+diff --git a/src/libcamera/shaders/bayer_10p_hq.frag b/src/libcamera/shaders/bayer_10p_hq.frag
+new file mode 100644
+index 0000000..1d4367b
+--- /dev/null
++++ b/src/libcamera/shaders/bayer_10p_hq.frag
+@@ -0,0 +1,260 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * bayer_10p_hq.frag - fragment shader for MIPI CSI-2 packed raw Bayer 10 bit
++ * (2026, OnePlus 10T port). Written for this phone; no code from other
++ * implementations. Methods:
++ *
++ *  - Malvar, He and Cutler, "High-quality linear interpolation for
++ *    demosaicing of Bayer-patterned color images", ICASSP 2004: the 5x5
++ *    gradient-corrected kernels used when the output is about as large as
++ *    the input (stills).
++ *  - A box average of whole 2x2 Bayer quads when the output is much smaller
++ *    than the input (preview). The older shader evaluated one demosaic per
++ *    output pixel, which aliases and does not average noise when the frame
++ *    is shrunk 2x or more.
++ *
++ * All 10 bits are used (the older packed shader used the 8 high bits), and the
++ * result gets a small dither so the 8 bit output does not band.
++ */
++
++#ifdef GL_ES
++precision highp float;
++#endif
++
++#if !defined(RAW10P)
++#error This shader is for RAW10P only
++#endif
++
++varying vec2 textureOut;
++
++uniform vec2 tex_size;           /* frame size in pixels */
++uniform vec2 tex_step;           /* 1/(texture width - 1), 1/(height - 1) */
++uniform vec2 tex_bayer_first_red;
++
++uniform sampler2D tex_y;
++uniform vec3 awb;
++uniform mat3 ccm;
++uniform vec3 blacklevel;
++uniform float gamma;
++uniform float contrastExp;
++uniform sampler2D lsc;
++uniform float lsc_on;
++
++/* input pixels per output pixel (1 / scale) and the crop offset used at 1:1 */
++uniform float ds;
++uniform vec2 src_off;
++
++float texW;
++float texH;
++
++float apply_contrast(float value)
++{
++	if (value < 0.5)
++		return 0.5 * pow(value / 0.5, contrastExp);
++	else
++		return 1.0 - 0.5 * pow((1.0 - value) / 0.5, contrastExp);
++}
++
++/* mirror a pixel coordinate at the frame edges (keeps the Bayer phase) */
++float mirror(float v, float maxv)
++{
++	if (v < 0.0)
++		v = -v;
++	if (v > maxv)
++		v = 2.0 * maxv - v;
++	return clamp(v, 0.0, maxv);
++}
++
++/* the 8 high bits of pixel (x, y), 0..255 */
++float msb(float x, float y)
++{
++	float g = floor(x / 4.0);
++	float bi = g * 5.0 + (x - g * 4.0);
++	return floor(texture2D(tex_y, vec2((bi + 0.5) / texW, (y + 0.5) / texH)).r * 255.0 + 0.5);
++}
++
++/* the byte that holds the 2 low bits of the group of 4 pixels starting at 4 * g */
++float lsbByte(float g, float y)
++{
++	return floor(texture2D(tex_y, vec2((g * 5.0 + 4.5) / texW, (y + 0.5) / texH)).r * 255.0 + 0.5);
++}
++
++float lsbOf(float lb, float x)
++{
++	float k = x - floor(x / 4.0) * 4.0;
++	float d = (k < 0.5) ? 1.0 : ((k < 1.5) ? 4.0 : ((k < 2.5) ? 16.0 : 64.0));
++	return mod(floor(lb / d), 4.0);
++}
++
++/* full 10 bit value of pixel (x, y), 0..1 */
++float pix10(float x, float y)
++{
++	float g = floor(x / 4.0);
++	return (msb(x, y) * 4.0 + lsbOf(lsbByte(g, y), x)) / 1023.0;
++}
++
++/* 8 bit value of pixel (x, y) with the rounding bias removed, 0..1 */
++float pix8(float x, float y)
++{
++	return (msb(x, y) * 4.0 + 1.5) / 1023.0;
++}
++
++/* MHC demosaic at integer pixel (x, y), full 10 bit data */
++vec3 demosaicMHC(float x, float y)
++{
++	float xm = tex_size.x - 1.0;
++	float ym = tex_size.y - 1.0;
++
++	/* 5x5 window, columns -2..2 as .x of a vec, rows -2..2 */
++	float xs[5];
++	float ys[5];
++	for (int i = 0; i < 5; i++) {
++		xs[i] = mirror(x + float(i) - 2.0, xm);
++		ys[i] = mirror(y + float(i) - 2.0, ym);
++	}
++
++	/*
++	 * Only the 13 positions the kernels use: the centre, the four at
++	 * distance 1 and 2 on each axis and the four diagonals.
++	 */
++	float C  = pix10(xs[2], ys[2]);
++	float N  = pix10(xs[2], ys[1]);
++	float S  = pix10(xs[2], ys[3]);
++	float W  = pix10(xs[1], ys[2]);
++	float E  = pix10(xs[3], ys[2]);
++	float NN = pix10(xs[2], ys[0]);
++	float SS = pix10(xs[2], ys[4]);
++	float WW = pix10(xs[0], ys[2]);
++	float EE = pix10(xs[4], ys[2]);
++	float NW = pix10(xs[1], ys[1]);
++	float NE = pix10(xs[3], ys[1]);
++	float SW = pix10(xs[1], ys[3]);
++	float SE = pix10(xs[3], ys[3]);
++
++	float cross4 = N + S + W + E;
++	float ax2 = NN + SS + WW + EE;
++	float diag4 = NW + NE + SW + SE;
++
++	float gAtRB = (4.0 * C + 2.0 * cross4 - ax2) * 0.125;
++	float hor = (5.0 * C + 4.0 * (W + E) - (WW + EE) - diag4 + 0.5 * (NN + SS)) * 0.125;
++	float ver = (5.0 * C + 4.0 * (N + S) - (NN + SS) - diag4 + 0.5 * (WW + EE)) * 0.125;
++	float rbAtBR = (6.0 * C + 2.0 * diag4 - 1.5 * ax2) * 0.125;
++
++	vec2 alt = mod(vec2(x, y) + tex_bayer_first_red, 2.0);
++	bool evenCol = alt.x < 1.0;
++	bool evenRow = alt.y < 1.0;
++
++	vec3 rgb;
++	if (evenRow) {
++		if (evenCol)
++			rgb = vec3(C, gAtRB, rbAtBR);	/* R */
++		else
++			rgb = vec3(hor, C, ver);	/* G in an R row */
++	} else {
++		if (evenCol)
++			rgb = vec3(ver, C, hor);	/* G in a B row */
++		else
++			rgb = vec3(rbAtBR, gAtRB, C);	/* B */
++	}
++	return clamp(rgb, 0.0, 1.0);
++}
++
++/* average of one 2x2 Bayer quad whose top left pixel is (qx, qy), 8 bit data */
++vec3 quad(float qx, float qy)
++{
++	float xm = tex_size.x - 2.0;
++	float ym = tex_size.y - 2.0;
++	qx = clamp(qx, 0.0, xm);
++	qy = clamp(qy, 0.0, ym);
++
++	float a = pix8(qx, qy);
++	float b = pix8(qx + 1.0, qy);
++	float c = pix8(qx, qy + 1.0);
++	float d = pix8(qx + 1.0, qy + 1.0);
++
++	/* tex_bayer_first_red is the position of the red pixel inside the quad */
++	float fx = tex_bayer_first_red.x;
++	float fy = tex_bayer_first_red.y;
++	float r = (fy < 0.5) ? ((fx < 0.5) ? a : b) : ((fx < 0.5) ? c : d);
++	float bl = (fy < 0.5) ? ((fx < 0.5) ? d : c) : ((fx < 0.5) ? b : a);
++	float g = (a + b + c + d - r - bl) * 0.5;
++	return vec3(r, g, bl);
++}
++
++void main(void)
++{
++	texW = 1.0 / tex_step.x + 1.0;
++	texH = 1.0 / tex_step.y + 1.0;
++
++	vec3 rgb;
++	vec2 pos;		/* position in the frame, in pixels */
++
++	if (ds < 1.02) {
++		/* output is the input, cropped at the centre */
++		vec2 p = floor(gl_FragCoord.xy) + src_off;
++		pos = p + 0.5;
++		rgb = demosaicMHC(p.x, p.y);
++	} else if (ds < 1.5) {
++		/* a mild shrink: one MHC demosaic at the nearest pixel */
++		vec2 p = floor(gl_FragCoord.xy * ds);
++		pos = p + 0.5;
++		rgb = demosaicMHC(p.x, p.y);
++	} else {
++		/* box filter of quads over the footprint of this output pixel */
++		vec2 c = gl_FragCoord.xy * ds;
++		pos = c;
++		float k = clamp(ceil(ds * 0.5), 1.0, 4.0);
++		vec3 acc = vec3(0.0);
++		for (int j = 0; j < 4; j++) {
++			if (float(j) >= k)
++				break;
++			float oy = ((float(j) + 0.5) / k - 0.5) * ds;
++			for (int i = 0; i < 4; i++) {
++				if (float(i) >= k)
++					break;
++				float ox = ((float(i) + 0.5) / k - 0.5) * ds;
++				float qx = 2.0 * floor((c.x + ox) * 0.5);
++				float qy = 2.0 * floor((c.y + oy) * 0.5);
++				acc += quad(qx, qy);
++			}
++		}
++		rgb = acc / (k * k);
++	}
++
++	rgb = max(rgb - blacklevel, 0.0) / (1.0 - blacklevel);
++
++	/* Lens shading in linear light; nodes span the whole frame */
++	if (lsc_on > 0.5) {
++		vec2 lscSize = vec2(17.0, 13.0);
++		vec2 np = pos / tex_size;
++		vec2 lscCoord = (np * (lscSize - 1.0) + 0.5) / lscSize;
++		rgb *= 1.0 + 7.0 * texture2D(lsc, lscCoord).rgb;
++	}
++
++	/* White balance, saturating each channel at the sensor range */
++	rgb = clamp(rgb * awb, vec3(0.0), vec3(1.0));
++
++	rgb = ccm * rgb;
++
++	rgb = clamp(rgb, 0.0, 1.0);
++	rgb.r = apply_contrast(rgb.r);
++	rgb.g = apply_contrast(rgb.g);
++	rgb.b = apply_contrast(rgb.b);
++
++	rgb = pow(rgb, vec3(gamma));
++
++	/* Dither below one 8 bit step so smooth gradients do not band */
++	/*
++	 * Interleaved gradient noise: small arguments only. A sin() hash with
++	 * arguments above 65504 returned NaN on the Adreno 730 (half precision
++	 * range), which blanked the part of the frame past a diagonal.
++	 */
++	float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
++	rgb = clamp(rgb + (n - 0.5) / 255.0, 0.0, 1.0);
++
++#if defined (SWAP_BLUE)
++	gl_FragColor = vec4(rgb.bgr, 1.0);
++#else
++	gl_FragColor = vec4(rgb, 1.0);
++#endif
++}
+diff --git a/src/libcamera/shaders/meson.build b/src/libcamera/shaders/meson.build
+index c409ff9..b572cd4 100644
+--- a/src/libcamera/shaders/meson.build
++++ b/src/libcamera/shaders/meson.build
+@@ -3,6 +3,7 @@
+ # List of shader files to convert to header hex
+ # for the purposes of inclusion in OpenGL debayering
+ shader_files = files([
++    'bayer_10p_hq.frag',
+     'bayer_1x_packed.frag',
+     'bayer_unpacked.frag',
+     'bayer_unpacked.vert',
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index bbcf972..83cdf84 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -123,6 +123,8 @@ int DebayerEGL::getShaderVariableLocations(void)
+ 	contrastExpUniformDataIn_ = glGetUniformLocation(programId_, "contrastExp");
+ 	lscUniformDataIn_ = glGetUniformLocation(programId_, "lsc");
+ 	lscOnUniformDataIn_ = glGetUniformLocation(programId_, "lsc_on");
++	dsUniform_ = glGetUniformLocation(programId_, "ds");
++	srcOffUniform_ = glGetUniformLocation(programId_, "src_off");
+ 
+ 	textureUniformStep_ = glGetUniformLocation(programId_, "tex_step");
+ 	textureUniformSize_ = glGetUniformLocation(programId_, "tex_size");
+@@ -230,7 +232,17 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 			glFormat_ = GL_RG;
+ 			bytesPerPixel_ = 2;
+ 		} else {
+-			fragmentShaderData = bayer_1x_packed_frag;
++			/*
++			 * 10 bit packed: the shader that uses all 10 bits, demosaics
++			 * with MHC and averages Bayer quads when shrinking. The old
++			 * 8 bit shader stays available with LIBCAMERA_SOFTISP_HQ=0.
++			 */
++			const char *hq = utils::secure_getenv("LIBCAMERA_SOFTISP_HQ");
++			hqShader_ = !(hq && std::string(hq) == "0");
++			if (hqShader_)
++				fragmentShaderData = bayer_10p_hq_frag;
++			else
++				fragmentShaderData = bayer_1x_packed_frag;
+ 			vertexShaderData = identity_vert;
+ 			shaderStridePixels_ = width_;
+ 		}
+@@ -465,6 +477,12 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	glUniform1f(textureUniformStrideFactor_, Stride);
+ 	glUniformMatrix4fv(textureUniformProjMatrix_, 1, GL_FALSE, projMatrix);
+ 
++	if (dsUniform_ >= 0)
++		glUniform1f(dsUniform_, 1.0f / scale);
++	if (srcOffUniform_ >= 0)
++		glUniform2f(srcOffUniform_, static_cast<float>(window_.x),
++			    static_cast<float>(window_.y));
++
+ 	LOG(Debayer, Debug) << "vertexIn " << attributeVertex_ << " textureIn " << attributeTexture_
+ 			    << " tex_y " << textureUniformBayerDataIn_
+ 			    << " tex_step " << textureUniformStep_
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index 412d0f4..fa8cb6c 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -115,6 +115,10 @@ private:
+ 	/* Lens shading: a kLscGridWidth x kLscGridHeight RGBA texture, gain = 1 + 7 * value */
+ 	GLint lscUniformDataIn_ = -1;
+ 	GLint lscOnUniformDataIn_ = -1;
++	/* hq shader: input pixels per output pixel, crop offset at 1:1 */
++	GLint dsUniform_ = -1;
++	GLint srcOffUniform_ = -1;
++	bool hqShader_ = false;
+ 	GLuint lscTexture_ = 0;
+ 	bool lscUploaded_ = false;
+ 	std::array<float, DebayerParams::kLscGridSize> lscR_{};

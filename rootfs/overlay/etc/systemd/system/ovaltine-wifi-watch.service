@@ -1,0 +1,16 @@
+[Unit]
+Description=Reset the Wi-Fi chip when its firmware wedges (WMI command timeouts and no traffic; issue #342, #410)
+Documentation=file:///usr/lib/ovaltine/ovaltine-wifi-reset
+After=systemd-journald.service NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/ovaltine/ovaltine-wifi-reset watch
+Restart=on-failure
+RestartSec=30
+Nice=10
+# Blocks on the journal; wakes only for a matching kernel line.
+MemoryMax=48M
+
+[Install]
+WantedBy=multi-user.target

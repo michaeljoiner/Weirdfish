@@ -1,0 +1,4 @@
+# The WCN6855 has no MAC in OTP and ath11k makes up a new one every boot: give wlp1s0 the factory WLAN
+# address from the oplusdycnvbk NV backup (NV 4678) when it appears, before NetworkManager takes it up
+# (NetworkManager waits for udev to finish with the device). /usr/lib/ovaltine/ovaltine-macs has the details.
+SUBSYSTEM=="net", ACTION=="add", DRIVERS=="ath11k_pci", ATTR{type}=="1", RUN+="/usr/lib/ovaltine/ovaltine-macs wlan $attr{ifindex}"

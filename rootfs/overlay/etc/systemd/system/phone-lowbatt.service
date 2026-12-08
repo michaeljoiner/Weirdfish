@@ -1,0 +1,8 @@
+[Unit]
+Description=Power off cleanly when the battery reaches stock's cut-off (3300 mV per cell)
+# started by /etc/udev/rules.d/86-phone-lowbatt.rules on battery change events under 3.5 V per cell or 15%;
+# the script decides (see its header), and re-arms a wake timer while the pack is low
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/phone-lowbatt

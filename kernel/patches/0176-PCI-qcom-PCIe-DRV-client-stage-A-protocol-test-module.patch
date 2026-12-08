@@ -1,0 +1,344 @@
+From: Agent 30 (kernel #106) <draft>
+Subject: [PATCH] PCI: qcom: PCIe DRV client, stage A (protocol test module)
+
+The ADSP on SM8450/SM8475 announces an rpmsg channel "pcie_drv" (seen unbound on the OnePlus 10T with kernel
+#177): the remote half of stock's PCIe DRV, which holds the Wi-Fi link in L1ss while the CPUs sleep so the WCN6855
+keeps its firmware across suspend. This module binds the channel and sends the DRV commands by hand through
+debugfs (/sys/kernel/debug/qcom_pcie_drv/cmd), logging each ACK. It changes no clock or power state: stage B, the
+hand-off in the controller's suspend path, waits for this to show the ADSP accepts the commands. Message format
+from the vendor pci-msm.c (msm-5.10, SM8475). Built as a module (CONFIG_PCIE_QCOM_DRV=m): nothing happens unless
+it is loaded.
+---
+--- a/drivers/pci/controller/dwc/Kconfig
++++ b/drivers/pci/controller/dwc/Kconfig
+@@ -330,6 +330,15 @@
+ 	  PCIe controller uses the DesignWare core plus Qualcomm-specific
+ 	  hardware wrappers.
+ 
++config PCIE_QCOM_DRV
++	tristate "Qualcomm PCIe DRV (ADSP link hand-off) client, protocol test"
++	depends on PCIE_QCOM && RPMSG && DEBUG_FS
++	help
++	  Binds the "pcie_drv" rpmsg channel the ADSP announces on SM8450/SM8475
++	  and lets a tester send the DRV commands (hand-off, L1ss sleep, power
++	  collapse) by hand through debugfs, logging the ADSP's answers. It does
++	  not change any clock or power state by itself. Say M to test.
++
+ config PCIE_QCOM_EP
+ 	tristate "Qualcomm PCIe controller (endpoint mode)"
+ 	depends on OF && (ARCH_QCOM || COMPILE_TEST)
+--- a/drivers/pci/controller/dwc/Makefile
++++ b/drivers/pci/controller/dwc/Makefile
+@@ -21,6 +21,7 @@
+ obj-$(CONFIG_PCI_LAYERSCAPE_EP) += pci-layerscape-ep.o
+ obj-$(CONFIG_PCIE_QCOM_COMMON) += pcie-qcom-common.o
+ obj-$(CONFIG_PCIE_QCOM) += pcie-qcom.o
++obj-$(CONFIG_PCIE_QCOM_DRV) += pcie-qcom-drv.o
+ obj-$(CONFIG_PCIE_QCOM_EP) += pcie-qcom-ep.o
+ obj-$(CONFIG_PCIE_ARMADA_8K) += pcie-armada8k.o
+ obj-$(CONFIG_PCIE_ARTPEC6) += pcie-artpec6.o
+--- /dev/null
++++ b/drivers/pci/controller/dwc/pcie-qcom-drv.c
+@@ -0,0 +1,302 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm PCIe DRV (resource hand-off to the ADSP) client, stage A: protocol only.
++ *
++ * On SM8450/SM8475 the ADSP (LPASS) can hold a PCIe link in L1ss while the application CPUs sleep, so a Wi-Fi
++ * chip stays up and keeps its firmware across system suspend (stock: "qcom,drv-supported" on the controller,
++ * an rpmsg channel "pcie_drv" announced by the ADSP). Mainline has no client for it.
++ *
++ * This module binds that channel and lets a tester send each command by hand through debugfs, logging the ADSP's
++ * answer. It changes no clock, interconnect, regulator or power domain: wiring the hand-off into the controller's
++ * suspend path (stage B) waits for this to show the ADSP accepts the commands.
++ *
++ *   echo "enable 0"          > /sys/kernel/debug/qcom_pcie_drv/cmd    hand RC 0 over (DRV ENABLE)
++ *   echo "disable 0"         > .../cmd                                take it back (DRV DISABLE)
++ *   echo "l1ss_sleep_on 0 5" > .../cmd                                L1ss sleep on, timeout 5 ms
++ *   echo "l1ss_sleep_off 0"  > .../cmd
++ *   echo "pc_off 0" / "pc_on 0"                                       DRV power collapse off / on
++ *   cat /sys/kernel/debug/qcom_pcie_drv/cmd                           last command, sequence, result
++ *
++ * Message format, from the vendor driver (pci-msm.c, msm-5.10, SM8475): a packed 24-byte header (version 1.0,
++ * message id, sequence, reply sequence, payload size, device id) and a 16-byte payload (command, device id,
++ * argument). The ADSP answers each command with an ACK message (id 0xa) echoing the sequence in reply_seq and a
++ * u32 status, 0 meaning accepted.
++ */
++#include <linux/completion.h>
++#include <linux/debugfs.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/rpmsg.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/unaligned.h>
++
++#define DRV_MAJOR		1
++#define DRV_MINOR		0
++#define DRV_SEQ_RESV		0xffff
++#define DRV_ACK_TIMEOUT_MS	1000
++#define DRV_MAX_RC		3
++
++enum qcom_pcie_drv_cmd {
++	DRV_CMD_ENABLE			= 0xc0000000,
++	DRV_CMD_DISABLE			= 0xc0000001,
++	DRV_CMD_ENABLE_L1SS_SLEEP	= 0xc0000005,
++	DRV_CMD_DISABLE_L1SS_SLEEP	= 0xc0000006,
++	DRV_CMD_DISABLE_PC		= 0xc0000007,
++	DRV_CMD_ENABLE_PC		= 0xc0000008,
++};
++
++enum qcom_pcie_drv_msg_id {
++	DRV_MSG_ID_ACK = 0xa,
++	DRV_MSG_ID_CMD = 0xc,
++	DRV_MSG_ID_EVT = 0xe,
++};
++
++struct qcom_pcie_drv_header {
++	__le16 major_ver;
++	__le16 minor_ver;
++	__le16 msg_id;
++	__le16 seq;
++	__le16 reply_seq;
++	__le16 payload_size;
++	__le32 dev_id;
++	u8 reserved[8];
++} __packed;
++
++struct qcom_pcie_drv_tre {
++	__le32 dword[4];
++} __packed;
++
++struct qcom_pcie_drv_msg {
++	struct qcom_pcie_drv_header hdr;
++	struct qcom_pcie_drv_tre pkt;
++} __packed;
++
++static_assert(sizeof(struct qcom_pcie_drv_header) == 24);
++static_assert(sizeof(struct qcom_pcie_drv_msg) == 40);
++
++struct qcom_pcie_drv {
++	struct rpmsg_device *rpdev;
++	struct mutex lock;		/* one command in flight */
++	struct completion ack;
++	u16 seq;
++	u16 wait_seq;
++	int status;			/* of the last ACK: 0 accepted, >0 the ADSP's status, <0 a local error */
++	char last[96];
++	struct dentry *dir;
++};
++
++static struct qcom_pcie_drv *drv;
++
++/* Send one command for root complex dev_id and wait for the ADSP's ACK. Returns 0 when accepted. */
++static int qcom_pcie_drv_send(struct qcom_pcie_drv *d, u32 dev_id, u32 cmd, u32 arg)
++{
++	struct qcom_pcie_drv_msg msg = {};
++	int ret;
++
++	mutex_lock(&d->lock);
++	if (!d->rpdev) {
++		ret = -ENODEV;
++		goto out;
++	}
++
++	reinit_completion(&d->ack);
++	d->wait_seq = d->seq++;
++	if (d->seq == DRV_SEQ_RESV)
++		d->seq = 0;
++	d->status = -EINPROGRESS;
++
++	msg.hdr.major_ver = cpu_to_le16(DRV_MAJOR);
++	msg.hdr.minor_ver = cpu_to_le16(DRV_MINOR);
++	msg.hdr.msg_id = cpu_to_le16(DRV_MSG_ID_CMD);
++	msg.hdr.seq = cpu_to_le16(d->wait_seq);
++	msg.hdr.payload_size = cpu_to_le16(sizeof(msg.pkt));
++	msg.hdr.dev_id = cpu_to_le32(dev_id);
++	msg.pkt.dword[0] = cpu_to_le32(cmd);
++	msg.pkt.dword[1] = cpu_to_le32(dev_id);
++	msg.pkt.dword[2] = cpu_to_le32(arg);
++
++	ret = rpmsg_send(d->rpdev->ept, &msg, sizeof(msg));
++	if (ret) {
++		dev_err(&d->rpdev->dev, "cmd %#x rc %u: send failed: %d\n", cmd, dev_id, ret);
++		goto out;
++	}
++
++	if (!wait_for_completion_timeout(&d->ack, msecs_to_jiffies(DRV_ACK_TIMEOUT_MS))) {
++		dev_err(&d->rpdev->dev, "cmd %#x rc %u seq %u: no ACK in %u ms\n", cmd, dev_id, d->wait_seq,
++			DRV_ACK_TIMEOUT_MS);
++		ret = -ETIMEDOUT;
++		goto out;
++	}
++	ret = d->status ? -EIO : 0;
++	dev_info(&d->rpdev->dev, "cmd %#x rc %u arg %u seq %u: ACK status %d\n", cmd, dev_id, arg, d->wait_seq,
++		 d->status);
++out:
++	scnprintf(d->last, sizeof(d->last), "cmd %#x rc %u arg %u seq %u result %d status %d\n", cmd, dev_id, arg,
++		  d->wait_seq, ret, d->status);
++	mutex_unlock(&d->lock);
++	return ret;
++}
++
++static int qcom_pcie_drv_cb(struct rpmsg_device *rpdev, void *data, int len, void *priv, u32 src)
++{
++	struct qcom_pcie_drv *d = dev_get_drvdata(&rpdev->dev);
++	struct qcom_pcie_drv_header *hdr;
++	u16 id, plen;
++
++	while (len >= (int)sizeof(*hdr)) {
++		hdr = data;
++		id = le16_to_cpu(hdr->msg_id);
++		plen = le16_to_cpu(hdr->payload_size);
++		data += sizeof(*hdr);
++		len -= sizeof(*hdr);
++		if (plen > len) {
++			dev_err(&rpdev->dev, "message id %#x: payload %u past the end (%d left)\n", id, plen, len);
++			return -EINVAL;
++		}
++
++		if (id == DRV_MSG_ID_ACK && plen == sizeof(u32)) {
++			u16 rseq = le16_to_cpu(hdr->reply_seq);
++			u32 status = get_unaligned_le32(data);
++
++			if (rseq == d->wait_seq && d->status == -EINPROGRESS) {
++				d->status = status;
++				complete(&d->ack);
++			} else {
++				dev_warn(&rpdev->dev, "stray ACK reply_seq %u status %u (waiting for %u)\n", rseq,
++					 status, d->wait_seq);
++			}
++		} else {
++			dev_info(&rpdev->dev, "message id %#x dev %u, %u payload bytes (not handled)\n", id,
++				 le32_to_cpu(hdr->dev_id), plen);
++		}
++		data += plen;
++		len -= plen;
++	}
++	return 0;
++}
++
++static ssize_t qcom_pcie_drv_cmd_write(struct file *file, const char __user *ubuf, size_t count, loff_t *ppos)
++{
++	struct qcom_pcie_drv *d = file->private_data;
++	char buf[48], op[24];
++	u32 rc, arg = 0, cmd;
++	int n, ret;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	n = sscanf(buf, "%23s %u %u", op, &rc, &arg);
++	if (n < 2 || rc >= DRV_MAX_RC)
++		return -EINVAL;
++
++	if (!strcmp(op, "enable"))
++		cmd = DRV_CMD_ENABLE;
++	else if (!strcmp(op, "disable"))
++		cmd = DRV_CMD_DISABLE;
++	else if (!strcmp(op, "l1ss_sleep_on"))
++		cmd = DRV_CMD_ENABLE_L1SS_SLEEP;
++	else if (!strcmp(op, "l1ss_sleep_off"))
++		cmd = DRV_CMD_DISABLE_L1SS_SLEEP;
++	else if (!strcmp(op, "pc_off"))
++		cmd = DRV_CMD_DISABLE_PC;
++	else if (!strcmp(op, "pc_on"))
++		cmd = DRV_CMD_ENABLE_PC;
++	else
++		return -EINVAL;
++
++	if (cmd == DRV_CMD_ENABLE_L1SS_SLEEP && n < 3)
++		arg = 5;		/* stock qcom,drv-l1ss-timeout-us = 5000 */
++
++	ret = qcom_pcie_drv_send(d, rc, cmd, arg);
++	return ret ? ret : count;
++}
++
++static ssize_t qcom_pcie_drv_cmd_read(struct file *file, char __user *ubuf, size_t count, loff_t *ppos)
++{
++	struct qcom_pcie_drv *d = file->private_data;
++	char buf[sizeof(d->last) + 32];
++	int n;
++
++	mutex_lock(&d->lock);
++	n = scnprintf(buf, sizeof(buf), "channel %s\n%s", d->rpdev ? "up" : "down",
++		      d->last[0] ? d->last : "no command sent\n");
++	mutex_unlock(&d->lock);
++	return simple_read_from_buffer(ubuf, count, ppos, buf, n);
++}
++
++static const struct file_operations qcom_pcie_drv_cmd_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = qcom_pcie_drv_cmd_read,
++	.write = qcom_pcie_drv_cmd_write,
++	.llseek = default_llseek,
++};
++
++static int qcom_pcie_drv_probe(struct rpmsg_device *rpdev)
++{
++	mutex_lock(&drv->lock);
++	drv->rpdev = rpdev;
++	mutex_unlock(&drv->lock);
++	dev_set_drvdata(&rpdev->dev, drv);
++	dev_info(&rpdev->dev, "PCIe DRV channel up (stage A: manual commands only)\n");
++	return 0;
++}
++
++static void qcom_pcie_drv_remove(struct rpmsg_device *rpdev)
++{
++	mutex_lock(&drv->lock);
++	drv->rpdev = NULL;
++	mutex_unlock(&drv->lock);
++}
++
++static const struct rpmsg_device_id qcom_pcie_drv_ids[] = {
++	{ .name = "pcie_drv" },
++	{ }
++};
++MODULE_DEVICE_TABLE(rpmsg, qcom_pcie_drv_ids);
++
++static struct rpmsg_driver qcom_pcie_drv_driver = {
++	.drv.name = "qcom-pcie-drv",
++	.id_table = qcom_pcie_drv_ids,
++	.probe = qcom_pcie_drv_probe,
++	.remove = qcom_pcie_drv_remove,
++	.callback = qcom_pcie_drv_cb,
++};
++
++static int __init qcom_pcie_drv_init(void)
++{
++	int ret;
++
++	drv = kzalloc(sizeof(*drv), GFP_KERNEL);
++	if (!drv)
++		return -ENOMEM;
++	mutex_init(&drv->lock);
++	init_completion(&drv->ack);
++	drv->dir = debugfs_create_dir("qcom_pcie_drv", NULL);
++	debugfs_create_file("cmd", 0600, drv->dir, drv, &qcom_pcie_drv_cmd_fops);
++
++	ret = register_rpmsg_driver(&qcom_pcie_drv_driver);
++	if (ret) {
++		debugfs_remove_recursive(drv->dir);
++		kfree(drv);
++	}
++	return ret;
++}
++module_init(qcom_pcie_drv_init);
++
++static void __exit qcom_pcie_drv_exit(void)
++{
++	unregister_rpmsg_driver(&qcom_pcie_drv_driver);
++	debugfs_remove_recursive(drv->dir);
++	kfree(drv);
++}
++module_exit(qcom_pcie_drv_exit);
++
++MODULE_DESCRIPTION("Qualcomm PCIe DRV (ADSP link hand-off) client, protocol test stage");
++MODULE_LICENSE("GPL");

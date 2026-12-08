@@ -1,0 +1,201 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# public-tree [--list | --scan | --scan-public | --stage DIR]   (board task #174)
+# Builds the public copy of the port from an allow list (tools/release/public-allow.txt), never from the whole tree.
+#   --list        the files that would be published, with the total size
+#   --scan        (default) search those files for things that must not ship; prints file names and counts, never
+#                 the matching text. Exit 1 on a blocking hit.
+#   --scan-public the same checks, for CI in the published repository (#3): the two checks fed by private/ files
+#                 (release-deny.txt, owner-patterns.txt), which are never published, are skipped with a note when the
+#                 file is missing instead of blocking. Every other check still blocks. Not a release gate: use --scan.
+#   --stage DIR   --scan, then copy the files into DIR (must be new or empty), with tools/release/public.gitignore
+#                 as its .gitignore. Refuses on a blocking hit.
+# It only reads the port and writes DIR. It uploads nothing: publishing is the owner's step.
+# Blocking: private key headers, the development phone's identifiers (literal strings, one per line, in
+# port/private/release-deny.txt, which is never published), hardware addresses, IMEI-like numbers, /Users/ paths,
+# private network addresses, the owner's first name and the private tracker's name (#332; since #334 in no file at
+# all, the legal notices included, except upstream data listed in public-scan-ok.txt under "owner", and since #14 the
+# LICENSE copyright line and links to the public repository, see OWNER_STRIP; the patterns are
+# split with [] so this file does not match itself). #334 added the
+# owner's identity (regexes in private/owner-patterns.txt, never published), personal mail addresses, tailnet
+# addresses, push and webhook endpoints, more service token shapes, credentials in URLs, Wi-Fi passphrases and
+# location coordinates precise to about 10 m.
+# --stage was run end to end from WSL for #81 and #92 (2026-12-07). It copies files only: the one commit is made by hand
+# (docs/launch/PUBLISH.md in the development tree).
+set -uo pipefail
+PORT=$(cd "$(dirname "$0")/../.." && pwd)
+ALLOW=$PORT/tools/release/public-allow.txt
+DENY=$PORT/private/release-deny.txt
+OKF=$PORT/tools/release/public-scan-ok.txt
+MODE=${1:---scan}; DIR=${2:-}
+case $MODE in --list|--scan|--scan-public) ;; --stage) [ -n "$DIR" ] || { echo "usage: public-tree --stage DIR"; exit 2; } ;; *) sed -n '3,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;; esac
+W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
+grep -vE '^(#|\?|-|$)' "$ALLOW" | awk '{print $1}' > "$W/inc"
+grep -E '^-' "$ALLOW" | sed 's/^-//' > "$W/exc"
+cd "$PORT" || exit 2
+missing=0
+while read -r p; do [ -e "$p" ] || { echo "allow list: $p does not exist"; missing=$((missing + 1)); }; done < "$W/inc"
+# rsync resolves the list the same way --stage will copy it
+rsync -a -n --out-format='%n' --exclude-from="$W/exc" -r --files-from="$W/inc" "$PORT/" "$W/none/" 2>/dev/null \
+  | while read -r f; do [ -f "$f" ] && echo "$f"; done | sort -u > "$W/files"
+n=$(wc -l < "$W/files" | tr -d ' ')
+if [ "$MODE" = --list ]; then
+  cat "$W/files"
+  kb=$(tr '\n' '\0' < "$W/files" | xargs -0 du -k 2>/dev/null | awk '{s+=$1} END {print s+0}')
+  echo "public-tree: $n files, $((kb / 1024)) MB, $missing allow-list paths missing"
+  exit 0
+fi
+block=0
+check() { # check KIND BLOCKING GREP_ARGS...
+  local kind=$1 blocking=$2; shift 2
+  tr '\n' '\0' < "$W/files" | xargs -0 grep -I -c "$@" 2>/dev/null | grep -v ':0$' > "$W/all" || true
+  if [ -n "${STRIP:-}" ]; then   # #14: count again with the allowed exact strings cut out of each line
+    local h f s c
+    while IFS= read -r h; do
+      f=${h%:*}; s=$STRIP; [ "$f" = LICENSE ] && [ -n "${STRIP_LICENSE:-}" ] && s="$s|$STRIP_LICENSE"
+      c=$(sed -E "s#$s##g" "$f" | grep -I -c "$@"); [ "${c:-0}" = 0 ] || echo "$f:$c"
+    done < "$W/all" > "$W/all2"
+    mv "$W/all2" "$W/all"
+  fi
+  : > "$W/hits"; local key=${kind%% *} seen=0
+  while IFS= read -r h; do   # drop files a person has reviewed for this kind (tools/release/public-scan-ok.txt)
+    if grep -qE "^$key +${h%:*}( |\$)" "$OKF" 2>/dev/null; then seen=$((seen + 1)); else echo "$h" >> "$W/hits"; fi
+  done < "$W/all"
+  [ "$seen" = 0 ] || kind="$kind ($seen reviewed files skipped)"
+  local files; files=$(wc -l < "$W/hits" | tr -d ' ')
+  if [ "$files" = 0 ]; then echo "ok     $kind"; return; fi
+  if [ "$blocking" = 1 ]; then echo "BLOCK  $kind: $files files"; block=$((block + 1)); else echo "note   $kind: $files files"; fi
+  sort -t: -k2 -nr "$W/hits" | head -15 | sed 's/^/         /'
+  [ "$files" -gt 15 ] && echo "         ... and $((files - 15)) more"
+}
+echo "public-tree: scanning $n files from the allow list"
+check "private key headers" 1 -E 'BEGIN [A-Z ]*PRIVATE KEY'
+if [ -s "$DENY" ]; then check "development phone identifiers (private/release-deny.txt)" 1 -F -f "$DENY"
+elif [ "$MODE" = --scan-public ]; then echo "skip   development phone identifiers: private/release-deny.txt is not published (--scan-public)"
+else echo "BLOCK  no private/release-deny.txt: put the development phone's serial and other identifiers there, one per line"; block=$((block + 1)); fi
+check "hardware addresses" 1 -iE '(^|[^0-9a-f:])(([0-9a-f]{2}:){5}[0-9a-f]{2})([^0-9a-f:]|$)' 
+check "IMEI-like numbers" 1 -iE 'imei[^0-9]{0,24}[0-9]{14,15}'
+check "boot serial arguments" 1 -E 'androidboot\.serialno=[0-9a-f]+'
+check "Mac home paths" 1 -F '/Users/'
+check "private network addresses" 1 -E '(^|[^0-9.])(192\.168|10\.[0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}'
+check "token shapes" 1 -E 'sk-ant-[A-Za-z0-9_-]{20}|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{30}|github_pat_[A-Za-z0-9_]{30}|xox[abp]-[0-9A-Za-z-]{10}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|mgst_[A-Za-z0-9]{16}|oc_sk_[A-Za-z0-9]{16}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}|^psk=|"refresh_token" *: *"[^"]|"access_token" *: *"[^"]|"client_secret" *: *"[^"]'
+# #334: the owner's full name, surname, mail domain and tool names are regexes in private/owner-patterns.txt (grep -E,
+# case-sensitive, one per line, never published), so this file does not spell them out. Same exemptions as "owner".
+# #14 (owner, 2026-11-28): the owner publishes under their own name. Exactly two strings are cut out of each line before
+# the two owner checks: links to the public repository, anywhere, and the MIT copyright line, in LICENSE only. Both are
+# case-sensitive and split with [] so this file doesn't match itself. Any other hit in the same line or file still blocks.
+OWNER_STRIP='github\.com/m[i]chaeljoiner/Weirdfish'
+OWNER_STRIP_LICENSE='^Copyright \(c\) 2026 M[i]chael J[o]iner$'
+OWNP=$PORT/private/owner-patterns.txt
+if [ -s "$OWNP" ]; then grep -v '^#' "$OWNP" > "$W/ownp"
+  STRIP=$OWNER_STRIP STRIP_LICENSE=$OWNER_STRIP_LICENSE check "owner identity (private/owner-patterns.txt)" 1 -E -f "$W/ownp"
+elif [ "$MODE" = --scan-public ]; then echo "skip   owner identity: private/owner-patterns.txt is not published (--scan-public)"
+else echo "BLOCK  no private/owner-patterns.txt: put regexes for the owner's full name, surname and mail domain there"; block=$((block + 1)); fi
+check "personal mail addresses (gmail, icloud, proton...)" 1 -iE '[A-Za-z0-9._%+-]+@(g[m]ail|googlemail|icloud|me|mac|outlook|hotmail|live|yahoo|proton|protonmail|pm|aol|fastmail)\.(com|me|ch|net)([^A-Za-z]|$)'
+check "tailnet addresses (the shared CGNAT /10 range)" 1 -E '(^|[^0-9.])1[0]0\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}'
+check "push and webhook endpoints" 1 -iE '\.ts\.net([^A-Za-z]|$)|ntfy\.sh/|hooks\.slack\.com/|discord(app)?\.com/api/webhooks|api\.telegram\.org/bot[0-9]|webhook\.site/|hooks\.zapier\.com/'
+check "service tokens (OAuth, GitHub app, GitLab, Tailscale...)" 1 -E 'GOCSPX-[A-Za-z0-9_-]{10}|[0-9]{8,}-[a-z0-9]{32}\.apps\.googleusercontent\.com|gh[ousr]_[A-Za-z0-9]{30}|glpat-[A-Za-z0-9_-]{20}|hf_[A-Za-z0-9]{30}|tskey-[a-z]+-[A-Za-z0-9]{10}|xai-[A-Za-z0-9]{30}|npm_[A-Za-z0-9]{30}|sk_live_[A-Za-z0-9]{16}|SG\.[A-Za-z0-9_-]{20}\.[A-Za-z0-9_-]{20}'
+check "credentials in URLs" 1 -E '[a-z]+://[^/[:space:]:@"]+:[^/[:space:]@"$]{3,}@[a-z0-9]'
+check "wifi passphrases in config syntax" 1 -E '^[[:space:]]*(psk|wep_key[0-3]|wpa_passphrase)[[:space:]]*=[[:space:]]*"?[^"$[:space:]]{8,}'
+check "location coordinates (4+ decimals, about 10 m)" 1 -iE '"?(lat|latitude)"?[[:space:]]*[:=][[:space:]]*-?[0-9]{1,2}\.[0-9]{4,}'
+# Extended privacy checks (#320): local private/*.json secret literals (never printed), forbidden personal filenames,
+# and EXIF/XMP metadata in images.
+if ! python3 - "$PORT" "$W/files" "$OKF" <<'PY'
+import json, os, re, sys
+PORT, FILES_LIST, OKF = sys.argv[1], sys.argv[2], sys.argv[3]
+files = [l.strip() for l in open(FILES_LIST) if l.strip()]
+ok_lines = set()
+if os.path.isfile(OKF):
+    for l in open(OKF):
+        parts = l.strip().split()
+        if len(parts) >= 2 and not parts[0].startswith("#"):
+            ok_lines.add((parts[0], parts[1]))
+
+blocks = 0
+def report(key, label, hits):
+    global blocks
+    kept = [(f, c) for f, c in hits if (key, f) not in ok_lines]
+    skipped = len(hits) - len(kept)
+    suf = f" ({skipped} reviewed files skipped)" if skipped else ""
+    if not kept:
+        print(f"ok     {label}{suf}")
+        return
+    blocks += 1
+    print(f"BLOCK  {label}{suf}: {len(kept)} files")
+    for f, c in kept[:15]:
+        print(f"         {f}:{c}")
+    if len(kept) > 15:
+        print(f"         ... and {len(kept) - 15} more")
+
+# 1. Local private/*.json secret literals (read at scan time, never written or printed)
+needles = []
+def add_vals(obj):
+    if isinstance(obj, str) and len(obj.strip()) >= 6:
+        needles.append(obj.strip().encode())
+    elif isinstance(obj, dict):
+        for v in obj.values(): add_vals(v)
+    elif isinstance(obj, list):
+        for v in obj: add_vals(v)
+priv = os.path.join(PORT, "private")
+if os.path.isdir(priv):
+    for fn in sorted(os.listdir(priv)):
+        if fn.endswith(".json"):
+            try: add_vals(json.load(open(os.path.join(priv, fn))))
+            except Exception: pass
+needles = list(dict.fromkeys(needles))
+priv_hits = []
+if needles:
+    for rel in files:
+        try: data = open(os.path.join(PORT, rel), "rb").read()
+        except OSError: continue
+        c = sum(data.count(n) for n in needles)
+        if c: priv_hits.append((rel, c))
+report("private-json", "local private/*.json literals", priv_hits)
+
+# 2. Forbidden personal/credential filenames
+bad_rx = re.compile(
+    r"(^|/)(id_rsa|id_ed25519|authorized_keys|known_hosts|ssh_host_|shadow$|gshadow$|machine-id$|"
+    r"maps\.json$|notifications\.json$|accounts\.json$|passwords\.json$|contacts\.json$|"
+    r"calls\.json$|messages\.json$|Cookies$|Login Data$|Web Data$|\.nmconnection$|"
+    r"system-connections/|var/lib/bluetooth/|\.ruff_cache/|\.build/|[^/]*m[u]se|"
+    r".*\.pem$|.*\.key$|.*\.p12$|.*\.pfx$|.*\.ta$)",
+    re.I,
+)
+fn_hits = [(rel, 1) for rel in files if bad_rx.search(rel)]
+report("filename", "forbidden personal/credential filenames", fn_hits)
+
+# 3. Image EXIF / XMP / PNG text metadata
+meta_hits = []
+for rel in files:
+    ext = os.path.splitext(rel)[1].lower()
+    if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+        continue
+    try: data = open(os.path.join(PORT, rel), "rb").read()
+    except OSError: continue
+    c = 0
+    if ext in (".jpg", ".jpeg"):
+        c = int(b"Exif\x00\x00" in data) + int(b"http://ns.adobe.com/xap" in data)
+    elif ext == ".png":
+        c = sum(1 for k in (b"eXIf", b"tEXt", b"iTXt", b"zTXt") if k in data)
+    elif ext == ".webp":
+        c = int(b"EXIF" in data) + int(b"XMP " in data)
+    if c:
+        meta_hits.append((rel, c))
+report("metadata", "image EXIF/XMP/PNG metadata", meta_hits)
+
+sys.exit(0 if blocks == 0 else 1)
+PY
+then
+  block=$((block + 1))
+fi
+STRIP=$OWNER_STRIP STRIP_LICENSE=$OWNER_STRIP_LICENSE check "owner name or tracker name (#332, #334, #14)" 1 -iE 'm[i]chael|h[u]dley'
+# Board #20 (owner, 2026-11-29): one named agent product is not part of the public source, in any file or file name.
+# The pattern is split with [] so this file does not match itself, and the name is not spelled out. Plain English words
+# that contain it (dictionary and emoji keyword data, a MIME type) are listed in public-scan-ok.txt under "brand".
+check "brand name (#20)" 1 -iE 'm[u]se'
+[ "$missing" = 0 ] || { echo "BLOCK  $missing allow-list paths missing"; block=$((block + 1)); }
+echo "result: $block blocking"
+case $MODE in --scan|--scan-public) [ "$block" = 0 ]; exit ;; esac
+[ "$block" = 0 ] || { echo "public-tree: not staging, fix the blocks first"; exit 1; }
+if [ -e "$DIR" ] && [ -n "$(ls -A "$DIR" 2>/dev/null)" ]; then echo "public-tree: $DIR is not empty"; exit 2; fi
+mkdir -p "$DIR" && rsync -a --files-from="$W/files" "$PORT/" "$DIR/" && cp "$PORT/tools/release/public.gitignore" "$DIR/.gitignore" && echo "public-tree: staged $n files in $DIR (nothing uploaded)"

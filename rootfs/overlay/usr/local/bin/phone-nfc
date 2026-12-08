@@ -1,0 +1,466 @@
+#!/usr/bin/python3
+# phone-nfc: talk to the kernel NFC subsystem (generic netlink family "nfc")
+# without neard. Prints JSON lines.
+#   phone-nfc info            list NFC adapters and whether they are powered
+#   phone-nfc up|down         power the controller on or off (needs root)
+#   phone-nfc poll [SECONDS]  power on, poll for tags, print each tag's UID
+#   phone-nfc read [SECONDS]  power on, wait for one tag, read its NDEF message
+#                             (Type 2: NTAG/Ultralight stickers; Type 4: ISO-DEP)
+# poll and read power the controller down again if it was off before.
+# The 10T's controller is an NXP SN110T on the mainline nxp-nci-i2c driver.
+import ctypes
+import json
+import os
+import select
+import socket
+import struct
+import sys
+import time
+
+NETLINK_GENERIC = 16
+GENL_ID_CTRL = 0x10
+CTRL_CMD_GETFAMILY, CTRL_ATTR_FAMILY_ID, CTRL_ATTR_FAMILY_NAME = 3, 1, 2
+CTRL_ATTR_MCAST_GROUPS, CTRL_ATTR_MCAST_GRP_NAME, CTRL_ATTR_MCAST_GRP_ID = 7, 1, 2
+NLM_F_REQUEST, NLM_F_ACK, NLM_F_DUMP = 1, 4, 0x300
+NLMSG_ERROR, NLMSG_DONE = 2, 3
+SOL_NETLINK, NETLINK_ADD_MEMBERSHIP = 270, 1
+
+# include/uapi/linux/nfc.h
+CMD_GET_DEVICE, CMD_DEV_UP, CMD_DEV_DOWN = 1, 2, 3
+CMD_START_POLL, CMD_STOP_POLL, CMD_GET_TARGET = 6, 7, 8
+EV_TARGETS_FOUND, EV_TARGET_LOST = 9, 12
+A_DEVICE_INDEX, A_DEVICE_NAME, A_PROTOCOLS, A_TARGET_INDEX = 1, 2, 3, 4
+A_SENS_RES, A_SEL_RES, A_NFCID1, A_DEVICE_POWERED = 5, 6, 7, 12
+PROTOS = {1: "jewel", 2: "mifare", 3: "felica", 4: "iso14443", 5: "nfc-dep",
+          6: "iso14443-b", 7: "iso15693"}
+P_MIFARE, P_ISO14443, P_ISO14443_B = 2, 4, 6
+
+# AF_NFC raw socket (include/uapi/linux/nfc.h, net/nfc/rawsock.c): every
+# reply starts with a one byte header (0); the NCI core strips the frame
+# interface status byte itself.
+AF_NFC, NFC_SOCKPROTO_RAW = 39, 0
+
+
+def out(**kw):
+    print(json.dumps(kw), flush=True)
+
+
+def nla(t, data):
+    n = 4 + len(data)
+    return struct.pack("HH", n, t) + data + b"\0" * ((4 - n % 4) % 4)
+
+
+def attrs(b):
+    res = {}
+    while len(b) >= 4:
+        n, t = struct.unpack("HH", b[:4])
+        if n < 4:
+            break
+        res[t & 0x7FFF] = b[4:n]
+        b = b[(n + 3) & ~3:]
+    return res
+
+
+class Genl:
+    def __init__(self):
+        self.s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_GENERIC)
+        self.s.bind((0, 0))
+        self.seq = 0
+        a = self.call(GENL_ID_CTRL, CTRL_CMD_GETFAMILY, nla(CTRL_ATTR_FAMILY_NAME, b"nfc\0"))
+        if not a:
+            raise SystemExit(out(type="error", text="no nfc netlink family (kernel without CONFIG_NFC?)"))
+        a = a[0]
+        self.fam = struct.unpack("H", a[CTRL_ATTR_FAMILY_ID][:2])[0]
+        self.groups = {}
+        for g in attrs(a.get(CTRL_ATTR_MCAST_GROUPS, b"")).values():
+            ga = attrs(g)
+            self.groups[ga[CTRL_ATTR_MCAST_GRP_NAME].rstrip(b"\0").decode()] = \
+                struct.unpack("I", ga[CTRL_ATTR_MCAST_GRP_ID][:4])[0]
+
+    def send(self, fam, cmd, payload=b"", flags=NLM_F_REQUEST | NLM_F_ACK):
+        self.seq += 1
+        body = struct.pack("BBH", cmd, 1, 0) + payload
+        self.s.send(struct.pack("IHHII", 16 + len(body), fam, flags, self.seq, 0) + body)
+        return self.seq
+
+    def call(self, fam, cmd, payload=b"", dump=False):
+        """Send a request; return the attribute dicts of the replies. Raises OSError on error."""
+        seq = self.send(fam, cmd, payload, NLM_F_REQUEST | NLM_F_ACK | (NLM_F_DUMP if dump else 0))
+        replies = []
+        while True:
+            data = self.s.recv(65536)
+            off = 0
+            while off + 16 <= len(data):
+                n, typ, _fl, sq, _pid = struct.unpack("IHHII", data[off:off + 16])
+                msg = data[off + 16:off + n]
+                off += (n + 3) & ~3
+                if sq != seq:
+                    continue
+                if typ == NLMSG_ERROR:
+                    err = struct.unpack("i", msg[:4])[0]
+                    if err:
+                        raise OSError(-err, os.strerror(-err))
+                    return replies
+                if typ == NLMSG_DONE:
+                    return replies
+                replies.append(attrs(msg[4:]))
+
+    def nfc(self, cmd, payload=b"", dump=False):
+        return self.call(self.fam, cmd, payload, dump)
+
+
+def u32(v):
+    return struct.pack("I", v)
+
+
+def devices(g):
+    res = []
+    for a in g.nfc(CMD_GET_DEVICE, dump=True):
+        protos = struct.unpack("I", a.get(A_PROTOCOLS, b"\0\0\0\0")[:4])[0]
+        res.append({"index": struct.unpack("I", a[A_DEVICE_INDEX][:4])[0],
+                    "name": a.get(A_DEVICE_NAME, b"").rstrip(b"\0").decode(),
+                    "powered": bool(a.get(A_DEVICE_POWERED, b"\0")[0]),
+                    "protocols": [p for b, p in PROTOS.items() if protos & (1 << b)]})
+    return res
+
+
+def power(g, idx, on):
+    try:
+        g.nfc(CMD_DEV_UP if on else CMD_DEV_DOWN, nla(A_DEVICE_INDEX, u32(idx)))
+    except OSError as e:
+        if e.errno not in (114, 116):  # EALREADY: already in that state
+            raise
+
+
+def powered(g, idx):
+    return any(d["index"] == idx and d["powered"] for d in devices(g))
+
+
+def poll(g, idx, seconds):
+    power(g, idx, True)
+    g.s.setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, g.groups["events"])
+    mask = sum(1 << b for b in PROTOS)
+    g.nfc(CMD_START_POLL, nla(A_DEVICE_INDEX, u32(idx)) + nla(A_PROTOCOLS, u32(mask)))
+    out(type="status", text=f"polling nfc{idx}, hold a tag to the back of the phone")
+    end = time.time() + seconds
+    try:
+        while time.time() < end:
+            r, _, _ = select.select([g.s], [], [], max(0.0, end - time.time()))
+            if not r:
+                break
+            data = g.s.recv(65536)
+            typ_cmd = data[16] if len(data) > 16 else 0
+            if typ_cmd == EV_TARGETS_FOUND:
+                for t in g.nfc(CMD_GET_TARGET, nla(A_DEVICE_INDEX, u32(idx)), dump=True):
+                    protos = struct.unpack("I", t.get(A_PROTOCOLS, b"\0\0\0\0")[:4])[0]
+                    out(type="tag", uid=t.get(A_NFCID1, b"").hex(),
+                        protocols=[p for b, p in PROTOS.items() if protos & (1 << b)])
+                # Polling stops once a target is activated; start again for the next tag.
+                time.sleep(1)
+                try:
+                    g.nfc(CMD_START_POLL, nla(A_DEVICE_INDEX, u32(idx)) + nla(A_PROTOCOLS, u32(mask)))
+                except OSError:
+                    pass
+            elif typ_cmd == EV_TARGET_LOST:
+                out(type="status", text="tag removed")
+    finally:
+        try:
+            g.nfc(CMD_STOP_POLL, nla(A_DEVICE_INDEX, u32(idx)))
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- NDEF reading
+
+class TagError(Exception):
+    pass
+
+
+class RawTag:
+    """One activated target over an AF_NFC raw socket; xfer() is one exchange."""
+
+    def __init__(self, dev_idx, target_idx, proto, timeout=2.0):
+        self.s = socket.socket(AF_NFC, socket.SOCK_SEQPACKET, NFC_SOCKPROTO_RAW)
+        addr = struct.pack("HxxIII", AF_NFC, dev_idx, target_idx, proto)
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.connect(self.s.fileno(), ctypes.c_char_p(addr), len(addr)) != 0:
+            err = ctypes.get_errno()
+            self.s.close()
+            raise OSError(err, "connect to the tag: " + os.strerror(err))
+        self.s.settimeout(timeout)
+
+    def xfer(self, data):
+        self.s.send(bytes(data))
+        r = self.s.recv(1024)
+        if not r or r[0] != 0:
+            raise TagError("tag exchange failed")
+        return r[1:]
+
+    def close(self):
+        self.s.close()
+
+
+URI_PREFIX = ["", "http://www.", "https://www.", "http://", "https://", "tel:", "mailto:",
+              "ftp://anonymous:anonymous@", "ftp://ftp.", "ftps://", "sftp://", "smb://",
+              "nfs://", "ftp://", "dav://", "news:", "telnet://", "imap:", "rtsp://", "urn:",
+              "pop:", "sip:", "sips:", "tftp:", "btspp://", "btl2cap://", "btgoep://",
+              "tcpobex://", "irdaobex://", "file://", "urn:epc:id:", "urn:epc:tag:",
+              "urn:epc:pat:", "urn:epc:raw:", "urn:epc:", "urn:nfc:"]
+TNF = ["empty", "well-known", "mime", "uri", "external", "unknown", "unchanged", "reserved"]
+TEXT_MIME = ("text/", "application/json", "application/xml")
+
+
+def parse_ndef(msg, depth=0):
+    """NDEF message bytes -> list of record dicts. Raises ValueError when truncated."""
+    recs, i, n = [], 0, len(msg)
+
+    def take(k):
+        nonlocal i
+        if k < 0 or i + k > n:
+            raise ValueError("truncated NDEF record")
+        b = msg[i:i + k]
+        i += k
+        return b
+
+    while i < n:
+        h = take(1)[0]
+        tnf = h & 7
+        tlen = take(1)[0]
+        plen = take(1)[0] if h & 0x10 else int.from_bytes(take(4), "big")
+        idlen = take(1)[0] if h & 0x08 else 0
+        typ = take(tlen)
+        rid = take(idlen)
+        pay = take(plen)
+        rec = {"tnf": TNF[tnf], "type": typ.decode("ascii", "replace")}
+        if rid:
+            rec["id"] = rid.decode("ascii", "replace")
+        if h & 0x20:
+            rec["chunked"] = True
+        if tnf == 1 and typ == b"U" and pay:
+            pre = URI_PREFIX[pay[0]] if pay[0] < len(URI_PREFIX) else ""
+            rec["uri"] = pre + pay[1:].decode("utf-8", "replace")
+        elif tnf == 1 and typ == b"T" and pay:
+            ll = pay[0] & 0x3F
+            rec["lang"] = pay[1:1 + ll].decode("ascii", "replace")
+            rec["text"] = pay[1 + ll:].decode("utf-16" if pay[0] & 0x80 else "utf-8", "replace")
+        elif tnf == 1 and typ == b"Sp" and depth < 3:
+            rec["records"] = parse_ndef(pay, depth + 1)
+        elif tnf == 3:
+            rec["uri"] = typ.decode("utf-8", "replace")
+        elif tnf == 2 and typ.decode("ascii", "replace").lower().startswith(TEXT_MIME):
+            rec["text"] = pay.decode("utf-8", "replace")
+        elif tnf == 4 and pay and all(32 <= c < 127 for c in pay):
+            rec["text"] = pay.decode("ascii")
+        # anything else (Wi-Fi credentials, vCards, binary): size only, never the content
+        rec["bytes"] = len(pay)
+        recs.append(rec)
+        if h & 0x40:  # ME
+            break
+    return recs
+
+
+def ndef_tlv(data):
+    """Find the NDEF message TLV in a Type 2 data area. Returns bytes, b"" for
+    none, or None when more data is needed."""
+    i = 0
+    while i < len(data):
+        t = data[i]
+        if t == 0x00:
+            i += 1
+            continue
+        if t == 0xFE:
+            return b""
+        if i + 2 > len(data):
+            return None
+        if data[i + 1] == 0xFF:
+            if i + 4 > len(data):
+                return None
+            ln, hl = (data[i + 2] << 8) | data[i + 3], 4
+        else:
+            ln, hl = data[i + 1], 2
+        if t == 0x03:
+            end = i + hl + ln
+            return bytes(data[i + hl:end]) if end <= len(data) else None
+        i += hl + ln
+    return None
+
+
+def read_type2(x):
+    """NFC Forum Type 2 (NTAG21x, Ultralight): READ (30h) returns 4 pages."""
+    head = x(b"\x30\x00")
+    if len(head) < 16:
+        raise TagError("short READ answer")
+    cc = head[12:16]
+    if cc[0] != 0xE1:
+        return None  # not NDEF formatted
+    size = min(cc[2] * 8, 2048)
+    data, page = bytearray(), 4
+    while len(data) < size:
+        r = x(bytes([0x30, page & 0xFF]))
+        if len(r) < 16:
+            raise TagError("short READ answer")
+        data += r[:16]
+        page += 4
+        msg = ndef_tlv(data)
+        if msg is not None:
+            return msg
+    msg = ndef_tlv(data[:size])
+    return msg if msg is not None else b""
+
+
+def apdu(x, cmd):
+    r = x(cmd)
+    if len(r) < 2:
+        raise TagError("short APDU answer")
+    return r[:-2], (r[-2] << 8) | r[-1]
+
+
+def read_type4(x):
+    """NFC Forum Type 4 (ISO-DEP): NDEF application, CC file, NDEF file."""
+    _, sw = apdu(x, bytes.fromhex("00A4040007D276000085010100"))
+    if sw != 0x9000:  # mapping version 1.0 tags
+        _, sw = apdu(x, bytes.fromhex("00A4040007D2760000850100"))
+    if sw != 0x9000:
+        return None  # no NDEF application (bank and transit cards land here)
+
+    def select(fid):
+        _, sw = apdu(x, b"\x00\xA4\x00\x0C\x02" + fid)
+        if sw != 0x9000:
+            _, sw = apdu(x, b"\x00\xA4\x00\x00\x02" + fid)
+        return sw == 0x9000
+
+    if not select(b"\xE1\x03"):
+        return None
+    cc, sw = apdu(x, bytes.fromhex("00B000000F"))
+    if sw != 0x9000 or len(cc) < 15 or cc[7] != 0x04:
+        return None
+    mle = (cc[3] << 8) | cc[4]
+    fid = bytes(cc[9:11])
+    if cc[13] != 0x00:
+        raise TagError("NDEF file is read protected")
+    if not select(fid):
+        return None
+    d, sw = apdu(x, bytes.fromhex("00B0000002"))
+    if sw != 0x9000 or len(d) < 2:
+        return None
+    nlen = (d[0] << 8) | d[1]
+    chunk = min(mle, 0xF0) if mle else 0x3B  # MLe: most bytes one READ BINARY may return
+    msg, off = bytearray(), 2
+    while len(msg) < nlen:
+        n = min(chunk, nlen - len(msg))
+        d, sw = apdu(x, bytes([0x00, 0xB0, (off >> 8) & 0x7F, off & 0xFF, n]))
+        if sw != 0x9000 or not d:
+            raise TagError(f"READ BINARY failed ({sw:04X})")
+        msg += d
+        off += len(d)
+    return bytes(msg[:nlen])
+
+
+def read_target(dev_idx, t):
+    """Print the NDEF content of one target (an attribute dict from CMD_GET_TARGET)."""
+    protos = struct.unpack("I", t.get(A_PROTOCOLS, b"\0\0\0\0")[:4])[0]
+    tidx = struct.unpack("I", t[A_TARGET_INDEX][:4])[0]
+    uid = t.get(A_NFCID1, b"").hex()
+    sak = t[A_SEL_RES][0] if t.get(A_SEL_RES) else None
+    if protos & (1 << P_ISO14443):
+        proto, kind, reader = P_ISO14443, "type4", read_type4
+    elif protos & (1 << P_ISO14443_B):
+        proto, kind, reader = P_ISO14443_B, "type4", read_type4
+    elif protos & (1 << P_MIFARE):
+        proto, kind, reader = P_MIFARE, "type2", read_type2
+    else:
+        out(type="ndef", uid=uid, tag="other", records=[],
+            note="this tag type is detected but not read (FeliCa, Type 1, Type 5)")
+        return True
+    tag = RawTag(dev_idx, tidx, proto)
+    try:
+        msg = reader(tag.xfer)
+    except (OSError, TagError) as e:
+        note = str(e) if isinstance(e, TagError) else f"tag exchange failed: {e.strerror}"
+        if kind == "type2" and sak is not None and sak & 0x18:
+            note += " (MIFARE Classic needs keys, not supported)"
+        out(type="ndef", uid=uid, tag=kind, records=[], error=note)
+        return False
+    finally:
+        tag.close()
+    if not msg:
+        out(type="ndef", uid=uid, tag=kind, records=[], note="no NDEF message on this tag")
+        return True
+    try:
+        recs = parse_ndef(msg)
+    except ValueError as e:
+        out(type="ndef", uid=uid, tag=kind, records=[], error=str(e), bytes=len(msg))
+        return False
+    out(type="ndef", uid=uid, tag=kind, records=recs, bytes=len(msg))
+    return True
+
+
+def read_one(g, idx, seconds):
+    """Power on, poll until one tag shows up, read it. True when a tag was seen."""
+    power(g, idx, True)
+    g.s.setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, g.groups["events"])
+    mask = sum(1 << b for b in PROTOS if b != 5)  # no NFC-DEP (phone to phone)
+    g.nfc(CMD_START_POLL, nla(A_DEVICE_INDEX, u32(idx)) + nla(A_PROTOCOLS, u32(mask)))
+    out(type="status", text=f"reading on nfc{idx}, hold a tag to the back of the phone")
+    end = time.time() + seconds
+    try:
+        while time.time() < end:
+            r, _, _ = select.select([g.s], [], [], max(0.0, end - time.time()))
+            if not r:
+                return False
+            data = g.s.recv(65536)
+            if (data[16] if len(data) > 16 else 0) != EV_TARGETS_FOUND:
+                continue
+            for t in g.nfc(CMD_GET_TARGET, nla(A_DEVICE_INDEX, u32(idx)), dump=True):
+                protos = struct.unpack("I", t.get(A_PROTOCOLS, b"\0\0\0\0")[:4])[0]
+                out(type="tag", uid=t.get(A_NFCID1, b"").hex(),
+                    protocols=[p for b, p in PROTOS.items() if protos & (1 << b)],
+                    sak=t[A_SEL_RES][0] if t.get(A_SEL_RES) else None)
+                read_target(idx, t)
+                return True
+        return False
+    finally:
+        try:
+            g.nfc(CMD_STOP_POLL, nla(A_DEVICE_INDEX, u32(idx)))
+        except OSError:
+            pass
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "info"
+    g = Genl()
+    devs = devices(g)
+    if not devs:
+        return out(type="error", text="no NFC adapter")
+    idx = devs[0]["index"]
+    try:
+        if cmd == "info":
+            for d in devs:
+                out(type="device", **d)
+        elif cmd in ("up", "down"):
+            power(g, idx, cmd == "up")
+            for d in devices(g):
+                out(type="device", **d)
+        elif cmd in ("poll", "read"):
+            was_on = powered(g, idx)
+            secs = int(sys.argv[2]) if len(sys.argv) > 2 else (30 if cmd == "poll" else 20)
+            try:
+                if cmd == "poll":
+                    poll(g, idx, secs)
+                elif not read_one(g, idx, secs):
+                    out(type="status", text="no tag seen")
+                    return 1
+            finally:
+                if not was_on:
+                    power(g, idx, False)
+        else:
+            out(type="error", text=f"unknown command {cmd}")
+            return 2
+    except OSError as e:
+        out(type="error", text=f"{cmd}: {e.strerror} (errno {e.errno})")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

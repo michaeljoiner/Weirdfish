@@ -1,0 +1,29 @@
+# phone-hdrplus as a package, so it reaches /usr/local/bin only through pacman -U (main's rule of
+# 2026-10-18 evening: nothing installed into /usr by make install). 2026.11.07: the illuminant vote runs before
+# lens shading, brightness weighted; -2: more saturation in dim light (board #92). 2026.11.09: the column
+# map's strength is fitted per frame, no more inverse stripes on ultrawide photos (board #136). 2026.11.18: about twice
+# as fast with the same output (tiled turn, NEON alignment, parallel bracket statistics), --crop and --lsc-window. 2026.12.03: the
+# illuminant comes from the white balance core the preview uses (src/awb_core.*, camera-isp/AWB-DESIGN.md, board #51), on the
+# cells after lens shading; HDRPLUS_AWB=legacy in the environment gives the vote before it. On the phone, as the phone user, with
+# the camera-hdrplus tree copied next to this folder (Makefile, src/, pkg/):
+#   cd camera-hdrplus/pkg && nice -n 19 makepkg -f && sudo pacman -U phone-hdrplus-*.pkg.tar.*
+pkgname=phone-hdrplus
+pkgver=2026.12.03
+pkgrel=1
+pkgdesc="Burst merge (HDR+ method, our own code) for the phone camera"
+arch=(aarch64)
+license=(MIT)
+depends=(libjpeg-turbo gcc-libs)
+makedepends=(gcc make)
+
+build() {
+  # Strip Arch makepkg's -Wp,-D_GLIBCXX_ASSERTIONS (bounds-checks every vector[] pixel) and force -O3 for NEON auto-vectorization.
+  # Export (not a make arg) so Makefile's CXXFLAGS += -std=c++17 -ffp-contract=fast -mcpu=cortex-a710+nosve+nosve2+nobf16 still applies.
+  export CXXFLAGS="${CXXFLAGS//-Wp,-D_GLIBCXX_ASSERTIONS/} -O3"
+  make -C "$startdir/.." clean >/dev/null 2>&1 || true
+  make -C "$startdir/.." -j4
+}
+
+package() {
+  install -Dm755 "$startdir/../build/phone-hdrplus" "$pkgdir/usr/local/bin/phone-hdrplus"
+}

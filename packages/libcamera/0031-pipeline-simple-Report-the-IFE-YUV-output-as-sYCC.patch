@@ -1,0 +1,38 @@
+From: camera lane (board #107), 2026-11-07
+Subject: [PATCH] pipeline: simple: Report the IFE YUV output as sYCC
+
+The CAMSS IFE pixel path converts to YUV with a fixed BT.601 full range colour transform after its gamma curve
+(kernel 0108), which is sYCC. libcamerasrc asks for SMPTE170M (limited range) on NV12, the pipeline accepted it, and
+H.264 files recorded from the IFE were flagged color_range=tv over full range data (night log camisp-1030: "video
+looks too contrasty"). validate() now sets sYCC on IFE YUV streams and returns Adjusted, so the application sees the
+range the hardware writes. Applies after 0030.
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 2f9fdbb..7f67443 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1727,6 +1727,24 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 			}
+ 		}
+ 
++		/*
++		 * The CAMSS IFE writes YUV through its own colour transform: BT.601
++		 * full range after its gamma curve, which is sYCC. Report that, so
++		 * an application asking for another YUV colour space (GStreamer
++		 * picks SMPTE170M, limited range) does not label full range data
++		 * as limited range (videos with crushed blacks and clipped whites).
++		 */
++		if (data_->hwIsp_ && !raw && !needConversion_ &&
++		    PixelFormatInfo::info(cfg.pixelFormat).colourEncoding ==
++			    PixelFormatInfo::ColourEncodingYUV &&
++		    cfg.colorSpace != ColorSpace::Sycc) {
++			LOG(SimplePipeline, Debug)
++				<< "IFE output is sYCC, not "
++				<< cfg.colorSpace.value().toString();
++			cfg.colorSpace = ColorSpace::Sycc;
++			status = Adjusted;
++		}
++
+ 		if (!raw && !pipeConfig_->outputSizes.contains(cfg.size)) {
+ 			Size adjustedSize = pipeConfig_->captureSize;
+ 			/*

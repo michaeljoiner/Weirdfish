@@ -1,0 +1,17 @@
+[Unit]
+Description=Boot screen progress bar under systemd (until Hyprland starts; docs/BOOT.md)
+# /init's animator is killed before switch_root; this carries the bar on in the same phase (time since boot).
+# The program forks and returns; the child stops by itself when a Wayland socket appears (ovaltine-splash-wl
+# draws the bar from there), when the console leaves graphics mode, or after 40 s.
+DefaultDependencies=no
+After=systemd-udevd.service
+ConditionKernelCommandLine=!ovaltine.nosplash
+ConditionPathExists=/dev/fb0
+
+[Service]
+Type=forking
+ExecStart=/usr/local/bin/ovaltine-splash --anim 40 /usr/local/share/ovaltine/boot.pam
+TimeoutStartSec=5
+
+[Install]
+WantedBy=sysinit.target

@@ -1,0 +1,137 @@
+From: gpu2 lane <draft>
+Subject: [PATCH] drm/msm/a6xx: vote the CX rail corner per GX level when the OPP asks for it
+
+drm/msm/a6xx: vote the CX rail corner per GX level when the OPP asks for it
+
+The HFI perf table has a third word per GX level that the A6xx headers call
+"acd" and the driver sets to 0xffffffff. In the downstream driver (kgsl,
+struct opp_gx_desc, "'acdLvl' in gmu fw which is now repurposed for various
+dependency votes") it holds the CX rail corner the GMU must vote together with
+that GX level, as an index into the RPMh "cx.lvl" list; 0xffffffff turns the
+CX vote off. ACD levels go over their own HFI message in both drivers.
+
+Read an optional qcom,opp-cx-level from each GPU OPP, convert it to the cx.lvl
+index the way kgsl does (first listed corner at or above the level) and send
+it in that slot. Without the property nothing changes: every level keeps
+0xffffffff, so all other GPUs behave as before.
+
+On the A730v3 stock asks for a CX corner above the one the GMU holds for itself
+from the 580 MHz level up, and for a corner above the GX one on several levels
+(for instance CX at SVS on the GX LOW_SVS_L2 level). The SM8450 table in
+mainline gets by without it up to 818 MHz, but 900 MHz is beyond what mainline
+ever ran, so the dependency should be there.
+---
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+index 4517b7a..271433b 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -1970,6 +1970,75 @@ static int a6xx_gmu_rpmh_arc_votes_init(struct device *dev, u32 *votes,
+ 	return 0;
+ }
+ 
++/*
++ * Some GPUs need the CX rail above the GMU's own corner when the GX rail runs
++ * at the top levels. The GMU takes that as an index into the "cx.lvl" list,
++ * one per GX level, in the slot of the perf table the A6xx headers call "acd".
++ * A level without qcom,opp-cx-level gets 0xffffffff: no CX vote from the GMU.
++ */
++static int a6xx_gmu_rpmh_cx_dep_votes_init(struct a6xx_gmu *gmu)
++{
++	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
++	struct msm_gpu *gpu = &a6xx_gpu->base.base;
++	const u16 *cx = NULL;
++	size_t count = 0;
++	bool any = false;
++	int i;
++
++	memset(gmu->cx_dep_votes, 0xff, sizeof(gmu->cx_dep_votes));
++
++	/* Skip freq = 0, it is the "off" level */
++	for (i = 1; i < gmu->nr_gpu_freqs; i++) {
++		struct dev_pm_opp *opp;
++		struct device_node *np;
++		unsigned int j;
++		u32 level;
++		int ret;
++
++		opp = dev_pm_opp_find_freq_exact(&gpu->pdev->dev, gmu->gpu_freqs[i], true);
++		if (IS_ERR(opp))
++			continue;
++
++		np = dev_pm_opp_get_of_node(opp);
++		ret = of_property_read_u32(np, "qcom,opp-cx-level", &level);
++		of_node_put(np);
++		dev_pm_opp_put(opp);
++		if (ret == -EINVAL)
++			continue;
++		if (ret)
++			return ret;
++
++		if (!cx) {
++			cx = cmd_db_read_aux_data("cx.lvl", &count);
++			if (IS_ERR(cx))
++				return PTR_ERR(cx);
++
++			count >>= 1;
++			if (!count)
++				return -EINVAL;
++		}
++
++		for (j = 0; j < count; j++) {
++			if (cx[j] >= level)
++				break;
++		}
++
++		if (j == count) {
++			DRM_DEV_ERROR(gmu->dev, "CX level %u not found in the RPMh list\n", level);
++			return -EINVAL;
++		}
++
++		gmu->cx_dep_votes[i] = j;
++		any = true;
++	}
++
++	/* With any CX vote the GMU also wants a defined value for the "off" level */
++	if (any)
++		gmu->cx_dep_votes[0] = 0;
++
++	return 0;
++}
++
+ static int a6xx_gmu_rpmh_dep_votes_init(struct device *dev, u32 *votes,
+ 		unsigned long *freqs, int freqs_count)
+ {
+@@ -2057,6 +2126,8 @@ static int a6xx_gmu_rpmh_votes_init(struct a6xx_gmu *gmu)
+ 	ret |= a6xx_gmu_rpmh_dep_votes_init(gmu->dev, gmu->dep_arc_votes,
+ 		gmu->gpu_freqs, gmu->nr_gpu_freqs);
+ 
++	ret |= a6xx_gmu_rpmh_cx_dep_votes_init(gmu);
++
+ 	/* Build the interconnect votes */
+ 	if (info->bcms && gmu->nr_gpu_bws > 1)
+ 		ret |= a6xx_gmu_rpmh_bw_votes_init(adreno_gpu, info, gmu);
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+index 22e14b0..ff99370 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+@@ -99,6 +99,7 @@ struct a6xx_gmu {
+ 	unsigned long gpu_freqs[GMU_MAX_GX_FREQS];
+ 	u32 gx_arc_votes[GMU_MAX_GX_FREQS];
+ 	u32 dep_arc_votes[GMU_MAX_GX_FREQS];
++	u32 cx_dep_votes[GMU_MAX_GX_FREQS];
+ 	struct a6xx_hfi_acd_table acd_table;
+ 
+ 	int nr_gpu_bws;
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+index 285a585..4816f84 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+@@ -372,7 +372,7 @@ static int a6xx_hfi_send_perf_table(struct a6xx_gmu *gmu)
+ 
+ 	for (i = 0; i < gmu->nr_gpu_freqs; i++) {
+ 		msg.gx_votes[i].vote = gmu->gx_arc_votes[i];
+-		msg.gx_votes[i].acd = 0xffffffff;
++		msg.gx_votes[i].acd = gmu->cx_dep_votes[i];
+ 		msg.gx_votes[i].freq = gmu->gpu_freqs[i] / 1000;
+ 	}
+ 

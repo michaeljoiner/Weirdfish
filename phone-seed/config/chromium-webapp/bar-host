@@ -1,0 +1,18 @@
+#!/bin/sh
+# Native messaging host "phone.browser" (the browser's bar, tab grid and menu: bar.py). Chromium
+# starts it for the extension in this folder (bg.js, connectNative) and it ends with Chromium.
+# gtk4-layer-shell must be loaded before libwayland-client, hence the preload.
+# GTK's GL renderer since 2026-11-26: the tab grid scrolls a screen of page pictures, and cairo drew that at 39 to
+# 47 frames a second on the 120 Hz panel (23 ms a frame, measured with bar.py's {"bench": "tabs"}, 12 tabs); GL draws
+# it at 89 to 97 with the median frame at 8.4 ms. It costs memory: 66 MB PSS with only the bar up against 41 with
+# cairo, 85 against 55 with the grid open. GTK's Vulkan renderer (Turnip) is as fast and as small as cairo (47 and
+# 56 MB) and was tried first (2026-11-25), but it draws some letters broken at this display scale (the first t of
+# "bottom" and the a of "ads" in the menu, the same ones every time), so it is not used. It was cairo to save memory
+# when the bar drew no pictures. PHONE_BROWSER_GSK=cairo (or vulkan) picks another for a test.
+# Chromium's own preload (phone-gpu-preinit.so, the GPU sandbox shim of shell/webapps.mjs) is not passed on: it is made
+# for Chromium's GPU process and answers Mesa's file and scheduler calls from a snapshot, which this program's Mesa
+# must not get.
+case "${LD_PRELOAD:-}" in *phone-gpu-preinit*) LD_PRELOAD= ;; esac
+export LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so${LD_PRELOAD:+:$LD_PRELOAD}
+export GSK_RENDERER=${PHONE_BROWSER_GSK:-gl}
+exec python3 "$(dirname "$0")/bar.py" "$@"

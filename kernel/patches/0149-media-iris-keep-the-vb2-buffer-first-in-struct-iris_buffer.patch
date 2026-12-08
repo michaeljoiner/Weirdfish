@@ -1,0 +1,46 @@
+From: media lane <draft>
+Subject: [PATCH] media: iris: keep the vb2 buffer first in struct iris_buffer
+
+KFENCE on #159 (2026-10-31 22:55:06, ttyGS0 log and journal, Chromium decode thread):
+  BUG: KFENCE: out-of-bounds read in iris_hfi_gen2_get_buffer+0x84/0x1a4 [qcom_iris]
+  Out-of-bounds read at ... (8B left of kfence-#11), size=1192, allocated by __vb2_queue_alloc
+  iris_hfi_gen2_session_queue_buffer <- iris_queue_buffer <- iris_vdec_qbuf <- iris_vb2_buf_queue <- vb2_core_qbuf
+
+vb2 allocates q->buf_struct_size bytes per buffer and uses their start as the struct vb2_buffer, so the
+driver's buffer struct must begin with its vb2_v4l2_buffer. The secure-ARP change put
+"struct iris_secure_buffer *secure" in front of it: to_iris_buffer() then points 8 bytes before every
+V4L2 buffer, and each read of buffer->secure for an INPUT or OUTPUT buffer (iris_hfi_gen2_get_buffer()
+on every QBUF) reads the end of the neighbouring slab object. When that happens to be non-zero the
+buffer goes to the firmware without HFI_BUF_HOST_FLAGS_CB_NON_SECURE.
+
+Move the pointer after vb2. Internal buffers are allocated as struct iris_buffer directly and are not
+affected by the order.
+---
+ drivers/media/platform/qcom/iris/iris_buffer.h | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_buffer.h b/drivers/media/platform/qcom/iris/iris_buffer.h
+index 1d347d4..643b190 100644
+--- a/drivers/media/platform/qcom/iris/iris_buffer.h
++++ b/drivers/media/platform/qcom/iris/iris_buffer.h
+@@ -67,7 +67,9 @@ enum iris_buffer_attributes {
+ /**
+  * struct iris_buffer
+  *
+- * @vb2: v4l2 vb2 buffer
++ * @vb2: v4l2 vb2 buffer, first: vb2 allocates buf_struct_size bytes and uses
++ *	 the start of them as the vb2 buffer
++ * @secure: secure (ARP) backing of an internal buffer, NULL otherwise
+  * @list: list head for the iris_buffers structure
+  * @inst: iris instance structure
+  * @type: enum for type of iris buffer
+@@ -84,8 +86,8 @@ enum iris_buffer_attributes {
+  * @attr: enum for iris buffer attributes
+  */
+ struct iris_buffer {
+-	struct iris_secure_buffer *secure;
+ 	struct vb2_v4l2_buffer		vb2;
++	struct iris_secure_buffer	*secure;
+ 	struct list_head		list;
+ 	struct iris_inst		*inst;
+ 	enum iris_buffer_type		type;

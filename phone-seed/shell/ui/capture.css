@@ -1,0 +1,53 @@
+/* Screenshot thumbnail and the system share sheet (shell/ui/capture.js, docs/SHARE.md).
+   Same rules as overlay.css: theme variables, sizes as calc(Npx * var(--u)). Nothing here animates
+   at rest: capture.js runs short Web Animations while things move and drops will-change after. */
+
+/* thumbnail: bottom left, above the home indicator */
+#shot-flash { position: fixed; inset: 0; background: #fff; opacity: 0; pointer-events: none; }
+#shot-thumb { position: fixed; left: calc(14px * var(--u)); bottom: calc(92px * var(--u)); border-radius: calc(12px * var(--u));
+  overflow: hidden; background: var(--surface-2); border: calc(3px * var(--u)) solid #fff;
+  box-shadow: 0 calc(8px * var(--u)) calc(26px * var(--u)) rgba(0, 0, 0, .45); transform-origin: 0 0; touch-action: none; }
+#shot-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+#shot-thumb.anim { will-change: transform, opacity; }
+
+/* share sheet */
+#ss-scrim { position: fixed; inset: 0; background: rgba(0, 0, 0, .42); opacity: 0; touch-action: none; }
+#ss { position: fixed; left: 0; right: 0; bottom: 0; max-height: 86%; display: flex; flex-direction: column;
+  background: var(--surface); color: var(--text); border-radius: calc(26px * var(--u)) calc(26px * var(--u)) 0 0;
+  padding: calc(8px * var(--u)) 0 calc(30px * var(--u)); box-shadow: 0 -10px 40px rgba(0, 0, 0, .35); transform: translateY(105%); }
+#ss.anim, #ss-scrim.anim { will-change: transform, opacity; }
+#ss .grab { flex: none; margin: 0 auto calc(8px * var(--u)); touch-action: none; }
+#ss-head { flex: none; display: flex; align-items: center; gap: calc(12px * var(--u)); padding: calc(4px * var(--u)) calc(18px * var(--u)) calc(14px * var(--u));
+  border-bottom: 1px solid var(--border); touch-action: none; }
+.ss-prev { flex: none; width: calc(48px * var(--u)); height: calc(48px * var(--u)); border-radius: calc(10px * var(--u)); overflow: hidden;
+  background: var(--surface-2); display: grid; place-items: center; color: var(--text-dim); }
+.ss-prev img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ss-prev svg { width: calc(24px * var(--u)); height: calc(24px * var(--u)); }
+.ss-meta { flex: 1; min-width: 0; }
+.ss-meta b { display: block; font-size: calc(15px * var(--t)); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ss-meta span { display: block; font-size: calc(13px * var(--t)); color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#ss-x { flex: none; width: calc(36px * var(--u)); height: calc(36px * var(--u)); border-radius: 50%; background: var(--surface-2); display: grid; place-items: center; }
+#ss-x svg { width: calc(16px * var(--u)); height: calc(16px * var(--u)); }
+#ss-body { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
+#ss-row { display: flex; gap: calc(6px * var(--u)); overflow-x: auto; scrollbar-width: none; padding: calc(16px * var(--u)) calc(12px * var(--u)) calc(10px * var(--u)); }
+.ss-app { flex: none; width: calc(74px * var(--u)); display: flex; flex-direction: column; align-items: center; gap: calc(6px * var(--u));
+  font-size: calc(11.5px * var(--t)); color: var(--text); text-align: center; }
+.ss-app span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ss-ic { width: calc(58px * var(--u)); height: calc(58px * var(--u)); border-radius: var(--ic-radius, calc(16px * var(--u))); display: grid; place-items: center;
+  background: var(--surface-2); color: var(--text); font-size: calc(22px * var(--t)); font-weight: 600; overflow: hidden; }
+.ss-ic img { width: 100%; height: 100%; object-fit: cover; }
+.ss-ic svg { width: calc(28px * var(--u)); height: calc(28px * var(--u)); }
+.ss-ic.acc { background: var(--accent); color: var(--accent-text); }
+/* #146: placeholder tiles while the targets load; while a share is on its way the others dim and the tapped one stays */
+.ss-wait .ss-ic { opacity: .5; }
+.ss-busy :is(.ss-app, .ss-row):not(.ss-on) { opacity: .45; pointer-events: none; }
+.ss-on { opacity: .7; }
+#ss-list { margin: calc(6px * var(--u)) calc(14px * var(--u)) 0; border-radius: calc(16px * var(--u)); background: var(--surface-2); overflow: hidden; }
+.ss-row { width: 100%; display: flex; align-items: center; justify-content: space-between; min-height: calc(52px * var(--u));
+  padding: 0 calc(16px * var(--u)); font-size: calc(15.5px * var(--t)); border-bottom: 1px solid var(--border); text-align: left; }
+.ss-row:last-child { border-bottom: 0; }
+.ss-row svg { width: calc(22px * var(--u)); height: calc(22px * var(--u)); color: var(--text-dim); }
+.ss-app:active .ss-ic, .ss-row:active { opacity: .6; }
+#ss-err { margin: calc(10px * var(--u)) calc(18px * var(--u)) 0; color: var(--danger); font-size: calc(13px * var(--t)); }
+#ss-pill { position: fixed; left: 50%; bottom: calc(110px * var(--u)); transform: translateX(-50%); padding: calc(11px * var(--u)) calc(18px * var(--u));
+  border-radius: var(--radius-pill); background: var(--text); color: var(--bg); font-size: calc(14px * var(--t)); font-weight: 600; white-space: nowrap; opacity: 0; }

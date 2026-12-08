@@ -1,0 +1,26 @@
+#!/bin/sh
+# phone-usb-replug: after a USB plug (or the USB connector protection turning the port back on),
+# make the gadget enumerate again if it did not by itself. Before kernel #81 the Type-C connector
+# was not linked to dwc3, so dwc3 never saw an unplug and stayed in the "default" state at full
+# speed when a host came back (seen 2026-10-16). Since #82 UCSI drives the dwc3 role switch and the
+# gadget re-enumerates on its own in about 2 s; this stays as a fallback and logs when it acts.
+# Run by phone-usb-replug.service from udev on qcom-battmgr-usb changes; cheap when nothing to do.
+U=$(ls -d /sys/class/udc/* 2>/dev/null | head -1)
+PS=/sys/class/power_supply/qcom-battmgr-usb
+STATE=/run/phone-usb-online
+[ -n "$U" ] && [ -r "$PS/online" ] || exit 0
+now=$(cat "$PS/online")
+before=$(cat "$STATE" 2>/dev/null || echo 0)
+echo "$now" > "$STATE"
+# only on a 0 -> 1 transition of the charger input
+[ "$now" = 1 ] && [ "$before" != 1 ] || exit 0
+sleep 4
+st=$(cat "$U/state")
+case "$st" in
+  configured) exit 0 ;;                      # enumerated by itself
+  "not attached") exit 0 ;;                  # no host on the cable (a wall charger)
+esac
+echo "phone-usb-replug: gadget $st after plug, reconnecting" > /dev/kmsg
+echo disconnect > "$U/soft_connect"; sleep 1.5; echo connect > "$U/soft_connect"
+sleep 4
+echo "phone-usb-replug: gadget $(cat "$U/state") at $(cat "$U/current_speed")" > /dev/kmsg

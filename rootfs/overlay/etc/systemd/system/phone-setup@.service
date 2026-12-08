@@ -1,0 +1,10 @@
+[Unit]
+Description=Phone setup helper (first-boot password, time zone, factory reset)
+
+[Service]
+ExecStart=/usr/local/sbin/phone-setup serve
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+TimeoutStartSec=20
+RuntimeMaxSec=60

@@ -1,0 +1,59 @@
+From: kernel lane <draft>
+(The same guard in wcd_interrupt_callback() was drafted independently by the media lane, kernel/drafts/media/0001.)
+Subject: [PATCH] ASoC: codecs: wcd938x-sdw: no implementation defined interrupt on the RX device
+
+Panic on #167, 2026-11-01 01:46:13 PST (serial tmp/resets/ttygs0/20261101.log lines 215-262), IRQ thread of the
+RX SoundWire master (swr1, 3210000), during audio restarts that came with a burst of RX bus clashes:
+
+  Unable to handle kernel NULL pointer dereference at virtual address 00000000000001f4
+  pc : regmap_read+0x14/0x78
+   wcd_interrupt_callback+0x88/0xf8 [snd_soc_wcd_common]
+   wcd9380_interrupt_callback+0x24/0x30 [snd_soc_wcd938x_sdw]
+   sdw_handle_slave_status+0x4f8/0x12b0 [soundwire_bus]
+   qcom_swrm_irq_handler+0x4c8/0x6f8 [soundwire_qcom]
+
+wcd9380_probe() sets SDW_SCP_INT1_IMPL_DEF in scp_int1_mask and registers interrupt_callback for both
+the TX and the RX device (both get the codec's virq as slave_irq), but only the TX device gets a regmap
+(devm_regmap_init_sdw() under is_tx). When the RX device raises an implementation defined alert (or a clash garbles the
+alert status), the bus calls wcd_interrupt_callback(), whose dev_get_regmap() returns NULL.
+
+Report implementation defined interrupts for the TX device only (the bus then clears IMPL_DEF on RX without
+calling the codec), and make wcd_interrupt_callback() return IRQ_NONE for a device without a regmap or IRQ
+domain. Same split exists in wcd937x-sdw and wcd939x-sdw (not changed here; check before sending upstream).
+Alternative: read the status through the TX device's regmap in the RX callback. The RX path never worked
+(it always hit a NULL regmap), so masking it loses nothing that worked.
+---
+--- a/sound/soc/codecs/wcd-common.c	2026-11-01 02:07:08
++++ b/sound/soc/codecs/wcd-common.c	2026-11-01 02:07:08
+@@ -128,6 +128,10 @@
+ 	struct regmap *regmap = dev_get_regmap(&slave->dev, NULL);
+ 	u32 sts1, sts2, sts3;
+ 
++	/* The RX device of a split codec has no regmap: nothing to read */
++	if (!regmap || !slave_irq)
++		return IRQ_NONE;
++
+ 	do {
+ 		handle_nested_irq(irq_find_mapping(slave_irq, 0));
+ 		regmap_read(regmap, wcd_intr_status0, &sts1);
+--- a/sound/soc/codecs/wcd938x-sdw.c	2026-11-01 02:07:07
++++ b/sound/soc/codecs/wcd938x-sdw.c	2026-11-01 02:07:08
+@@ -1181,9 +1181,16 @@
+ 	wcd->sdev = pdev;
+ 	dev_set_drvdata(dev, wcd);
+ 
+-	pdev->prop.scp_int1_mask = SDW_SCP_INT1_IMPL_DEF |
+-					SDW_SCP_INT1_BUS_CLASH |
++	/*
++	 * Only the TX device has a regmap (the codec's interrupt status is
++	 * read through it). An implementation defined alert from the RX
++	 * device would reach wcd_interrupt_callback() with no regmap, so do
++	 * not ask the bus to report it for RX.
++	 */
++	pdev->prop.scp_int1_mask = SDW_SCP_INT1_BUS_CLASH |
+ 					SDW_SCP_INT1_PARITY;
++	if (wcd->is_tx)
++		pdev->prop.scp_int1_mask |= SDW_SCP_INT1_IMPL_DEF;
+ 	pdev->prop.lane_control_support = true;
+ 	pdev->prop.simple_clk_stop_capable = true;
+ 	if (wcd->is_tx) {

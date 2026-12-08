@@ -1,0 +1,26 @@
+diff --git a/src/libssc-sensor.c b/src/libssc-sensor.c
+index 5947dba..4e424e1 100644
+--- a/src/libssc-sensor.c
++++ b/src/libssc-sensor.c
+@@ -222,6 +222,21 @@ sensor_open (SSCSensor *self, GCancellable *cancellable, GAsyncReadyCallback cal
+ 		}
+ 
+ 		msg.sample_rate = priv->sample_rate;
++		/*
++		 * SSC_MAX_SAMPLE_RATE (Hz) caps the rate asked of continuous
++		 * sensors: the first advertised rate can be far above what a
++		 * user like auto-rotate needs (OnePlus 10T: about 16 events a
++		 * second). The sensor core picks the nearest rate it supports.
++		 */
++		{
++			const gchar *cap = g_getenv ("SSC_MAX_SAMPLE_RATE");
++			gdouble c = cap && *cap ? g_ascii_strtod (cap, NULL) : 0.0;
++
++			if (c > 0.0 && msg.sample_rate > c) {
++				g_info ("Sample rate %f Hz capped to %f Hz (SSC_MAX_SAMPLE_RATE)", msg.sample_rate, c);
++				msg.sample_rate = c;
++			}
++		}
+ 		buf = g_array_new (FALSE, FALSE, 1);
+ 		g_array_set_size (buf, ssc_enable_config_request__get_packed_size (&msg));
+ 		ssc_enable_config_request__pack (&msg, (unsigned char*) buf->data);

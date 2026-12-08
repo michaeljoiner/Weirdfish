@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * OnePlus 10T (ovaltine) cameras, stage 0 (kernel/drafts/camera/PLAN.md):
+ * the camera clock controller, the CCI bus of the rear cameras and the
+ * ultrawide sensor, so its driver powers it up and reads the chip ID at probe.
+ * The endpoint links to CAMSS CSIPHY 2 (sm8475-oneplus-ovaltine-camss.dtsi, stage 1).
+ *
+ * Values from the stock A.09 DT (cam-sensor1): CCI0 master 1, MCLK1 on gpio101
+ * at 19.2 MHz, reset gpio24, vio pm8350c_l2 1.8 V, vana pm8010i_l6 2.8 V,
+ * vdig pm8010i_l2 1.2 V. The part is an OmniVision OV08D10 (8 MP): stock odm
+ * ships com.qti.sensormodule.qtech_ov08d.bin and com.qti.sensor.ovaltine_ov08d.so.
+ * Main IMX766, macro OV02B10 and front S5K3P9 have no mainline drivers.
+ * Address 0x36 is the OmniVision default (the SID pin can make it 0x10).
+ */
+
+#include <dt-bindings/clock/qcom,sm8450-camcc.h>
+
+&apps_rsc {
+	/*
+	 * PM8010 "i": the camera LDOs (stock pm8010i_l*). Their own blocks, so a
+	 * wrong cmd-db name costs only the cameras, never the display rails.
+	 */
+	regulators-4 {
+		compatible = "qcom,pm8010-rpmh-regulators";
+		qcom,pmic-id = "i";
+
+		vdd-l1-l2-supply = <&vreg_s12b_1p25>;
+		vdd-l3-l4-supply = <&vreg_bob>;
+		vdd-l5-supply = <&vreg_s1c_1p88>;
+		vdd-l6-supply = <&vreg_bob>;
+		vdd-l7-supply = <&vreg_bob>;
+
+		vreg_l2i_1p2: ldo2 {
+			regulator-name = "vreg_l2i_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l6i_2p8: ldo6 {
+			regulator-name = "vreg_l6i_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	/* PM8350C ldo2: the 1.8 V camera interface rail (vio) of every sensor. */
+	regulators-5 {
+		compatible = "qcom,pm8350c-rpmh-regulators";
+		qcom,pmic-id = "c";
+
+		vdd-l2-l8-supply = <&vreg_s1c_1p88>;
+
+		vreg_l2c_1p8: ldo2 {
+			regulator-name = "vreg_l2c_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+&tlmm {
+	/* Stock cam_sensor_mclk1_active and cam_sensor_active_rst1. */
+	cam_mclk1_default: cam-mclk1-default-state {
+		pins = "gpio101";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_uw_rst_default: cam-uw-rst-default-state {
+		pins = "gpio24";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&camcc {
+	status = "okay";
+};
+
+/*
+ * Clock order at the camera NoC. The CCI holds camnoc_axi and runtime suspends 1 s after its last
+ * I2C transfer. At stream stop camss drops the GCC camera AXI branches (CSID power off) before
+ * that, so the CCI's suspend turned camnoc_axi off with GCC_CAMERA_HF/SF_AXI already off and the
+ * SoC hung until the watchdog reset it. Bisected 2026-10-15 over the USB serial console: the
+ * whole camss stop path finished, the hang came with the CCI autosuspend, and keeping either the
+ * CCI active or the CSID clocks on avoided it. The CCI driver takes all its clocks in DT order and
+ * disables them in reverse (clk_bulk), so listing the GCC branches first keeps them on until
+ * camnoc_axi is off. The rest of the list is sm8450.dtsi's.
+ * Result in build #59: NOT sufficient, the hang remains. The runs point at cam_cc_cpas_ahb_clk
+ * reaching zero after a stream instead (STAGE1-NOTES.md, 2026-10-16). Kept because the order
+ * is still the right one; harmless.
+ */
+&cci0 {
+	clocks = <&gcc GCC_CAMERA_HF_AXI_CLK>,
+		 <&gcc GCC_CAMERA_SF_AXI_CLK>,
+		 <&camcc CAM_CC_CAMNOC_AXI_CLK>,
+		 <&camcc CAM_CC_SLOW_AHB_CLK_SRC>,
+		 <&camcc CAM_CC_CPAS_AHB_CLK>,
+		 <&camcc CAM_CC_CCI_0_CLK>,
+		 <&camcc CAM_CC_CCI_0_CLK_SRC>;
+	clock-names = "gcc_hf_axi",
+		      "gcc_sf_axi",
+		      "camnoc_axi",
+		      "slow_ahb_src",
+		      "cpas_ahb",
+		      "cci",
+		      "cci_src";
+	status = "okay";
+};
+
+&cci0_i2c1 {
+	/* Ultrawide, stock cam-sensor1. */
+	camera@36 {
+		compatible = "ovti,ov08d10";
+		reg = <0x36>;
+
+		clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		reset-gpios = <&tlmm 24 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&cam_mclk1_default>, <&cam_uw_rst_default>;
+		pinctrl-names = "default";
+
+		dovdd-supply = <&vreg_l2c_1p8>;
+		avdd-supply = <&vreg_l6i_2p8>;
+		dvdd-supply = <&vreg_l2i_1p2>;
+
+		orientation = <1>;	/* back */
+		rotation = <90>;
+
+		port {
+			cam_uw_ep: endpoint {
+				data-lanes = <1 2>;
+				link-frequencies = /bits/ 64 <720000000 360000000>;
+				remote-endpoint = <&camss_csiphy2_ep>;
+			};
+		};
+	};
+};

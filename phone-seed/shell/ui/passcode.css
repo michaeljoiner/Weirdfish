@@ -1,0 +1,200 @@
+/* Passcode entry (passcode.js): the lock screen's keypad and letter keyboard, and the same keys in Settings.
+   Art is raster (keys/*.png, made by keys/make-keys.py) used as masks so it takes the text colour. Only transform and
+   opacity animate (the compositor's cheap path at 120 Hz); nothing here relayouts during a press. */
+.pc { --pc-fg: #fff; --pc-dim: rgba(255,255,255,.72); --pc-key: rgba(255,255,255,.13); --pc-key-edge: rgba(255,255,255,.10);
+  --pc-key-down: rgba(255,255,255,.46); --pc-glow: rgba(255,255,255,.9); --pc-bad: #ff6961;
+  color: var(--pc-fg); display: flex; flex-direction: column; align-items: center; width: 100%; user-select: none;
+  -webkit-user-select: none; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+.pc-settings { --pc-fg: var(--text); --pc-dim: var(--text-dim-2); --pc-key: var(--surface-2); --pc-key-edge: transparent;
+  --pc-key-down: var(--surface-3); --pc-glow: var(--accent, #0a84ff); --pc-bad: var(--danger, #ff453a); }
+
+/* ---- header: padlock, title, line under it, the countdown bar ---- */
+.pc-head { display: flex; flex-direction: column; align-items: center; gap: calc(6px * var(--u)); width: 100%; }
+.pc-glyph { width: calc(22px * var(--u)); height: calc(22px * var(--u)); background: var(--pc-fg);
+  -webkit-mask: url(keys/lock.png) center / contain no-repeat; mask: url(keys/lock.png) center / contain no-repeat;
+  transition: transform 260ms cubic-bezier(.34,1.56,.64,1); }
+.pc-settings .pc-glyph { display: none; }
+.pc.open .pc-glyph { -webkit-mask-image: url(keys/lock-open.png); mask-image: url(keys/lock-open.png); transform: translateY(calc(-2px * var(--u))) scale(1.08); }
+.pc-title { font-size: calc(20px * min(var(--t), 1.45)); font-weight: 600; letter-spacing: -0.01em; text-align: center; }
+.pc-sub { min-height: 1.35em; font-size: calc(14px * var(--t)); color: var(--pc-dim); text-align: center; padding: 0 calc(20px * var(--u));
+  font-variant-numeric: tabular-nums; }
+.pc-bar { width: calc(120px * var(--u)); height: calc(3px * var(--u)); border-radius: 2px; background: rgba(127,127,127,.25); overflow: hidden;
+  opacity: 0; transition: opacity 200ms; }
+.pc-bar i { display: block; height: 100%; background: var(--pc-fg); transform-origin: left center; transform: scaleX(1); }
+.pc.locked .pc-bar { opacity: 1; }
+
+/* ---- dots: fill with a little pop; a wrong passcode shakes them (damped) ---- */
+.pc-dots { display: flex; gap: calc(18px * var(--u)); height: calc(22px * var(--u)); align-items: center; justify-content: center;
+  margin: calc(18px * var(--u)) 0 calc(26px * var(--u)); }
+.pc-dots i { width: calc(13px * var(--u)); height: calc(13px * var(--u)); border-radius: 50%; border: calc(1.5px * var(--u)) solid var(--pc-fg);
+  background: transparent; transition: background-color 90ms; }
+.pc-dots i.on { background: var(--pc-fg); }
+.pc-dots i.pop { animation: pc-pop 220ms cubic-bezier(.34,1.56,.64,1); }
+@keyframes pc-pop { 0% { transform: scale(.55); } 60% { transform: scale(1.18); } 100% { transform: scale(1); } }
+.pc-dots.shake { animation: pc-shake 460ms cubic-bezier(.36,.07,.19,.97); }
+.pc-dots.shake i { border-color: var(--pc-bad); }
+.pc-dots.shake i.on { background: var(--pc-bad); }
+@keyframes pc-shake { 0% { transform: translateX(0); } 12% { transform: translateX(calc(-16px * var(--u))); } 26% { transform: translateX(calc(14px * var(--u))); }
+  40% { transform: translateX(calc(-10px * var(--u))); } 54% { transform: translateX(calc(7px * var(--u))); } 68% { transform: translateX(calc(-4px * var(--u))); }
+  82% { transform: translateX(calc(2px * var(--u))); } 100% { transform: translateX(0); } }
+/* the text field: bullets that grow, a caret when empty */
+.pc-text .pc-dots { min-width: calc(260px * var(--u)); height: calc(46px * var(--u)); border-radius: calc(14px * var(--u)); gap: calc(8px * var(--u));
+  background: var(--pc-key); box-shadow: inset 0 0 0 1px var(--pc-key-edge); padding: 0 calc(16px * var(--u)); flex-wrap: nowrap; overflow: hidden;
+  margin: calc(16px * var(--u)) 0 calc(18px * var(--u)); }
+.pc-text .pc-dots i { width: calc(9px * var(--u)); height: calc(9px * var(--u)); border: 0; background: var(--pc-fg); flex: none; }
+.pc-text .pc-dots.empty::after { content: ""; width: calc(2px * var(--u)); height: calc(22px * var(--u)); background: var(--pc-glow); animation: pc-caret 1.1s steps(1) infinite; }
+@keyframes pc-caret { 50% { opacity: 0; } }
+
+/* ---- the keypad: big round keys, digit with its letters, a glow that comes up on touch and fades after ---- */
+.pc-pad { display: grid; grid-template-columns: repeat(3, calc(80px * var(--u))); gap: calc(16px * var(--u)) calc(26px * var(--u)); }
+.pc-key { position: relative; width: calc(80px * var(--u)); height: calc(80px * var(--u)); border-radius: 50%; border: 0; padding: 0;
+  background: var(--pc-key); box-shadow: inset 0 0 0 1px var(--pc-key-edge); color: var(--pc-fg); font: inherit;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; isolation: isolate; outline: none; }
+.pc-key::before { content: ""; position: absolute; inset: calc(-14px * var(--u)); z-index: -1; pointer-events: none; background: var(--pc-glow);
+  -webkit-mask: url(keys/glow.png) center / contain no-repeat; mask: url(keys/glow.png) center / contain no-repeat;
+  opacity: 0; transform: scale(.7); transition: opacity 320ms ease-out, transform 420ms cubic-bezier(.2,.8,.2,1); }
+.pc-key::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--pc-key-down); opacity: 0; transition: opacity 260ms ease-out; z-index: -1; }
+.pc-key.down::before { opacity: .55; transform: scale(1); transition: none; }
+.pc-key.down::after { opacity: 1; transition: none; }
+.pc-key.down { transform: scale(.96); }
+.pc-key.up { transition: transform 240ms cubic-bezier(.34,1.56,.64,1); }
+.pc-n { font-size: calc(34px * var(--t)); font-weight: 400; line-height: 1; font-variant-numeric: tabular-nums; letter-spacing: 0; }
+.pc-l { font-size: calc(10px * var(--t)); font-weight: 600; letter-spacing: .16em; margin-top: calc(3px * var(--u)); color: var(--pc-dim); min-height: 1.1em; padding-left: .16em; }
+.pc-txt { background: none; box-shadow: none; font-size: calc(16px * var(--t)); font-weight: 500; white-space: nowrap; }
+/* The keys are a fixed 80 px, so their text stops at 115% (iOS keeps its keypad fixed): at 200% the digits filled the
+   key and "Emergency" ran past the pad (scale2 2026-11-18). */
+.pc-pad { --t: min(var(--text-scale, 1), 1.15); }
+.pc-txt::after { border-radius: calc(40px * var(--u)); }
+.pc-txt.pc-none { visibility: hidden; }
+.pc-key.pc-del { font-size: 0; }
+.pc-key.pc-del::before { inset: 0; margin: auto; width: calc(30px * var(--u)); height: calc(30px * var(--u)); z-index: 1; background: var(--pc-fg);
+  -webkit-mask: url(keys/back.png) center / contain no-repeat; mask: url(keys/back.png) center / contain no-repeat; opacity: 1; transform: none; transition: none; }
+.pc.locked .pc-pad, .pc.locked .pc-kb { opacity: .35; pointer-events: none; transition: opacity 200ms; }
+.pc.busy .pc-pad, .pc.busy .pc-kb { pointer-events: none; }
+
+/* ---- the letter keyboard (no previews: a bubble would show each character to anyone looking) ---- */
+.pc-kb { --t: min(var(--text-scale, 1), 1.15); width: 100%; display: flex; flex-direction: column; gap: calc(10px * var(--u)); padding: calc(8px * var(--u)) calc(4px * var(--u)) 0; }
+.pc-row { display: flex; gap: calc(5px * var(--u)); justify-content: center; }
+.pc-row-in { padding: 0 calc(18px * var(--u)); }
+.pc-k { position: relative; flex: 1 1 0; max-width: calc(42px * var(--u)); height: calc(48px * var(--u)); border: 0; border-radius: calc(8px * var(--u));
+  background: var(--pc-key); box-shadow: inset 0 0 0 1px var(--pc-key-edge), 0 1px 0 rgba(0,0,0,.25); color: var(--pc-fg); font: inherit;
+  font-size: calc(21px * var(--t)); display: grid; place-items: center; padding: 0; isolation: isolate; outline: none; }
+.pc-k::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: var(--pc-key-down); opacity: 0; transition: opacity 200ms ease-out; z-index: -1; }
+.pc-k.down::after { opacity: 1; transition: none; }
+.pc-k.down { transform: scale(.94); }
+.pc-k.up { transition: transform 200ms cubic-bezier(.34,1.56,.64,1); }
+.pc-mod { flex: 1.45 1 0; max-width: calc(60px * var(--u)); font-size: calc(15px * var(--t)); background: rgba(255,255,255,.07); }
+.pc-settings .pc-mod { background: var(--surface-3); }
+.pc-wide { max-width: calc(74px * var(--u)); }
+.pc-small { font-size: calc(13px * var(--t)); }
+.pc-space { flex: 4 1 0; max-width: none; font-size: calc(15px * var(--t)); color: var(--pc-dim); }
+.pc-shift, .pc-shift-on, .pc-k.pc-del, .pc-enter { font-size: 0; }
+.pc-shift::before, .pc-shift-on::before, .pc-k.pc-del::before, .pc-enter::before { content: ""; width: calc(24px * var(--u)); height: calc(24px * var(--u)); background: var(--pc-fg);
+  -webkit-mask: var(--g) center / contain no-repeat; mask: var(--g) center / contain no-repeat; }
+.pc-shift { --g: url(keys/shift.png); }
+.pc-shift-on { --g: url(keys/shift-on.png); }
+.pc-k.pc-del { --g: url(keys/back.png); }
+.pc-enter { --g: url(keys/enter.png); background: var(--pc-glow); }
+.pc-lock .pc-enter { background: rgba(255,255,255,.92); }
+.pc-lock .pc-enter::before { background: #111; }
+.pc-enter:disabled { opacity: .35; }
+.pc-cancel { align-self: flex-end; margin: 0 calc(6px * var(--u)) calc(2px * var(--u)) 0; border: 0; background: none; color: var(--pc-fg);
+  font: inherit; font-size: calc(15px * var(--t)); font-weight: 500; height: calc(44px * var(--u)); padding: 0 calc(12px * var(--u)); }
+
+/* ---- the lock screen's pane: the wallpaper stays, dimmed, everything else fades under it ---- */
+#lock-pin.pc-pane { position: fixed; inset: 0; z-index: 40; background: #000; display: flex; flex-direction: column; align-items: center;
+  justify-content: space-between; gap: calc(8px * var(--u)); padding: clamp(20px, calc(64px * var(--u)), 6vh) 0 calc(40px * var(--u)); opacity: 0; transition: opacity 180ms ease-out; }
+#lock-pin.pc-pane.in { opacity: 1; }
+#pc-warm.pc-pane { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+#pc-warm.pc-pane::before { content: ""; position: absolute; left: -2%; top: -2%; width: 13%; height: 13%; z-index: -1;
+  background: var(--wallpaper, none), var(--bg, #000); background-size: cover; filter: blur(calc(3.5px * var(--u))) brightness(.62);
+  transform-origin: 0 0; transform: scale(8) translateZ(0); }
+/* The wallpaper behind the keys, blurred and darkened once: its own layer that never changes while keys animate
+   (cheaper than backdrop-filter, which would re-blur on every frame a key glows). */
+#lock-pin.pc-pane::before { content: ""; position: absolute; left: -2%; top: -2%; width: 13%; height: 13%; z-index: -1; pointer-events: none;
+  background: var(--wallpaper, none), var(--bg, #000); background-size: cover; background-position: center;
+  /* blurred small, then scaled up 8x on the GPU: the same look as a 28 px blur at full size for 1/64 of the work
+     (the full-size blur cost a 52 ms first frame when the pane opened, 2026-11-04) */
+  filter: blur(calc(3.5px * var(--u))) brightness(.62) saturate(1.15); transform-origin: 0 0; transform: scale(8) translateZ(0); }
+#lock-pin.pc-pane { isolation: isolate; overflow: hidden; }
+#lock-pin.pc-pane.text { justify-content: space-between; padding-bottom: calc(10px * var(--u)); }
+.pc-time { --t: min(var(--text-scale, 1), 1.25); flex: none; font-size: calc(17px * var(--t)); font-weight: 600; color: rgba(255,255,255,.9); font-variant-numeric: tabular-nums; min-height: calc(24px * var(--u)); }
+.pc-pane .pc { flex: 1; justify-content: flex-end; }
+.pc-pane .pc-digits { justify-content: center; }
+.pc-pane .pc-key { opacity: 0; transform: translateY(calc(14px * var(--u))) scale(.94); }
+.pc-pane.in .pc-key { opacity: 1; transform: none; transition: opacity 260ms ease-out, transform 380ms cubic-bezier(.2,.9,.25,1.15); }
+.pc-pane.in .pc-key:nth-child(n+4) { transition-delay: 25ms; }
+.pc-pane.in .pc-key:nth-child(n+7) { transition-delay: 50ms; }
+.pc-pane.in .pc-key:nth-child(n+10) { transition-delay: 75ms; }
+.pc-pane.in .pc-key.down { transform: scale(.96); transition: none; }
+.pc-pane.in .pc-key.up { transition: transform 240ms cubic-bezier(.34,1.56,.64,1); }
+html.locker #lock.pin-open > :not(#lock-pin) { opacity: 0; transition: opacity 160ms ease-out; }
+/* emergency sheet */
+.pc-sheet { position: fixed; left: calc(16px * var(--u)); right: calc(16px * var(--u)); bottom: calc(24px * var(--u)); z-index: 60;
+  border-radius: calc(22px * var(--u)); padding: calc(22px * var(--u)); background: rgba(28,28,30,.96); color: #fff;
+  box-shadow: 0 10px 40px rgba(0,0,0,.5); transform: translateY(110%); transition: transform 300ms cubic-bezier(.2,.9,.25,1); }
+.pc-sheet.in { transform: none; }
+.pc-sheet h3 { margin: 0 0 calc(8px * var(--u)); font-size: calc(19px * var(--t)); font-weight: 600; }
+.pc-sheet p { margin: 0 0 calc(16px * var(--u)); font-size: calc(15px * var(--t)); line-height: 1.4; color: rgba(255,255,255,.78); }
+.pc-sheet button { width: 100%; height: calc(50px * var(--u)); border: 0; border-radius: calc(14px * var(--u)); background: rgba(255,255,255,.14);
+  color: #fff; font: inherit; font-size: calc(17px * var(--t)); font-weight: 600; }
+
+/* ---- Settings: the setup steps around the entry ---- */
+.pc-setup { display: flex; flex-direction: column; gap: calc(14px * var(--u)); padding: calc(18px * var(--u)) calc(14px * var(--u)); align-items: stretch; }
+.pc-setup .pc { padding-top: calc(4px * var(--u)); }
+.pc-kinds { display: flex; flex-direction: column; gap: calc(8px * var(--u)); }
+.pc-kind { display: flex; align-items: center; gap: calc(12px * var(--u)); min-height: calc(56px * var(--u)); padding: calc(10px * var(--u)) calc(14px * var(--u));
+  border-radius: calc(14px * var(--u)); border: 0; background: var(--surface-2); color: var(--text); font: inherit; text-align: left; }
+.pc-kind b { display: block; font-size: calc(16px * var(--t)); font-weight: 600; }
+.pc-kind span { display: block; font-size: calc(13px * var(--t)); color: var(--text-dim-2); margin-top: 2px; }
+.pc-kind.rec { box-shadow: inset 0 0 0 calc(2px * var(--u)) var(--accent, #0a84ff); }
+.pc-kind:active { background: var(--surface-3); }
+.pc-note { font-size: calc(13px * var(--t)); line-height: 1.45; color: var(--text-dim-2); padding: 0 calc(4px * var(--u)); }
+.pc-note b { color: var(--text); font-weight: 600; }
+.pc-strength { border-radius: calc(12px * var(--u)); padding: calc(10px * var(--u)) calc(12px * var(--u)); font-size: calc(14px * var(--t)); line-height: 1.4; background: var(--surface-2); }
+.pc-strength.weak { background: color-mix(in srgb, var(--danger, #ff453a) 18%, var(--surface-2)); }
+.pc-strength.good { background: color-mix(in srgb, #30d158 16%, var(--surface-2)); }
+.pc-actions { display: flex; gap: calc(10px * var(--u)); }
+.pc-actions button { flex: 1; }
+
+/* The confirm mark (docs/SECURITY.md "Confirm it's you", C1): the owner's own word on the real passcode keys and the
+   real confirm sheet, never on anything an app can draw. lock.js and confirm.js fill it as plain text. */
+.pc-mark { display: inline-flex; align-items: baseline; gap: calc(8px * var(--u)); padding: calc(6px * var(--u)) calc(14px * var(--u));
+  border-radius: 99px; background: rgba(255,255,255,0.10); box-shadow: inset 0 0 0 1px rgba(255,255,255,0.16); color: #fff; max-width: 90%; }
+.pc-mark[hidden] { display: none; }
+.pc-mark .pc-mark-l { font-size: calc(12px * var(--t)); color: rgba(255,255,255,0.66); letter-spacing: .02em; }
+.pc-mark b { font-size: calc(16px * var(--t)); font-weight: 650; overflow-wrap: anywhere; min-width: 0; }
+/* the mark is the owner's proof that the sheet is real, so it is never cut: at a large text size the word goes under
+   "Your mark" (scale2 2026-11-18: "blue ot..." at 200%) */
+.pc-mark { flex-wrap: wrap; justify-content: center; row-gap: 0; text-align: center; }
+.pc-pane .pc-mark-pane { position: absolute; z-index: 2; left: 50%; top: calc(env(safe-area-inset-top) + 18px * var(--u)); transform: translateX(-50%); }
+.pc-pane .pc-mark-lock { position: relative; z-index: 2; margin: calc(8px * var(--u)) auto 0; }
+/* Settings > Security > Confirm mark (settings.js markSheet) */
+.mark-set .mark-in { font: inherit; font-size: calc(18px * var(--t)); min-height: 48px; padding: 0 calc(14px * var(--u)); border-radius: calc(12px * var(--u));
+  border: 1px solid var(--line, rgba(255,255,255,.18)); background: var(--surface-2, #1c1c1e); color: var(--text, #fff); }
+.mark-set .pc-acts { display: flex; flex-wrap: wrap; gap: calc(8px * var(--u)); }
+.mark-set .pc-acts > * { flex: 1 1 auto; min-height: 44px; }
+
+/* ---- the eye on a password or PIN field (pwfield.js, board #66): a 44 px target over the field's right end ---- */
+.pw-field { position: relative; flex: 1 1 auto; min-width: 0; display: block; }
+.pw-field > .pw-input { width: 100%; box-sizing: border-box; padding-right: calc(52px * var(--u, 1px)) !important; }
+.pw-eye { position: absolute; top: 50%; right: calc(2px * var(--u, 1px)); transform: translateY(-50%); width: 44px; height: 44px;
+  min-width: calc(44px * var(--u, 1px)); min-height: calc(44px * var(--u, 1px)); border: 0; padding: 0; margin: 0; background: none;
+  border-radius: 50%; color: var(--text-dim, rgba(255,255,255,.72)); display: grid; place-items: center; cursor: pointer;
+  touch-action: manipulation; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
+.pw-eye:active { background: var(--surface-2, rgba(127,127,127,.2)); }
+.pw-eye i { display: block; width: calc(22px * var(--u, 1px)); height: calc(22px * var(--u, 1px)); background: currentColor; pointer-events: none;
+  -webkit-mask: url(keys/eye.png) center / contain no-repeat; mask: url(keys/eye.png) center / contain no-repeat; }
+.pw-eye[aria-pressed="true"] i { -webkit-mask-image: url(keys/eye-off.png); mask-image: url(keys/eye-off.png); }
+.pw-input:disabled ~ .pw-eye { opacity: .5; }
+#confirm-sheet .pw-field, .mob-field .pw-field { flex: none; }
+/* the pad's eye (passcode.js): beside the dots, a spacer as wide on the other side; shown, each dot is its character */
+.pc-dotrow { display: flex; align-items: center; justify-content: center; gap: calc(6px * var(--u, 1px)); max-width: 100%; }
+.pc-eye-pad { flex: none; width: 44px; height: 44px; }
+.pw-eye.pc-eye { position: relative; top: auto; right: auto; transform: none; flex: none; color: var(--pc-dim); }
+.pc-dots i.ch { width: auto; min-width: calc(13px * var(--u)); height: auto; border: 0; background: none !important; border-radius: 0;
+  font-style: normal; font-size: calc(22px * min(var(--t), 1.3)); font-weight: 600; line-height: 1; color: var(--pc-fg);
+  font-variant-numeric: tabular-nums; text-align: center; }
+.pc-text .pc-dots i.ch { width: auto; min-width: 0; height: auto; font-size: calc(20px * min(var(--t), 1.3)); font-weight: 500; }
+.pc-text .pc-dots.shown { gap: calc(1px * var(--u)); }
+.pc-dots.shake i.ch { color: var(--pc-bad); }

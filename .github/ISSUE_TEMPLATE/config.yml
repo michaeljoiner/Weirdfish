@@ -1,0 +1,7 @@
+blank_issues_enabled: false
+# GitHub shows SECURITY.md on the new-issue page by itself. Once the repository is public and Discussions is on,
+# add a link for questions ("does it work on my model?") so issues stay for faults:
+# contact_links:
+#   - name: Questions and ideas
+#     url: https://github.com/<owner>/<repo>/discussions
+#     about: Ask here first if you are not sure something is a bug.

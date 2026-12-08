@@ -1,0 +1,40 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Thu, 30 Oct 2026 15:05:00 -0700
+Subject: [PATCH] watchdog: gunyah: pass request_nmi() the flags it requires
+
+Applies on top of 0138. On #157 the GIC enabled pseudo-NMIs ("GICv3:
+Pseudo-NMIs enabled") but the bark still came up as a normal IRQ: dmesg
+"bark at 3/4 of the timeout (irq)" without "(as NMI)". request_nmi()
+returns -EINVAL unless the flags include IRQF_PERCPU and, for a line that
+would auto-enable, IRQF_NO_AUTOEN (arm_pmu passes IRQF_PERCPU |
+IRQF_NOBALANCING | IRQF_NO_AUTOEN | IRQF_NO_THREAD). 0138 passed only
+IRQF_NO_THREAD. Also log the refusal at info level so the next boot says
+why if it still falls back.
+
+After boot: dmesg | grep gunyah-wdt says "... panics with backtraces (as NMI)",
+and /proc/interrupts lists gunyah-wdt-bark (the NMI count shows there too).
+---
+diff --git a/drivers/watchdog/gunyah_wdt.c b/drivers/watchdog/gunyah_wdt.c
+index da79b08..c31f56e 100644
+--- a/drivers/watchdog/gunyah_wdt.c
++++ b/drivers/watchdog/gunyah_wdt.c
+@@ -249,14 +249,17 @@ static int gunyah_wdt_probe(struct platform_device *pdev)
+ 		 * cannot report (warm-then-hard resets, issue #784). Falls
+ 		 * back to a normal IRQ when the GIC has no NMI support.
+ 		 */
+-		ret = request_nmi(irq, gunyah_wdt_bark_irq, IRQF_NO_THREAD,
++		/* request_nmi() wants these flags (as arm_pmu passes them). */
++		ret = request_nmi(irq, gunyah_wdt_bark_irq,
++				  IRQF_PERCPU | IRQF_NOBALANCING |
++				  IRQF_NO_AUTOEN | IRQF_NO_THREAD,
+ 				  "gunyah-wdt-bark", wdd);
+ 		if (!ret) {
+ 			enable_irq(irq);
+ 			gunyah_wdt_bark = true;
+ 			gunyah_wdt_bark_nmi = true;
+ 		} else {
+-			dev_dbg(dev, "bark as NMI refused (%d)\n", ret);
++			dev_info(dev, "bark as NMI refused (%d)\n", ret);
+ 			ret = devm_request_irq(dev, irq, gunyah_wdt_bark_irq, 0,
+ 					       "gunyah-wdt-bark", wdd);
+ 			if (ret)

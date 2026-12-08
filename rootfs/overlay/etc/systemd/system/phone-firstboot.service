@@ -1,0 +1,14 @@
+[Unit]
+Description=Phone first boot setup (grow btrfs, snapper configs, factory snapshots)
+ConditionPathExists=!/var/lib/phone-snap/.setup-done
+After=local-fs.target
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=600
+ExecStart=/usr/local/lib/phone-agent/firstboot.sh
+
+[Install]
+WantedBy=multi-user.target

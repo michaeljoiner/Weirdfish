@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Mon, 19 Oct 2026 16:00:00 -0700
+Subject: [PATCH] thermal: qcom: pmic-bcl: log each level trip at crit
+
+The level interrupts only update the thermal zone, so a supply droop
+leaves no line in the log, and the question "did the BCL see anything
+before the silent reset" has no answer (issue #412, #429). Log each
+level trip at crit (ratelimited): journald syncs crit lines to disk at
+once, so the line survives a reset that follows within seconds.
+Interrupt driven only: costs nothing while no level is asserted.
+
+Draft (resets lane, 2026-10-19): `git apply --check` against
+qcom-pmic-bcl.c as created by 0117.
+---
+diff --git a/drivers/thermal/qcom/qcom-pmic-bcl.c b/drivers/thermal/qcom/qcom-pmic-bcl.c
+--- a/drivers/thermal/qcom/qcom-pmic-bcl.c
++++ b/drivers/thermal/qcom/qcom-pmic-bcl.c
+@@ -85,6 +85,13 @@ static irqreturn_t bcl_irq(int irq, void *data)
+ 	struct bcl_level *l = data;
+ 
+ 	atomic_set(&l->seen, 1);
++	/*
++	 * Crit, so journald writes it to disk at once (it syncs immediately
++	 * on crit and above): a droop right before a silent reset must
++	 * survive it (resets lane, issue #412).
++	 */
++	dev_crit_ratelimited(l->bcl->dev, "level %u asserted (supply droop)\n",
++			     l->idx);
+ 	thermal_zone_device_update(l->tz, THERMAL_EVENT_UNSPECIFIED);
+ 
+ 	return IRQ_HANDLED;

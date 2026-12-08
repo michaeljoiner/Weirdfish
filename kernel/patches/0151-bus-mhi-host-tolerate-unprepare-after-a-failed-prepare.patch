@@ -1,0 +1,45 @@
+From: kernel lane <draft>
+Subject: [PATCH] bus: mhi: host: tolerate unprepare after a failed prepare
+
+Reset on #162, 2026-11-01 00:54:29 (serial tmp/resets/ttygs0/20261101.log): after an s2idle resume left the
+WCN6855 unreachable, ath11k's restart called mhi_prepare_for_power_up(), which failed with
+"BHI offset: 0xffffffff is out of range" (-ERANGE) and freed the device context on its error path
+(mhi_deinit_dev_ctxt() sets mhi_cntrl->mhi_ctxt = NULL). ath11k_mhi_start() returns the error without
+recording it, so the next ath11k_mhi_stop() (here from a sysfs unbind, ath11k_pci_remove ->
+ath11k_core_deinit -> ath11k_pci_power_down) called mhi_unprepare_after_power_down() ->
+mhi_deinit_dev_ctxt() again and dereferenced the NULL context:
+
+  Unable to handle kernel NULL pointer dereference at virtual address 0000000000000010
+  pc : mhi_deinit_dev_ctxt+0x4c/0x10c
+  mhi_unprepare_after_power_down+0x44/0x54
+  ath11k_mhi_stop+0x4c/0x5c
+
+Return early from mhi_deinit_dev_ctxt() when there is no context. Also clear rddm_image after the
+error path in mhi_prepare_for_power_up() frees it, so a later unprepare does not free it twice.
+
+---
+--- a/drivers/bus/mhi/host/init.c	2026-11-01 00:57:09
++++ b/drivers/bus/mhi/host/init.c	2026-11-01 00:57:09
+@@ -260,6 +260,14 @@
+ 	struct mhi_event *mhi_event;
+ 	struct mhi_ring *ring;
+ 
++	/*
++	 * A failed mhi_prepare_for_power_up() has already freed the context
++	 * and cleared the pointer; the controller driver's teardown still calls
++	 * mhi_unprepare_after_power_down() (ath11k_mhi_stop() from remove).
++	 */
++	if (!mhi_ctxt)
++		return;
++
+ 	mhi_cmd = mhi_cntrl->mhi_cmd;
+ 	for (i = 0; i < NR_OF_CMD_RINGS; i++, mhi_cmd++) {
+ 		ring = &mhi_cmd->ring;
+@@ -1169,6 +1177,7 @@
+ 			if (ret) {
+ 				mhi_free_bhie_table(mhi_cntrl,
+ 						    mhi_cntrl->rddm_image);
++				mhi_cntrl->rddm_image = NULL;
+ 				goto error_reg_offset;
+ 			}
+ 		}

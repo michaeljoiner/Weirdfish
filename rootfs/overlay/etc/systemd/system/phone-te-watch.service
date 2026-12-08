@@ -1,0 +1,7 @@
+[Unit]
+Description=Check the panel TE (vblank) while the screen is on (issue #197)
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/phone-te-watch
+Nice=10

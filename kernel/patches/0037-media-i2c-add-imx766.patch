@@ -1,0 +1,1872 @@
+From 3c8c9789747260cda560efd09218dd09af553f67 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Fri, 16 Oct 2026 05:54:59 -0700
+Subject: [PATCH] media: i2c: add Sony IMX766 sensor driver
+
+The OnePlus 10T main camera is a Qtech module with a Sony IMX766 (50 MP
+quad Bayer, 1.0 um pixels, chip ID 0x0766 at 0x0016, 7-bit address 0x10)
+on a 3-trio MIPI C-PHY link. Add a driver for it, built like our S5K3P9
+driver: v4l2-cci register helpers, runtime PM, the standard controls
+(exposure, analogue and digital gain, vblank, hblank, link frequency,
+pixel rate, test pattern, flips, and orientation and rotation from the
+fwnode). Only C-PHY with three trios is accepted.
+
+Register lists are the ones the stock camera stack sends to this module
+at a 19.2 MHz MCLK (decoded from the odm com.qti.sensormodule.
+qtech_imx766_main settings with kernel/drafts/camera/more-sensors/
+decode_chromatix.py): the 734-write init list and stock modes 1
+(4096x3072 2x2 binned, 30 fps, 1147.2 Msym/s per trio) and 3 (4096x2304,
+1094.4 Msym/s). Two modes are derived from stock lists: 2048x1536 4x4
+binned at 30 fps (stock mode 8 with the crop opened to the whole array
+and the line length doubled, 1176 Msym/s), and a bring-up variant of
+mode 1 at half the symbol rate (op_sys_clk_div 4, 15 fps). A mode is
+offered only when the endpoint lists its link frequency (C-PHY: half the
+symbol rate, as in tx-rx.rst). These tables come from vendor firmware;
+this patch is for our tree only, not for upstream as is.
+
+Power sequence as stock: AVDD, CUSTOM1, DVDD, DOVDD, 1 ms, MCLK, 1 ms,
+reset high, 17 ms. Power off: reset, MCLK, DOVDD, DVDD, AVDD, CUSTOM1.
+As in our ov08d10 fix (0021): 1 s autosuspend and at least 500 ms with
+the rails off before they come back.
+
+Draft for the 10T port, not built or run yet. Base: torvalds/linux
+v7.3-rc7 (drivers/media/i2c/Kconfig and Makefile); applies with or
+without 0022 (S5K3P9).
+---
+ drivers/media/i2c/Kconfig  |   11 +
+ drivers/media/i2c/Makefile |    1 +
+ drivers/media/i2c/imx766.c | 1791 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 1803 insertions(+)
+ create mode 100644 drivers/media/i2c/imx766.c
+
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index 5c52007..ad29912 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -310,6 +310,17 @@ config VIDEO_IMX678
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called imx678.
+ 
++config VIDEO_IMX766
++	tristate "Sony IMX766 sensor support"
++	depends on GPIOLIB
++	select V4L2_CCI_I2C
++	help
++	  This is a Video4Linux2 sensor driver for the Sony IMX766 50 MP
++	  camera sensor, on a MIPI C-PHY link.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called imx766.
++
+ config VIDEO_MAX9271_LIB
+ 	tristate
+ 
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index d04bd57..eaef12a 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -62,6 +62,7 @@ obj-$(CONFIG_VIDEO_IMX355) += imx355.o
+ obj-$(CONFIG_VIDEO_IMX412) += imx412.o
+ obj-$(CONFIG_VIDEO_IMX415) += imx415.o
+ obj-$(CONFIG_VIDEO_IMX678) += imx678.o
++obj-$(CONFIG_VIDEO_IMX766) += imx766.o
+ obj-$(CONFIG_VIDEO_IMX471) += imx471.o
+ obj-$(CONFIG_VIDEO_IR_I2C) += ir-kbd-i2c.o
+ obj-$(CONFIG_VIDEO_ISL7998X) += isl7998x.o
+diff --git a/drivers/media/i2c/imx766.c b/drivers/media/i2c/imx766.c
+new file mode 100644
+index 0000000..d77985c
+--- /dev/null
++++ b/drivers/media/i2c/imx766.c
+@@ -0,0 +1,1791 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Sony IMX766 50 MP quad Bayer raw camera sensor driver, MIPI C-PHY.
++ *
++ * Structure from the S5K3P9 driver of this tree (itself built like the
++ * S5K3M5 driver); register meanings cross-checked with the Rockchip BSP
++ * imx766.c (GPL-2.0). The register lists are the ones the OnePlus 10T stock
++ * camera stack sends to its Qtech IMX766 main module at a 19.2 MHz MCLK,
++ * 3 C-PHY trios.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/ktime.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
++#include <linux/units.h>
++#include <media/v4l2-cci.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-fwnode.h>
++
++#define IMX766_MCLK_FREQ		(19200 * HZ_PER_KHZ)
++#define IMX766_NUM_TRIOS		3
++
++/*
++ * PLLs as programmed by the stock lists at 19.2 MHz (EXCK 0x0136 = 0x1333):
++ *
++ * VT: 19.2 / 0x0305 * 0x0306 / 0x0301 * 16 / 0x0303 pixels per second, the
++ * unit of line_length_pck (0x0342). 2x2 modes: 19.2 / 3 * 290 / 5 * 16 / 4 =
++ * 1484.8 Mpix/s (15616 * 3168 at 30.01 fps). 4x4 mode: 19.2 / 3 * 220 / 5 *
++ * 16 / 2 = 2252.8 Mpix/s (5568 * 840 at 481.66 fps in the stock list).
++ *
++ * OP: 19.2 / 0x030d * 0x030e / 0x030b is the C-PHY symbol rate per trio.
++ * Following Documentation/driver-api/media/tx-rx.rst the link frequency of
++ * a C-PHY link is half the symbol rate:
++ *   4096x3072: 19.2 / 2 * 239 / 2 = 1147.2 Msym/s, link 573.6 MHz
++ *   4096x2304: 19.2 / 2 * 228 / 2 = 1094.4 Msym/s, link 547.2 MHz
++ *   2048x1536: 19.2 / 2 * 245 / 2 = 1176.0 Msym/s, link 588.0 MHz
++ *   slow 4096x3072 (0x030b = 4):     573.6 Msym/s, link 286.8 MHz
++ */
++#define IMX766_PIXEL_RATE_2X2		1484800000ULL
++#define IMX766_PIXEL_RATE_4X4		2252800000ULL
++
++#define IMX766_LINK_FREQ_574M		573600000ULL
++#define IMX766_LINK_FREQ_547M		547200000ULL
++#define IMX766_LINK_FREQ_588M		588000000ULL
++#define IMX766_LINK_FREQ_287M		286800000ULL
++
++enum {
++	IMX766_LINK_FREQ_574M_INDEX,
++	IMX766_LINK_FREQ_547M_INDEX,
++	IMX766_LINK_FREQ_588M_INDEX,
++	IMX766_LINK_FREQ_287M_INDEX,
++};
++
++#define IMX766_REG_CHIP_ID		CCI_REG16(0x0016)
++#define IMX766_CHIP_ID			0x0766
++
++#define IMX766_REG_MODE_SELECT		CCI_REG8(0x0100)
++#define IMX766_MODE_STANDBY		0x00
++#define IMX766_MODE_STREAMING		0x01
++
++#define IMX766_REG_ORIENTATION		CCI_REG8(0x0101)
++#define IMX766_HFLIP			BIT(0)
++#define IMX766_VFLIP			BIT(1)
++
++#define IMX766_REG_EXPOSURE		CCI_REG16(0x0202)
++#define IMX766_EXPOSURE_MIN		8
++#define IMX766_EXPOSURE_STEP		1
++#define IMX766_EXPOSURE_MARGIN		48
++
++/* Sony gain code: gain = 16384 / (16384 - code), 1x to 64x */
++#define IMX766_REG_AGAIN		CCI_REG16(0x0204)
++#define IMX766_AGAIN_MIN		0
++#define IMX766_AGAIN_MAX		16128
++#define IMX766_AGAIN_STEP		1
++#define IMX766_AGAIN_DEFAULT		0
++
++/* Global digital gain (stock digitalGlobalGainAddr), 0x100 = 1x */
++#define IMX766_REG_DGAIN		CCI_REG16(0x020e)
++#define IMX766_DGAIN_MIN		0x0100
++#define IMX766_DGAIN_MAX		0x0fff
++#define IMX766_DGAIN_STEP		1
++#define IMX766_DGAIN_DEFAULT		0x0100
++
++#define IMX766_REG_VTS			CCI_REG16(0x0340)
++#define IMX766_VTS_MAX			0xffff
++
++/* MIPI CCS test_pattern_mode, 2 = colour bars */
++#define IMX766_REG_TEST_PATTERN		CCI_REG16(0x0600)
++
++/* Pixel array as the stock module file describes it */
++#define IMX766_NATIVE_WIDTH		8192
++#define IMX766_NATIVE_HEIGHT		6144
++
++/*
++ * Keep the sensor powered this long after the last user, so a stop and start
++ * in quick succession reuses the running sensor (same as the CCI).
++ */
++#define IMX766_AUTOSUSPEND_MS		1000
++/*
++ * Minimum time with the rails off before they come back. The board's camera
++ * LDOs have no discharge path; a quick re-enable left the OV08D10 on the same
++ * board deaf on the CCI.
++ */
++#define IMX766_MIN_OFF_US		(500 * USEC_PER_MSEC)
++
++#define IMX766_NUM_MODES		4
++
++#define to_imx766(_sd)			container_of(_sd, struct imx766, sd)
++
++static const s64 imx766_link_freq_menu[] = {
++	[IMX766_LINK_FREQ_574M_INDEX] = IMX766_LINK_FREQ_574M,
++	[IMX766_LINK_FREQ_547M_INDEX] = IMX766_LINK_FREQ_547M,
++	[IMX766_LINK_FREQ_588M_INDEX] = IMX766_LINK_FREQ_588M,
++	[IMX766_LINK_FREQ_287M_INDEX] = IMX766_LINK_FREQ_287M,
++};
++
++/*
++ * Bayer order, index = (vflip << 1) | hflip. RGGB unflipped is an assumption
++ * (usual for Sony, the flips move the readout start as in MIPI CCS); stock
++ * streams with both flips set (0x0101 = 3 in its init list).
++ */
++static const u32 imx766_mbus_formats[] = {
++	MEDIA_BUS_FMT_SRGGB10_1X10,	MEDIA_BUS_FMT_SGRBG10_1X10,
++	MEDIA_BUS_FMT_SGBRG10_1X10,	MEDIA_BUS_FMT_SBGGR10_1X10,
++};
++
++struct imx766_reg_list {
++	const struct cci_reg_sequence *regs;
++	unsigned int num_regs;
++};
++
++struct imx766_mode {
++	u32 width;			/* Output width in pixels */
++	u32 height;			/* Output height in pixels */
++	u32 hts;			/* Line length (0x0342), VT pixels */
++	u32 vts;			/* Default frame length (0x0340) */
++	u32 vts_min;			/* Shortest frame length allowed */
++	u64 pixel_rate;			/* VT pixel rate */
++	unsigned int link_freq_index;
++	struct v4l2_rect crop;		/* Analogue crop in native pixels */
++
++	const struct imx766_reg_list reg_list;
++	/* Written after reg_list: changes against the stock list */
++	const struct imx766_reg_list fixup;
++};
++
++static const char * const imx766_test_pattern_menu[] = {
++	"Disabled",
++	"Solid colour",
++	"Colour bars",
++	"Fade to grey colour bars",
++	"PN9",
++};
++
++/*
++ * Supplies in the stock power-up order. The stock sequence enables VANA,
++ * CUSTOM1, VDIG, VIO; it powers down VIO, VDIG, VANA, CUSTOM1.
++ */
++static const char * const imx766_supply_names[] = {
++	"avdd",		/* Analog, 2.8 V (stock VANA) */
++	"custom1",	/* 1.8 V (stock cam_v_custom1), purpose unknown */
++	"dvdd",		/* Digital core, 1.104 V (stock VDIG) */
++	"dovdd",	/* Digital I/O, 1.8 V (stock VIO) */
++};
++
++#define IMX766_NUM_SUPPLIES	ARRAY_SIZE(imx766_supply_names)
++
++static const unsigned int imx766_supply_off_order[IMX766_NUM_SUPPLIES] = {
++	3, 2, 0, 1,
++};
++
++struct imx766 {
++	struct device *dev;
++	struct regmap *regmap;
++	struct clk *mclk;
++	struct gpio_desc *reset_gpio;
++	struct regulator_bulk_data supplies[IMX766_NUM_SUPPLIES];
++	/* When the rails were last turned off, 0 if never */
++	ktime_t off_time;
++
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++
++	struct v4l2_ctrl_handler ctrl_handler;
++	struct v4l2_ctrl *link_freq;
++	struct v4l2_ctrl *pixel_rate;
++	struct v4l2_ctrl *hblank;
++	struct v4l2_ctrl *vblank;
++	struct v4l2_ctrl *exposure;
++	struct v4l2_ctrl *vflip;
++	struct v4l2_ctrl *hflip;
++
++	/* Modes whose link frequency the firmware allows, see check_hwcfg */
++	const struct imx766_mode *modes[IMX766_NUM_MODES];
++	unsigned int num_modes;
++	const struct imx766_mode *mode;
++};
++
++/*
++ * Stock initSettings (734 byte writes, merged here into 16-bit writes where
++ * two consecutive registers follow each other). Sets EXCK 19.2 MHz, C-PHY
++ * signalling (0x0111 = 3), both flips (0x0101 = 3, rewritten at stream on)
++ * and fast standby (0x0106 = 1).
++ */
++static const struct cci_reg_sequence imx766_init_regs[] = {
++	{ CCI_REG16(0x0136), 0x1333 },
++	{ CCI_REG16(0x33f0), 0x0608 },
++	{ CCI_REG8(0x0111), 0x03 },
++	{ CCI_REG8(0x33d3), 0x01 },
++	{ CCI_REG8(0x3892), 0x01 },
++	{ CCI_REG16(0x4c14), 0x0007 },
++	{ CCI_REG16(0x4c16), 0x001b },
++	{ CCI_REG16(0x4c1a), 0x0003 },
++	{ CCI_REG16(0x4c1c), 0x0000 },
++	{ CCI_REG16(0x4c1e), 0x0002 },
++	{ CCI_REG16(0x4c20), 0x005f },
++	{ CCI_REG16(0x4c26), 0x0043 },
++	{ CCI_REG16(0x4c28), 0x0009 },
++	{ CCI_REG16(0x4c2a), 0x004a },
++	{ CCI_REG16(0x4c2c), 0x0000 },
++	{ CCI_REG16(0x4c2e), 0x0002 },
++	{ CCI_REG16(0x4c30), 0x00c6 },
++	{ CCI_REG16(0x4c3e), 0x0055 },
++	{ CCI_REG16(0x4c52), 0x0097 },
++	{ CCI_REG16(0x4cb4), 0x0055 },
++	{ CCI_REG16(0x4cc8), 0x0097 },
++	{ CCI_REG16(0x4d04), 0x004f },
++	{ CCI_REG16(0x4d74), 0x0055 },
++	{ CCI_REG16(0x4f06), 0x005f },
++	{ CCI_REG16(0x4f48), 0x00c6 },
++	{ CCI_REG16(0x544a), 0xffff },
++	{ CCI_REG16(0x544e), 0x01bd },
++	{ CCI_REG16(0x5452), 0xffff },
++	{ CCI_REG16(0x5456), 0x00a5 },
++	{ CCI_REG16(0x545a), 0xffff },
++	{ CCI_REG16(0x545e), 0x00a5 },
++	{ CCI_REG16(0x5496), 0x00a2 },
++	{ CCI_REG16(0x54f6), 0x0155 },
++	{ CCI_REG16(0x54f8), 0x0161 },
++	{ CCI_REG16(0x5670), 0x0085 },
++	{ CCI_REG16(0x5672), 0x0177 },
++	{ CCI_REG16(0x5674), 0x012f },
++	{ CCI_REG16(0x5676), 0x0255 },
++	{ CCI_REG16(0x5678), 0x0085 },
++	{ CCI_REG16(0x567a), 0x0177 },
++	{ CCI_REG16(0x567c), 0x012f },
++	{ CCI_REG16(0x567e), 0x0255 },
++	{ CCI_REG16(0x5680), 0x0085 },
++	{ CCI_REG16(0x5682), 0x0177 },
++	{ CCI_REG16(0x5684), 0x012f },
++	{ CCI_REG16(0x5686), 0x0255 },
++	{ CCI_REG16(0x5688), 0x0085 },
++	{ CCI_REG16(0x568a), 0x0177 },
++	{ CCI_REG16(0x568c), 0x012f },
++	{ CCI_REG16(0x568e), 0x0255 },
++	{ CCI_REG16(0x5690), 0x017a },
++	{ CCI_REG16(0x5692), 0x026c },
++	{ CCI_REG16(0x5694), 0x0135 },
++	{ CCI_REG16(0x5696), 0x025b },
++	{ CCI_REG16(0x5698), 0x017a },
++	{ CCI_REG16(0x569a), 0x026c },
++	{ CCI_REG16(0x569c), 0x0135 },
++	{ CCI_REG16(0x569e), 0x025b },
++	{ CCI_REG16(0x56a0), 0x017a },
++	{ CCI_REG16(0x56a2), 0x026c },
++	{ CCI_REG16(0x56a4), 0x0135 },
++	{ CCI_REG16(0x56a6), 0x025b },
++	{ CCI_REG16(0x56a8), 0x0180 },
++	{ CCI_REG16(0x56aa), 0x0272 },
++	{ CCI_REG16(0x56ac), 0x012f },
++	{ CCI_REG16(0x56ae), 0x0255 },
++	{ CCI_REG8(0x5902), 0x0e },
++	{ CCI_REG16(0x5a50), 0x0404 },
++	{ CCI_REG8(0x5a69), 0x01 },
++	{ CCI_REG8(0x5c49), 0x0d },
++	{ CCI_REG16(0x5d60), 0x0808 },
++	{ CCI_REG16(0x5d62), 0x0808 },
++	{ CCI_REG8(0x5d64), 0x08 },
++	{ CCI_REG8(0x5d67), 0x08 },
++	{ CCI_REG8(0x5d6c), 0x08 },
++	{ CCI_REG8(0x5d6e), 0x08 },
++	{ CCI_REG8(0x5d71), 0x08 },
++	{ CCI_REG8(0x5d8e), 0x14 },
++	{ CCI_REG16(0x5d90), 0x030a },
++	{ CCI_REG16(0x5d92), 0x1f05 },
++	{ CCI_REG8(0x5d97), 0x1f },
++	{ CCI_REG8(0x5d9a), 0x06 },
++	{ CCI_REG8(0x5d9c), 0x1f },
++	{ CCI_REG8(0x5da1), 0x1f },
++	{ CCI_REG8(0x5da6), 0x1f },
++	{ CCI_REG8(0x5da8), 0x1f },
++	{ CCI_REG8(0x5dab), 0x1f },
++	{ CCI_REG16(0x5dc0), 0x0606 },
++	{ CCI_REG16(0x5dc2), 0x0706 },
++	{ CCI_REG8(0x5dc4), 0x07 },
++	{ CCI_REG8(0x5dc7), 0x07 },
++	{ CCI_REG8(0x5dcc), 0x07 },
++	{ CCI_REG8(0x5dce), 0x07 },
++	{ CCI_REG8(0x5dd1), 0x07 },
++	{ CCI_REG16(0x5e3e), 0x0000 },
++	{ CCI_REG8(0x5e41), 0x00 },
++	{ CCI_REG16(0x5e48), 0x0000 },
++	{ CCI_REG8(0x5e4a), 0x00 },
++	{ CCI_REG16(0x5e4c), 0x0000 },
++	{ CCI_REG8(0x5e4e), 0x00 },
++	{ CCI_REG8(0x6026), 0x03 },
++	{ CCI_REG8(0x6028), 0x03 },
++	{ CCI_REG8(0x602a), 0x03 },
++	{ CCI_REG8(0x602c), 0x03 },
++	{ CCI_REG8(0x602f), 0x03 },
++	{ CCI_REG8(0x6036), 0x03 },
++	{ CCI_REG8(0x6038), 0x03 },
++	{ CCI_REG8(0x603a), 0x03 },
++	{ CCI_REG8(0x603c), 0x03 },
++	{ CCI_REG8(0x603f), 0x03 },
++	{ CCI_REG8(0x6074), 0x19 },
++	{ CCI_REG8(0x6076), 0x19 },
++	{ CCI_REG8(0x6078), 0x19 },
++	{ CCI_REG8(0x607a), 0x19 },
++	{ CCI_REG8(0x607d), 0x19 },
++	{ CCI_REG8(0x6084), 0x32 },
++	{ CCI_REG8(0x6086), 0x32 },
++	{ CCI_REG8(0x6088), 0x32 },
++	{ CCI_REG8(0x608a), 0x32 },
++	{ CCI_REG8(0x608d), 0x32 },
++	{ CCI_REG8(0x60c2), 0x4a },
++	{ CCI_REG8(0x60c4), 0x4a },
++	{ CCI_REG8(0x60cb), 0x4a },
++	{ CCI_REG8(0x60d2), 0x4a },
++	{ CCI_REG8(0x60d4), 0x4a },
++	{ CCI_REG8(0x60db), 0x4a },
++	{ CCI_REG8(0x62f9), 0x14 },
++	{ CCI_REG8(0x6305), 0x13 },
++	{ CCI_REG8(0x6307), 0x13 },
++	{ CCI_REG8(0x630a), 0x13 },
++	{ CCI_REG8(0x630d), 0x0d },
++	{ CCI_REG8(0x6317), 0x0d },
++	{ CCI_REG8(0x632f), 0x2e },
++	{ CCI_REG8(0x6333), 0x2e },
++	{ CCI_REG8(0x6339), 0x2e },
++	{ CCI_REG8(0x6343), 0x2e },
++	{ CCI_REG8(0x6347), 0x2e },
++	{ CCI_REG8(0x634d), 0x2e },
++	{ CCI_REG16(0x6352), 0x005f },
++	{ CCI_REG16(0x6366), 0x005f },
++	{ CCI_REG8(0x638f), 0x95 },
++	{ CCI_REG8(0x6393), 0x95 },
++	{ CCI_REG8(0x6399), 0x95 },
++	{ CCI_REG8(0x63a3), 0x95 },
++	{ CCI_REG8(0x63a7), 0x95 },
++	{ CCI_REG8(0x63ad), 0x95 },
++	{ CCI_REG16(0x63b2), 0x00c6 },
++	{ CCI_REG16(0x63c6), 0x00c6 },
++	{ CCI_REG8(0x8bdb), 0x02 },
++	{ CCI_REG8(0x8bde), 0x02 },
++	{ CCI_REG8(0x8be1), 0x2d },
++	{ CCI_REG16(0x8be4), 0x0000 },
++	{ CCI_REG8(0x8be6), 0x01 },
++	{ CCI_REG8(0x9002), 0x14 },
++	{ CCI_REG16(0x9200), 0xb59e },
++	{ CCI_REG16(0x9202), 0xb542 },
++	{ CCI_REG16(0x9204), 0xb543 },
++	{ CCI_REG16(0x9206), 0xbd20 },
++	{ CCI_REG16(0x9208), 0xbd22 },
++	{ CCI_REG16(0x920a), 0xbd23 },
++	{ CCI_REG8(0xb5d7), 0x10 },
++	{ CCI_REG16(0xbd24), 0x0000 },
++	{ CCI_REG16(0xbd26), 0x0000 },
++	{ CCI_REG16(0xbd28), 0x0000 },
++	{ CCI_REG16(0xbd2a), 0x0000 },
++	{ CCI_REG16(0xbd2c), 0x3270 },
++	{ CCI_REG16(0xbd2e), 0x2530 },
++	{ CCI_REG16(0xbd30), 0x3be0 },
++	{ CCI_REG16(0xbd32), 0x6940 },
++	{ CCI_REG16(0xbd34), 0x2590 },
++	{ CCI_REG16(0xbd36), 0x5800 },
++	{ CCI_REG16(0xbd38), 0x0000 },
++	{ CCI_REG16(0xbd3a), 0x0000 },
++	{ CCI_REG16(0xbd3c), 0x3270 },
++	{ CCI_REG16(0xbd3e), 0x2590 },
++	{ CCI_REG16(0xbd40), 0x5800 },
++	{ CCI_REG8(0x793b), 0x01 },
++	{ CCI_REG8(0xacc6), 0x00 },
++	{ CCI_REG8(0xacf5), 0x00 },
++	{ CCI_REG8(0x793b), 0x00 },
++	{ CCI_REG16(0x1f04), 0xb301 },
++	{ CCI_REG16(0x1f06), 0x0766 },
++	{ CCI_REG8(0x1f08), 0x01 },
++	{ CCI_REG16(0x4d18), 0x009d },
++	{ CCI_REG16(0x4d88), 0x0097 },
++	{ CCI_REG8(0x5c57), 0x0a },
++	{ CCI_REG8(0x5d94), 0x1f },
++	{ CCI_REG8(0x5d9e), 0x1f },
++	{ CCI_REG16(0x5e50), 0x2320 },
++	{ CCI_REG16(0x5e52), 0x0720 },
++	{ CCI_REG16(0x5e54), 0x0727 },
++	{ CCI_REG16(0x5e56), 0x0b24 },
++	{ CCI_REG8(0x5e58), 0x0b },
++	{ CCI_REG16(0x5e60), 0x2424 },
++	{ CCI_REG16(0x5e62), 0x1b23 },
++	{ CCI_REG16(0x5e64), 0x1b28 },
++	{ CCI_REG16(0x5e66), 0x2228 },
++	{ CCI_REG8(0x5e68), 0x23 },
++	{ CCI_REG16(0x5e70), 0x2524 },
++	{ CCI_REG16(0x5e72), 0x2024 },
++	{ CCI_REG16(0x5e74), 0x2028 },
++	{ CCI_REG16(0x5e76), 0x2729 },
++	{ CCI_REG8(0x5e78), 0x24 },
++	{ CCI_REG16(0x5e80), 0x2525 },
++	{ CCI_REG16(0x5e82), 0x2425 },
++	{ CCI_REG16(0x5e84), 0x232a },
++	{ CCI_REG16(0x5e86), 0x282a },
++	{ CCI_REG8(0x5e88), 0x28 },
++	{ CCI_REG16(0x5e90), 0x2424 },
++	{ CCI_REG16(0x5e92), 0x2829 },
++	{ CCI_REG8(0x5e97), 0x25 },
++	{ CCI_REG16(0x5e98), 0x252a },
++	{ CCI_REG8(0x5e9a), 0x2a },
++	{ CCI_REG16(0x5e9e), 0x3a3f },
++	{ CCI_REG16(0x5ea0), 0x173f },
++	{ CCI_REG16(0x5ea2), 0x1732 },
++	{ CCI_REG16(0x5ea4), 0x1033 },
++	{ CCI_REG8(0x5ea6), 0x10 },
++	{ CCI_REG16(0x5eae), 0x3d48 },
++	{ CCI_REG16(0x5eb0), 0x3b45 },
++	{ CCI_REG16(0x5eb2), 0x373a },
++	{ CCI_REG16(0x5eb4), 0x313a },
++	{ CCI_REG8(0x5eb6), 0x31 },
++	{ CCI_REG16(0x5ebe), 0x4048 },
++	{ CCI_REG16(0x5ec0), 0x3f45 },
++	{ CCI_REG16(0x5ec2), 0x3f3a },
++	{ CCI_REG16(0x5ec4), 0x323a },
++	{ CCI_REG8(0x5ec6), 0x33 },
++	{ CCI_REG16(0x5ece), 0x4b4a },
++	{ CCI_REG16(0x5ed0), 0x484c },
++	{ CCI_REG16(0x5ed2), 0x453f },
++	{ CCI_REG16(0x5ed4), 0x3a3f },
++	{ CCI_REG8(0x5ed6), 0x3a },
++	{ CCI_REG16(0x5ede), 0x4845 },
++	{ CCI_REG16(0x5ee0), 0x3a3a },
++	{ CCI_REG8(0x5ee5), 0x4a },
++	{ CCI_REG16(0x5ee6), 0x4c3f },
++	{ CCI_REG8(0x5ee8), 0x3f },
++	{ CCI_REG16(0x5eec), 0x0606 },
++	{ CCI_REG16(0x5eee), 0x0206 },
++	{ CCI_REG16(0x5ef0), 0x0109 },
++	{ CCI_REG16(0x5ef2), 0x0506 },
++	{ CCI_REG8(0x5ef4), 0x04 },
++	{ CCI_REG16(0x5efc), 0x0709 },
++	{ CCI_REG16(0x5efe), 0x0508 },
++	{ CCI_REG16(0x5f00), 0x0409 },
++	{ CCI_REG16(0x5f02), 0x0509 },
++	{ CCI_REG8(0x5f04), 0x04 },
++	{ CCI_REG16(0x5f0c), 0x0809 },
++	{ CCI_REG16(0x5f0e), 0x0609 },
++	{ CCI_REG16(0x5f10), 0x0609 },
++	{ CCI_REG16(0x5f12), 0x0909 },
++	{ CCI_REG8(0x5f14), 0x06 },
++	{ CCI_REG16(0x5f1c), 0x0909 },
++	{ CCI_REG16(0x5f1e), 0x0909 },
++	{ CCI_REG16(0x5f20), 0x0809 },
++	{ CCI_REG16(0x5f22), 0x0909 },
++	{ CCI_REG8(0x5f24), 0x09 },
++	{ CCI_REG16(0x5f2c), 0x0909 },
++	{ CCI_REG16(0x5f2e), 0x0909 },
++	{ CCI_REG8(0x5f33), 0x09 },
++	{ CCI_REG16(0x5f34), 0x0909 },
++	{ CCI_REG8(0x5f36), 0x09 },
++	{ CCI_REG8(0x5f3a), 0x01 },
++	{ CCI_REG8(0x5f3d), 0x07 },
++	{ CCI_REG8(0x5f3f), 0x01 },
++	{ CCI_REG8(0x5f4b), 0x01 },
++	{ CCI_REG8(0x5f4d), 0x04 },
++	{ CCI_REG8(0x5f4f), 0x02 },
++	{ CCI_REG8(0x5f51), 0x02 },
++	{ CCI_REG16(0x5f5a), 0x0201 },
++	{ CCI_REG8(0x5f5d), 0x03 },
++	{ CCI_REG16(0x5f5e), 0x0701 },
++	{ CCI_REG16(0x5f60), 0x0101 },
++	{ CCI_REG8(0x5f6a), 0x01 },
++	{ CCI_REG16(0x5f6c), 0x0101 },
++	{ CCI_REG8(0x5f6e), 0x04 },
++	{ CCI_REG8(0x5f70), 0x02 },
++	{ CCI_REG8(0x5f72), 0x02 },
++	{ CCI_REG16(0x5f7a), 0x0103 },
++	{ CCI_REG16(0x5f7c), 0x0101 },
++	{ CCI_REG8(0x5f82), 0x01 },
++	{ CCI_REG8(0x60c6), 0x4a },
++	{ CCI_REG8(0x60c8), 0x4a },
++	{ CCI_REG8(0x60d6), 0x4a },
++	{ CCI_REG8(0x60d8), 0x4a },
++	{ CCI_REG8(0x62e4), 0x33 },
++	{ CCI_REG8(0x62e9), 0x33 },
++	{ CCI_REG16(0x62ee), 0x1c33 },
++	{ CCI_REG8(0x62f3), 0x33 },
++	{ CCI_REG8(0x62f6), 0x1c },
++	{ CCI_REG8(0x33f2), 0x01 },
++	{ CCI_REG16(0x1f04), 0xa301 },
++	{ CCI_REG16(0x406e), 0x0008 },
++	{ CCI_REG16(0x4d08), 0x002c },
++	{ CCI_REG16(0x4d0e), 0x0064 },
++	{ CCI_REG16(0x4d18), 0x00b1 },
++	{ CCI_REG16(0x4d1e), 0x00cb },
++	{ CCI_REG16(0x4d3a), 0x0091 },
++	{ CCI_REG16(0x4d40), 0x0064 },
++	{ CCI_REG16(0x4d4c), 0x00e8 },
++	{ CCI_REG16(0x4d52), 0x00cb },
++	{ CCI_REG16(0x4d78), 0x002c },
++	{ CCI_REG16(0x4d7e), 0x0064 },
++	{ CCI_REG16(0x4d88), 0x00ab },
++	{ CCI_REG16(0x4d8e), 0x00cb },
++	{ CCI_REG16(0x4da6), 0x00e7 },
++	{ CCI_REG16(0x4dac), 0x00cb },
++	{ CCI_REG8(0x5b98), 0x00 },
++	{ CCI_REG8(0x5c52), 0x05 },
++	{ CCI_REG8(0x5c57), 0x09 },
++	{ CCI_REG8(0x5d94), 0x0a },
++	{ CCI_REG8(0x5d9e), 0x0a },
++	{ CCI_REG16(0x5e50), 0x2222 },
++	{ CCI_REG16(0x5e52), 0x0720 },
++	{ CCI_REG16(0x5e54), 0x0623 },
++	{ CCI_REG16(0x5e56), 0x0a23 },
++	{ CCI_REG8(0x5e58), 0x0a },
++	{ CCI_REG16(0x5e60), 0x2529 },
++	{ CCI_REG16(0x5e62), 0x1c26 },
++	{ CCI_REG16(0x5e64), 0x1c2d },
++	{ CCI_REG16(0x5e66), 0x1e2a },
++	{ CCI_REG8(0x5e68), 0x1e },
++	{ CCI_REG16(0x5e70), 0x2626 },
++	{ CCI_REG16(0x5e72), 0x2223 },
++	{ CCI_REG16(0x5e74), 0x2028 },
++	{ CCI_REG16(0x5e76), 0x2328 },
++	{ CCI_REG8(0x5e78), 0x23 },
++	{ CCI_REG16(0x5e80), 0x2828 },
++	{ CCI_REG16(0x5e82), 0x2927 },
++	{ CCI_REG16(0x5e84), 0x262a },
++	{ CCI_REG16(0x5e86), 0x2d2a },
++	{ CCI_REG8(0x5e88), 0x2a },
++	{ CCI_REG16(0x5e90), 0x2623 },
++	{ CCI_REG16(0x5e92), 0x2828 },
++	{ CCI_REG8(0x5e97), 0x2f },
++	{ CCI_REG16(0x5e98), 0x2e32 },
++	{ CCI_REG8(0x5e9a), 0x32 },
++	{ CCI_REG16(0x5e9e), 0x5050 },
++	{ CCI_REG16(0x5ea0), 0x1e50 },
++	{ CCI_REG16(0x5ea2), 0x1d3e },
++	{ CCI_REG16(0x5ea4), 0x143e },
++	{ CCI_REG8(0x5ea6), 0x14 },
++	{ CCI_REG16(0x5eae), 0x585e },
++	{ CCI_REG16(0x5eb0), 0x4b5a },
++	{ CCI_REG16(0x5eb2), 0x4b4c },
++	{ CCI_REG16(0x5eb4), 0x3a4c },
++	{ CCI_REG8(0x5eb6), 0x38 },
++	{ CCI_REG16(0x5ebe), 0x5657 },
++	{ CCI_REG16(0x5ec0), 0x5055 },
++	{ CCI_REG16(0x5ec2), 0x5046 },
++	{ CCI_REG16(0x5ec4), 0x3e46 },
++	{ CCI_REG8(0x5ec6), 0x3e },
++	{ CCI_REG16(0x5ece), 0x5a5f },
++	{ CCI_REG16(0x5ed0), 0x5e5a },
++	{ CCI_REG16(0x5ed2), 0x5a50 },
++	{ CCI_REG16(0x5ed4), 0x4c50 },
++	{ CCI_REG8(0x5ed6), 0x4c },
++	{ CCI_REG16(0x5ede), 0x5755 },
++	{ CCI_REG16(0x5ee0), 0x4646 },
++	{ CCI_REG8(0x5ee5), 0x73 },
++	{ CCI_REG16(0x5ee6), 0x6e5f },
++	{ CCI_REG8(0x5ee8), 0x5a },
++	{ CCI_REG16(0x5eec), 0x0a0a },
++	{ CCI_REG16(0x5eee), 0x0f0a },
++	{ CCI_REG16(0x5ef0), 0x0e08 },
++	{ CCI_REG16(0x5ef2), 0x0c0c },
++	{ CCI_REG8(0x5ef4), 0x0f },
++	{ CCI_REG16(0x5efc), 0x0a0a },
++	{ CCI_REG16(0x5efe), 0x140a },
++	{ CCI_REG16(0x5f00), 0x140a },
++	{ CCI_REG16(0x5f02), 0x140a },
++	{ CCI_REG8(0x5f04), 0x19 },
++	{ CCI_REG16(0x5f0c), 0x0a0a },
++	{ CCI_REG16(0x5f0e), 0x0a05 },
++	{ CCI_REG16(0x5f10), 0x0a06 },
++	{ CCI_REG16(0x5f12), 0x080a },
++	{ CCI_REG8(0x5f14), 0x0c },
++	{ CCI_REG16(0x5f1c), 0x0a0a },
++	{ CCI_REG16(0x5f1e), 0x0a0a },
++	{ CCI_REG16(0x5f20), 0x0a0a },
++	{ CCI_REG16(0x5f22), 0x0a0a },
++	{ CCI_REG8(0x5f24), 0x0a },
++	{ CCI_REG16(0x5f2c), 0x0a05 },
++	{ CCI_REG16(0x5f2e), 0x060a },
++	{ CCI_REG8(0x5f33), 0x0a },
++	{ CCI_REG16(0x5f34), 0x0a0a },
++	{ CCI_REG8(0x5f36), 0x0a },
++	{ CCI_REG8(0x5f3a), 0x00 },
++	{ CCI_REG8(0x5f3d), 0x02 },
++	{ CCI_REG8(0x5f3f), 0x0a },
++	{ CCI_REG16(0x5f4a), 0x0a0a },
++	{ CCI_REG8(0x5f4d), 0x0f },
++	{ CCI_REG8(0x5f4f), 0x00 },
++	{ CCI_REG8(0x5f51), 0x00 },
++	{ CCI_REG16(0x5f5a), 0x0000 },
++	{ CCI_REG8(0x5f5d), 0x0a },
++	{ CCI_REG16(0x5f5e), 0x020a },
++	{ CCI_REG16(0x5f60), 0x0a00 },
++	{ CCI_REG8(0x5f6a), 0x00 },
++	{ CCI_REG16(0x5f6c), 0x0a06 },
++	{ CCI_REG8(0x5f6e), 0x0f },
++	{ CCI_REG8(0x5f70), 0x00 },
++	{ CCI_REG8(0x5f72), 0x00 },
++	{ CCI_REG16(0x5f7a), 0x000a },
++	{ CCI_REG16(0x5f7c), 0x0a00 },
++	{ CCI_REG8(0x5f82), 0x06 },
++	{ CCI_REG8(0x60c6), 0x36 },
++	{ CCI_REG8(0x60c8), 0x36 },
++	{ CCI_REG8(0x60d6), 0x36 },
++	{ CCI_REG8(0x60d8), 0x36 },
++	{ CCI_REG8(0x62df), 0x56 },
++	{ CCI_REG8(0x62e0), 0x52 },
++	{ CCI_REG16(0x62e4), 0x3851 },
++	{ CCI_REG8(0x62e9), 0x35 },
++	{ CCI_REG8(0x62ea), 0x54 },
++	{ CCI_REG16(0x62ee), 0x1d38 },
++	{ CCI_REG8(0x62f3), 0x33 },
++	{ CCI_REG8(0x62f6), 0x26 },
++	{ CCI_REG16(0x6412), 0x1e1e },
++	{ CCI_REG16(0x6414), 0x1e1e },
++	{ CCI_REG16(0x6416), 0x1e1e },
++	{ CCI_REG8(0x6418), 0x1e },
++	{ CCI_REG16(0x641a), 0x1e1e },
++	{ CCI_REG16(0x641c), 0x1e1e },
++	{ CCI_REG16(0x641e), 0x1e1e },
++	{ CCI_REG16(0x6420), 0x1e1e },
++	{ CCI_REG8(0x6422), 0x1e },
++	{ CCI_REG16(0x6424), 0x1e1e },
++	{ CCI_REG16(0x6426), 0x1e1e },
++	{ CCI_REG16(0x6428), 0x1e1e },
++	{ CCI_REG16(0x642a), 0x1e1e },
++	{ CCI_REG8(0x642c), 0x1e },
++	{ CCI_REG16(0x642e), 0x1e1e },
++	{ CCI_REG16(0x6430), 0x1e1e },
++	{ CCI_REG16(0x6432), 0x1e1e },
++	{ CCI_REG16(0x6434), 0x1e1e },
++	{ CCI_REG8(0x6436), 0x1e },
++	{ CCI_REG16(0x6438), 0x1e1e },
++	{ CCI_REG16(0x643a), 0x1e1e },
++	{ CCI_REG8(0x643d), 0x1e },
++	{ CCI_REG16(0x643e), 0x1e1e },
++	{ CCI_REG8(0x6441), 0x1e },
++	{ CCI_REG8(0x33f2), 0x02 },
++	{ CCI_REG8(0x1f08), 0x00 },
++	{ CCI_REG8(0xa307), 0x30 },
++	{ CCI_REG8(0xa309), 0x30 },
++	{ CCI_REG8(0xa30b), 0x30 },
++	{ CCI_REG16(0xa406), 0x0348 },
++	{ CCI_REG16(0xa408), 0x0348 },
++	{ CCI_REG16(0xa40a), 0x0348 },
++	{ CCI_REG8(0x825b), 0x01 },
++	{ CCI_REG8(0xec12), 0x01 },
++	{ CCI_REG16(0xec14), 0x3f00 },
++	{ CCI_REG16(0xec16), 0x2000 },
++	{ CCI_REG16(0xec18), 0x1fff },
++	{ CCI_REG16(0xec1a), 0x0000 },
++	{ CCI_REG8(0x0101), 0x03 },
++	{ CCI_REG8(0x0106), 0x01 },
++	{ CCI_REG8(0x305c), 0x00 },
++};
++
++/* Stock mode 1: 4096x3072, 2x2 binned, 30.01 fps, 1147.2 Msym/s per trio */
++static const struct cci_reg_sequence imx766_4096x3072_regs[] = {
++	{ CCI_REG16(0x0112), 0x0a0a },
++	{ CCI_REG8(0x0114), 0x02 },
++	{ CCI_REG16(0x0342), 0x3d00 },
++	{ CCI_REG16(0x0340), 0x0c60 },
++	{ CCI_REG16(0x0344), 0x0000 },
++	{ CCI_REG16(0x0346), 0x0000 },
++	{ CCI_REG16(0x0348), 0x1fff },
++	{ CCI_REG16(0x034a), 0x17ff },
++	{ CCI_REG16(0x0900), 0x0122 },
++	{ CCI_REG8(0x0902), 0x08 },
++	{ CCI_REG8(0x3005), 0x02 },
++	{ CCI_REG16(0x3120), 0x0401 },
++	{ CCI_REG16(0x3200), 0x4141 },
++	{ CCI_REG8(0x32d6), 0x00 },
++	{ CCI_REG16(0x0408), 0x0000 },
++	{ CCI_REG16(0x040a), 0x0000 },
++	{ CCI_REG16(0x040c), 0x1000 },
++	{ CCI_REG16(0x040e), 0x0c00 },
++	{ CCI_REG16(0x034c), 0x1000 },
++	{ CCI_REG16(0x034e), 0x0c00 },
++	{ CCI_REG8(0x0301), 0x05 },
++	{ CCI_REG8(0x0303), 0x04 },
++	{ CCI_REG8(0x0305), 0x03 },
++	{ CCI_REG16(0x0306), 0x0122 },
++	{ CCI_REG8(0x030b), 0x02 },
++	{ CCI_REG8(0x030d), 0x02 },
++	{ CCI_REG16(0x030e), 0x00ef },
++	{ CCI_REG8(0x30cb), 0x00 },
++	{ CCI_REG16(0x30cc), 0x1000 },
++	{ CCI_REG16(0x30ce), 0x0300 },
++	{ CCI_REG8(0x319c), 0x01 },
++	{ CCI_REG16(0x3800), 0x0101 },
++	{ CCI_REG8(0x3802), 0x02 },
++	{ CCI_REG8(0x3847), 0x03 },
++	{ CCI_REG16(0x38b0), 0x0000 },
++	{ CCI_REG16(0x38b2), 0x0000 },
++	{ CCI_REG16(0x38c4), 0x012c },
++	{ CCI_REG16(0x38e0), 0x0000 },
++	{ CCI_REG16(0x8be4), 0x0000 },
++	{ CCI_REG16(0x3890), 0x0000 },
++	{ CCI_REG16(0x3894), 0x0000 },
++	{ CCI_REG16(0x4c3a), 0x02d2 },
++	{ CCI_REG16(0x4c68), 0x047e },
++	{ CCI_REG16(0x4cf8), 0x079e },
++	{ CCI_REG16(0x4db8), 0x0898 },
++	{ CCI_REG16(0x0202), 0x0c30 },
++	{ CCI_REG16(0x0224), 0x01f4 },
++	{ CCI_REG16(0x313a), 0x01f4 },
++	{ CCI_REG8(0x3803), 0x00 },
++	{ CCI_REG16(0x3804), 0x17c0 },
++	{ CCI_REG16(0x0204), 0x0000 },
++	{ CCI_REG16(0x020e), 0x0100 },
++	{ CCI_REG16(0x0216), 0x0000 },
++	{ CCI_REG16(0x0218), 0x0100 },
++	{ CCI_REG16(0x313c), 0x0000 },
++	{ CCI_REG16(0x313e), 0x0100 },
++	{ CCI_REG8(0x30b4), 0x01 },
++	{ CCI_REG16(0x3066), 0x0030 },
++	{ CCI_REG16(0x3068), 0x0030 },
++	{ CCI_REG16(0x33d0), 0x0000 },
++	{ CCI_REG8(0x33d4), 0x01 },
++	{ CCI_REG16(0x33dc), 0x0a0a },
++	{ CCI_REG16(0x33de), 0x0a0a },
++	{ CCI_REG8(0x3070), 0x01 },
++	{ CCI_REG8(0x3077), 0x01 },
++	{ CCI_REG16(0x3078), 0x3001 },
++	{ CCI_REG16(0x307a), 0x3001 },
++	{ CCI_REG8(0x3080), 0x02 },
++	{ CCI_REG8(0x3087), 0x02 },
++	{ CCI_REG16(0x3088), 0x3002 },
++	{ CCI_REG16(0x308a), 0x3002 },
++	{ CCI_REG8(0x3901), 0x2b },
++	{ CCI_REG16(0x3902), 0x0012 },
++	{ CCI_REG8(0x3905), 0x2b },
++	{ CCI_REG16(0x3906), 0x0112 },
++	{ CCI_REG8(0x3909), 0x2b },
++	{ CCI_REG16(0x390a), 0x0212 },
++	{ CCI_REG8(0x3911), 0x00 },
++	{ CCI_REG8(0x0110), 0x00 },
++};
++
++/* Stock mode 3: 4096x2304 (rows 768 to 5375), 2x2 binned, 30 fps, 1094.4 Msym/s */
++static const struct cci_reg_sequence imx766_4096x2304_regs[] = {
++	{ CCI_REG16(0x0112), 0x0a0a },
++	{ CCI_REG8(0x0114), 0x02 },
++	{ CCI_REG16(0x0342), 0x3d00 },
++	{ CCI_REG16(0x0340), 0x0c60 },
++	{ CCI_REG16(0x0344), 0x0000 },
++	{ CCI_REG16(0x0346), 0x0300 },
++	{ CCI_REG16(0x0348), 0x1fff },
++	{ CCI_REG16(0x034a), 0x14ff },
++	{ CCI_REG16(0x0900), 0x0122 },
++	{ CCI_REG8(0x0902), 0x08 },
++	{ CCI_REG8(0x3005), 0x02 },
++	{ CCI_REG16(0x3120), 0x0401 },
++	{ CCI_REG16(0x3200), 0x4141 },
++	{ CCI_REG8(0x32d6), 0x00 },
++	{ CCI_REG16(0x0408), 0x0000 },
++	{ CCI_REG16(0x040a), 0x0000 },
++	{ CCI_REG16(0x040c), 0x1000 },
++	{ CCI_REG16(0x040e), 0x0900 },
++	{ CCI_REG16(0x034c), 0x1000 },
++	{ CCI_REG16(0x034e), 0x0900 },
++	{ CCI_REG8(0x0301), 0x05 },
++	{ CCI_REG8(0x0303), 0x04 },
++	{ CCI_REG8(0x0305), 0x03 },
++	{ CCI_REG16(0x0306), 0x0122 },
++	{ CCI_REG8(0x030b), 0x02 },
++	{ CCI_REG8(0x030d), 0x02 },
++	{ CCI_REG16(0x030e), 0x00e4 },
++	{ CCI_REG8(0x30cb), 0x00 },
++	{ CCI_REG16(0x30cc), 0x1000 },
++	{ CCI_REG16(0x30ce), 0x0300 },
++	{ CCI_REG8(0x319c), 0x01 },
++	{ CCI_REG16(0x3800), 0x0101 },
++	{ CCI_REG8(0x3802), 0x02 },
++	{ CCI_REG8(0x3847), 0x03 },
++	{ CCI_REG16(0x38b0), 0x0000 },
++	{ CCI_REG16(0x38b2), 0x0000 },
++	{ CCI_REG16(0x38c4), 0x012c },
++	{ CCI_REG16(0x38e0), 0x0000 },
++	{ CCI_REG16(0x8be4), 0x0000 },
++	{ CCI_REG16(0x3890), 0x0000 },
++	{ CCI_REG16(0x3894), 0x0000 },
++	{ CCI_REG16(0x4c3a), 0x02d2 },
++	{ CCI_REG16(0x4c68), 0x047e },
++	{ CCI_REG16(0x4cf8), 0x079e },
++	{ CCI_REG16(0x4db8), 0x0898 },
++	{ CCI_REG16(0x0202), 0x0c30 },
++	{ CCI_REG16(0x0224), 0x01f4 },
++	{ CCI_REG16(0x313a), 0x01f4 },
++	{ CCI_REG8(0x3803), 0x00 },
++	{ CCI_REG16(0x3804), 0x17c0 },
++	{ CCI_REG16(0x0204), 0x0000 },
++	{ CCI_REG16(0x020e), 0x0100 },
++	{ CCI_REG16(0x0216), 0x0000 },
++	{ CCI_REG16(0x0218), 0x0100 },
++	{ CCI_REG16(0x313c), 0x0000 },
++	{ CCI_REG16(0x313e), 0x0100 },
++	{ CCI_REG8(0x30b4), 0x01 },
++	{ CCI_REG16(0x3066), 0x0030 },
++	{ CCI_REG16(0x3068), 0x0030 },
++	{ CCI_REG16(0x33d0), 0x0000 },
++	{ CCI_REG8(0x33d4), 0x01 },
++	{ CCI_REG16(0x33dc), 0x0a0a },
++	{ CCI_REG16(0x33de), 0x0a0a },
++	{ CCI_REG8(0x3070), 0x01 },
++	{ CCI_REG8(0x3077), 0x01 },
++	{ CCI_REG16(0x3078), 0x3001 },
++	{ CCI_REG16(0x307a), 0x3001 },
++	{ CCI_REG8(0x3080), 0x02 },
++	{ CCI_REG8(0x3087), 0x02 },
++	{ CCI_REG16(0x3088), 0x3002 },
++	{ CCI_REG16(0x308a), 0x3002 },
++	{ CCI_REG8(0x3901), 0x2b },
++	{ CCI_REG16(0x3902), 0x0012 },
++	{ CCI_REG8(0x3905), 0x2b },
++	{ CCI_REG16(0x3906), 0x0112 },
++	{ CCI_REG8(0x3909), 0x2b },
++	{ CCI_REG16(0x390a), 0x0212 },
++	{ CCI_REG8(0x3911), 0x00 },
++	{ CCI_REG8(0x0110), 0x00 },
++};
++
++/*
++ * Stock mode 8: 4x4 binned, 1296x736 crop, 481.66 fps, 1176 Msym/s. Only used
++ * as the base of the 2048x1536 mode below.
++ */
++static const struct cci_reg_sequence imx766_1296x736_4x4_regs[] = {
++	{ CCI_REG16(0x0112), 0x0a0a },
++	{ CCI_REG8(0x0114), 0x02 },
++	{ CCI_REG16(0x0342), 0x15c0 },
++	{ CCI_REG16(0x0340), 0x0348 },
++	{ CCI_REG16(0x0344), 0x0000 },
++	{ CCI_REG16(0x0346), 0x0640 },
++	{ CCI_REG16(0x0348), 0x1fff },
++	{ CCI_REG16(0x034a), 0x11bf },
++	{ CCI_REG16(0x0900), 0x0144 },
++	{ CCI_REG8(0x0902), 0x08 },
++	{ CCI_REG8(0x3005), 0x00 },
++	{ CCI_REG16(0x3120), 0x0000 },
++	{ CCI_REG16(0x3200), 0x4343 },
++	{ CCI_REG8(0x32d6), 0x00 },
++	{ CCI_REG16(0x0408), 0x0178 },
++	{ CCI_REG16(0x040a), 0x0000 },
++	{ CCI_REG16(0x040c), 0x0510 },
++	{ CCI_REG16(0x040e), 0x02e0 },
++	{ CCI_REG16(0x034c), 0x0510 },
++	{ CCI_REG16(0x034e), 0x02e0 },
++	{ CCI_REG8(0x0301), 0x05 },
++	{ CCI_REG8(0x0303), 0x02 },
++	{ CCI_REG8(0x0305), 0x03 },
++	{ CCI_REG16(0x0306), 0x00dc },
++	{ CCI_REG8(0x030b), 0x02 },
++	{ CCI_REG8(0x030d), 0x02 },
++	{ CCI_REG16(0x030e), 0x00f5 },
++	{ CCI_REG8(0x30cb), 0x00 },
++	{ CCI_REG16(0x30cc), 0x1000 },
++	{ CCI_REG16(0x30ce), 0x0300 },
++	{ CCI_REG8(0x319c), 0x00 },
++	{ CCI_REG16(0x3800), 0x0000 },
++	{ CCI_REG8(0x3802), 0x04 },
++	{ CCI_REG8(0x3847), 0x03 },
++	{ CCI_REG16(0x38b0), 0x0000 },
++	{ CCI_REG16(0x38b2), 0x0000 },
++	{ CCI_REG16(0x38c4), 0x0000 },
++	{ CCI_REG16(0x38e0), 0x0000 },
++	{ CCI_REG16(0x8be4), 0x0000 },
++	{ CCI_REG16(0x3890), 0x0000 },
++	{ CCI_REG16(0x3894), 0x0000 },
++	{ CCI_REG16(0x4c3a), 0x02d2 },
++	{ CCI_REG16(0x4c68), 0x047e },
++	{ CCI_REG16(0x4cf8), 0x079e },
++	{ CCI_REG16(0x4db8), 0x0898 },
++	{ CCI_REG16(0x0202), 0x0318 },
++	{ CCI_REG16(0x0224), 0x01f4 },
++	{ CCI_REG16(0x313a), 0x01f4 },
++	{ CCI_REG8(0x3803), 0x00 },
++	{ CCI_REG16(0x3804), 0x17c0 },
++	{ CCI_REG16(0x0204), 0x0000 },
++	{ CCI_REG16(0x020e), 0x0100 },
++	{ CCI_REG16(0x0216), 0x0000 },
++	{ CCI_REG16(0x0218), 0x0100 },
++	{ CCI_REG16(0x313c), 0x0000 },
++	{ CCI_REG16(0x313e), 0x0100 },
++	{ CCI_REG8(0x30b4), 0x00 },
++	{ CCI_REG16(0x3066), 0x0030 },
++	{ CCI_REG16(0x3068), 0x0030 },
++	{ CCI_REG16(0x33d0), 0x0000 },
++	{ CCI_REG8(0x33d4), 0x01 },
++	{ CCI_REG16(0x33dc), 0x0a0a },
++	{ CCI_REG16(0x33de), 0x0a0a },
++	{ CCI_REG8(0x3070), 0x01 },
++	{ CCI_REG8(0x3077), 0x01 },
++	{ CCI_REG16(0x3078), 0x3001 },
++	{ CCI_REG16(0x307a), 0x3001 },
++	{ CCI_REG8(0x3080), 0x02 },
++	{ CCI_REG8(0x3087), 0x02 },
++	{ CCI_REG16(0x3088), 0x3002 },
++	{ CCI_REG16(0x308a), 0x3002 },
++	{ CCI_REG8(0x3901), 0x2b },
++	{ CCI_REG16(0x3902), 0x0012 },
++	{ CCI_REG8(0x3905), 0x2b },
++	{ CCI_REG16(0x3906), 0x0112 },
++	{ CCI_REG8(0x3909), 0x2b },
++	{ CCI_REG16(0x390a), 0x0212 },
++	{ CCI_REG8(0x3911), 0x00 },
++	{ CCI_REG8(0x0110), 0x00 },
++};
++
++/*
++ * 2048x1536, 4x4 binned, full field of view. Not a stock mode: stock mode 8
++ * with the analogue window opened to the whole array (rows 0 to 6143, as
++ * the 2x2 modes), no digital crop, a 2048x1536 output, and the line length
++ * doubled to 11136 so that a 20480-bit line (4.94 us) fits the 1176 Msym/s
++ * link (2.54 us needed). 2252.8 Mpix/s / (11136 * 6743) = 30.0 fps.
++ */
++static const struct cci_reg_sequence imx766_2048x1536_fixup[] = {
++	{ CCI_REG16(0x0342), 0x2b80 },	/* line_length_pck 11136 */
++	{ CCI_REG16(0x0340), 0x1a57 },	/* frame_length_lines 6743 */
++	{ CCI_REG16(0x0346), 0x0000 },	/* y_addr_start 0 */
++	{ CCI_REG16(0x034a), 0x17ff },	/* y_addr_end 6143 */
++	{ CCI_REG16(0x0408), 0x0000 },	/* digital crop x 0 */
++	{ CCI_REG16(0x040a), 0x0000 },	/* digital crop y 0 */
++	{ CCI_REG16(0x040c), 0x0800 },	/* digital crop width 2048 */
++	{ CCI_REG16(0x040e), 0x0600 },	/* digital crop height 1536 */
++	{ CCI_REG16(0x034c), 0x0800 },	/* x_output_size 2048 */
++	{ CCI_REG16(0x034e), 0x0600 },	/* y_output_size 1536 */
++};
++
++/*
++ * Bring-up aid: stock mode 1 with half the C-PHY symbol rate (op_sys_clk_div
++ * 2 -> 4, the value the Rockchip BSP C-PHY table uses) and the line length
++ * doubled, so a line still fits: 573.6 Msym/s per trio, 15.0 fps. Enabled
++ * only when the DT lists 286800000 and not 573600000 (see check_hwcfg).
++ */
++static const struct cci_reg_sequence imx766_4096x3072_slow_fixup[] = {
++	{ CCI_REG8(0x030b), 0x04 },	/* op_sys_clk_div */
++	{ CCI_REG16(0x0342), 0x7a00 },	/* line_length_pck 31232 */
++};
++
++#define IMX766_REG_LIST(_regs) {			\
++	.regs = _regs,					\
++	.num_regs = ARRAY_SIZE(_regs),			\
++}
++
++static const struct imx766_mode imx766_supported_modes[] = {
++	{
++		/* Stock mode 1: 2x2 binned, full field of view, 30.01 fps */
++		.width = 4096,
++		.height = 3072,
++		.hts = 15616,
++		.vts = 3168,
++		.vts_min = 3168,
++		.pixel_rate = IMX766_PIXEL_RATE_2X2,
++		.link_freq_index = IMX766_LINK_FREQ_574M_INDEX,
++		.crop = { 0, 0, 8192, 6144 },
++		.reg_list = IMX766_REG_LIST(imx766_4096x3072_regs),
++	},
++	{
++		/* Stock mode 3: 2x2 binned, 16:9 crop, 30 fps */
++		.width = 4096,
++		.height = 2304,
++		.hts = 15616,
++		.vts = 3168,
++		.vts_min = 3168,
++		.pixel_rate = IMX766_PIXEL_RATE_2X2,
++		.link_freq_index = IMX766_LINK_FREQ_547M_INDEX,
++		.crop = { 0, 768, 8192, 4608 },
++		.reg_list = IMX766_REG_LIST(imx766_4096x2304_regs),
++	},
++	{
++		/* Derived from stock mode 8: 4x4 binned, full field, 30 fps */
++		.width = 2048,
++		.height = 1536,
++		.hts = 11136,
++		.vts = 6743,
++		.vts_min = 1536 + 104,
++		.pixel_rate = IMX766_PIXEL_RATE_4X4,
++		.link_freq_index = IMX766_LINK_FREQ_588M_INDEX,
++		.crop = { 0, 0, 8192, 6144 },
++		.reg_list = IMX766_REG_LIST(imx766_1296x736_4x4_regs),
++		.fixup = IMX766_REG_LIST(imx766_2048x1536_fixup),
++	},
++	{
++		/* Bring-up aid: stock mode 1 at half the link rate, 15 fps */
++		.width = 4096,
++		.height = 3072,
++		.hts = 31232,
++		.vts = 3168,
++		.vts_min = 3168,
++		.pixel_rate = IMX766_PIXEL_RATE_2X2,
++		.link_freq_index = IMX766_LINK_FREQ_287M_INDEX,
++		.crop = { 0, 0, 8192, 6144 },
++		.reg_list = IMX766_REG_LIST(imx766_4096x3072_regs),
++		.fixup = IMX766_REG_LIST(imx766_4096x3072_slow_fixup),
++	},
++};
++
++static_assert(ARRAY_SIZE(imx766_supported_modes) == IMX766_NUM_MODES);
++
++static int imx766_set_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct imx766 *imx766 = container_of(ctrl->handler, struct imx766,
++					     ctrl_handler);
++	const struct imx766_mode *mode = imx766->mode;
++	s64 exposure_max;
++	int ret = 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_HFLIP:
++	case V4L2_CID_VFLIP:
++		/* Applied before the streaming bit, see imx766_enable_streams() */
++		return 0;
++	case V4L2_CID_LINK_FREQ:
++	case V4L2_CID_PIXEL_RATE:
++	case V4L2_CID_HBLANK:
++		/* Read-only, set from the mode; nothing to write */
++		return 0;
++	case V4L2_CID_VBLANK:
++		/* Update max exposure while meeting expected vblanking */
++		exposure_max = mode->height + ctrl->val - IMX766_EXPOSURE_MARGIN;
++		__v4l2_ctrl_modify_range(imx766->exposure,
++					 imx766->exposure->minimum,
++					 exposure_max,
++					 imx766->exposure->step,
++					 min(imx766->exposure->default_value,
++					     exposure_max));
++		break;
++	}
++
++	/* Controls are written when the sensor is powered for streaming */
++	if (!pm_runtime_get_if_active(imx766->dev))
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_ANALOGUE_GAIN:
++		cci_write(imx766->regmap, IMX766_REG_AGAIN, ctrl->val, &ret);
++		break;
++	case V4L2_CID_DIGITAL_GAIN:
++		cci_write(imx766->regmap, IMX766_REG_DGAIN, ctrl->val, &ret);
++		break;
++	case V4L2_CID_EXPOSURE:
++		cci_write(imx766->regmap, IMX766_REG_EXPOSURE, ctrl->val, &ret);
++		break;
++	case V4L2_CID_VBLANK:
++		cci_write(imx766->regmap, IMX766_REG_VTS,
++			  ctrl->val + mode->height, &ret);
++		break;
++	case V4L2_CID_TEST_PATTERN:
++		cci_write(imx766->regmap, IMX766_REG_TEST_PATTERN, ctrl->val,
++			  &ret);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	pm_runtime_put_autosuspend(imx766->dev);
++
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops imx766_ctrl_ops = {
++	.s_ctrl = imx766_set_ctrl,
++};
++
++static int imx766_init_controls(struct imx766 *imx766)
++{
++	struct v4l2_ctrl_handler *ctrl_hdlr = &imx766->ctrl_handler;
++	const struct imx766_mode *mode = imx766->mode;
++	s64 hblank, vblank, exposure_max;
++	struct v4l2_fwnode_device_properties props;
++	int ret;
++
++	v4l2_ctrl_handler_init(ctrl_hdlr, 12);
++
++	imx766->link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr, &imx766_ctrl_ops,
++					V4L2_CID_LINK_FREQ,
++					ARRAY_SIZE(imx766_link_freq_menu) - 1,
++					mode->link_freq_index,
++					imx766_link_freq_menu);
++	if (imx766->link_freq)
++		imx766->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	imx766->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &imx766_ctrl_ops,
++					       V4L2_CID_PIXEL_RATE,
++					       IMX766_PIXEL_RATE_2X2,
++					       IMX766_PIXEL_RATE_4X4, 1,
++					       mode->pixel_rate);
++
++	hblank = mode->hts - mode->width;
++	imx766->hblank = v4l2_ctrl_new_std(ctrl_hdlr, &imx766_ctrl_ops,
++					   V4L2_CID_HBLANK, hblank,
++					   hblank, 1, hblank);
++	if (imx766->hblank)
++		imx766->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	vblank = mode->vts - mode->height;
++	imx766->vblank = v4l2_ctrl_new_std(ctrl_hdlr, &imx766_ctrl_ops,
++					   V4L2_CID_VBLANK,
++					   mode->vts_min - mode->height,
++					   IMX766_VTS_MAX - mode->height, 1,
++					   vblank);
++
++	v4l2_ctrl_new_std(ctrl_hdlr, &imx766_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
++			  IMX766_AGAIN_MIN, IMX766_AGAIN_MAX,
++			  IMX766_AGAIN_STEP, IMX766_AGAIN_DEFAULT);
++
++	v4l2_ctrl_new_std(ctrl_hdlr, &imx766_ctrl_ops, V4L2_CID_DIGITAL_GAIN,
++			  IMX766_DGAIN_MIN, IMX766_DGAIN_MAX,
++			  IMX766_DGAIN_STEP, IMX766_DGAIN_DEFAULT);
++
++	exposure_max = mode->vts - IMX766_EXPOSURE_MARGIN;
++	imx766->exposure = v4l2_ctrl_new_std(ctrl_hdlr, &imx766_ctrl_ops,
++					     V4L2_CID_EXPOSURE,
++					     IMX766_EXPOSURE_MIN,
++					     exposure_max,
++					     IMX766_EXPOSURE_STEP,
++					     exposure_max);
++
++	v4l2_ctrl_new_std_menu_items(ctrl_hdlr, &imx766_ctrl_ops,
++				     V4L2_CID_TEST_PATTERN,
++				     ARRAY_SIZE(imx766_test_pattern_menu) - 1,
++				     0, 0, imx766_test_pattern_menu);
++
++	imx766->hflip = v4l2_ctrl_new_std(ctrl_hdlr, &imx766_ctrl_ops,
++					  V4L2_CID_HFLIP, 0, 1, 1, 0);
++	if (imx766->hflip)
++		imx766->hflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
++
++	imx766->vflip = v4l2_ctrl_new_std(ctrl_hdlr, &imx766_ctrl_ops,
++					  V4L2_CID_VFLIP, 0, 1, 1, 0);
++	if (imx766->vflip)
++		imx766->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
++
++	if (ctrl_hdlr->error) {
++		ret = ctrl_hdlr->error;
++		goto error_free_hdlr;
++	}
++
++	ret = v4l2_fwnode_device_parse(imx766->dev, &props);
++	if (ret)
++		goto error_free_hdlr;
++
++	ret = v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &imx766_ctrl_ops,
++					      &props);
++	if (ret)
++		goto error_free_hdlr;
++
++	imx766->sd.ctrl_handler = ctrl_hdlr;
++
++	return 0;
++
++error_free_hdlr:
++	v4l2_ctrl_handler_free(ctrl_hdlr);
++
++	return ret;
++}
++
++static int imx766_enable_streams(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state, u32 pad,
++				 u64 streams_mask)
++{
++	struct imx766 *imx766 = to_imx766(sd);
++	const struct imx766_mode *mode = imx766->mode;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(imx766->dev);
++	if (ret)
++		return ret;
++
++	ret = cci_multi_reg_write(imx766->regmap, imx766_init_regs,
++				  ARRAY_SIZE(imx766_init_regs), NULL);
++	cci_multi_reg_write(imx766->regmap, mode->reg_list.regs,
++			    mode->reg_list.num_regs, &ret);
++	if (mode->fixup.num_regs)
++		cci_multi_reg_write(imx766->regmap, mode->fixup.regs,
++				    mode->fixup.num_regs, &ret);
++	if (ret)
++		goto error;
++
++	ret = __v4l2_ctrl_handler_setup(imx766->sd.ctrl_handler);
++	if (ret)
++		goto error;
++
++	cci_write(imx766->regmap, IMX766_REG_ORIENTATION,
++		  (imx766->vflip->val ? IMX766_VFLIP : 0) |
++		  (imx766->hflip->val ? IMX766_HFLIP : 0), &ret);
++	cci_write(imx766->regmap, IMX766_REG_MODE_SELECT,
++		  IMX766_MODE_STREAMING, &ret);
++	if (ret)
++		goto error;
++
++	dev_dbg(imx766->dev, "streaming %ux%u, link %lld Hz, C-PHY %u trios\n",
++		mode->width, mode->height,
++		imx766_link_freq_menu[mode->link_freq_index], IMX766_NUM_TRIOS);
++
++	/* Flips change the Bayer order, keep them while streaming */
++	__v4l2_ctrl_grab(imx766->vflip, true);
++	__v4l2_ctrl_grab(imx766->hflip, true);
++
++	return 0;
++
++error:
++	dev_err(imx766->dev, "failed to start streaming: %d\n", ret);
++	pm_runtime_put_autosuspend(imx766->dev);
++
++	return ret;
++}
++
++static int imx766_disable_streams(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state, u32 pad,
++				  u64 streams_mask)
++{
++	struct imx766 *imx766 = to_imx766(sd);
++	int ret;
++
++	ret = cci_write(imx766->regmap, IMX766_REG_MODE_SELECT,
++			IMX766_MODE_STANDBY, NULL);
++	if (ret)
++		dev_err(imx766->dev, "failed to stop streaming: %d\n", ret);
++
++	__v4l2_ctrl_grab(imx766->vflip, false);
++	__v4l2_ctrl_grab(imx766->hflip, false);
++
++	pm_runtime_put_autosuspend(imx766->dev);
++
++	return ret;
++}
++
++static u32 imx766_get_format_code(struct imx766 *imx766)
++{
++	unsigned int i;
++
++	i = (imx766->vflip->val ? 2 : 0) | (imx766->hflip->val ? 1 : 0);
++
++	return imx766_mbus_formats[i];
++}
++
++static const struct imx766_mode *
++imx766_find_nearest_mode(struct imx766 *imx766, u32 width, u32 height)
++{
++	const struct imx766_mode *best = imx766->modes[0];
++	unsigned int i, best_error = UINT_MAX;
++
++	for (i = 0; i < imx766->num_modes; i++) {
++		const struct imx766_mode *mode = imx766->modes[i];
++		unsigned int error = abs((int)mode->width - (int)width) +
++				     abs((int)mode->height - (int)height);
++
++		if (error < best_error) {
++			best_error = error;
++			best = mode;
++		}
++	}
++
++	return best;
++}
++
++static void imx766_update_pad_format(struct imx766 *imx766,
++				     const struct imx766_mode *mode,
++				     struct v4l2_mbus_framefmt *fmt)
++{
++	fmt->code = imx766_get_format_code(imx766);
++	fmt->width = mode->width;
++	fmt->height = mode->height;
++	fmt->field = V4L2_FIELD_NONE;
++	fmt->colorspace = V4L2_COLORSPACE_RAW;
++	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
++	fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
++	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
++}
++
++static int imx766_set_pad_format(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_format *fmt)
++{
++	struct imx766 *imx766 = to_imx766(sd);
++	s64 hblank, vblank, exposure_max;
++	const struct imx766_mode *mode;
++
++	mode = imx766_find_nearest_mode(imx766, fmt->format.width,
++					fmt->format.height);
++
++	imx766_update_pad_format(imx766, mode, &fmt->format);
++
++	/* Format code could be updated with respect to flip controls */
++	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY || imx766->mode == mode)
++		goto set_format;
++
++	if (v4l2_subdev_is_streaming(sd))
++		return -EBUSY;
++
++	__v4l2_ctrl_s_ctrl(imx766->link_freq, mode->link_freq_index);
++	__v4l2_ctrl_s_ctrl_int64(imx766->pixel_rate, mode->pixel_rate);
++
++	/* Update limits and set FPS and exposure to default values */
++	hblank = mode->hts - mode->width;
++	__v4l2_ctrl_modify_range(imx766->hblank, hblank, hblank, 1, hblank);
++
++	vblank = mode->vts - mode->height;
++	__v4l2_ctrl_modify_range(imx766->vblank, mode->vts_min - mode->height,
++				 IMX766_VTS_MAX - mode->height, 1, vblank);
++	__v4l2_ctrl_s_ctrl(imx766->vblank, vblank);
++
++	exposure_max = mode->vts - IMX766_EXPOSURE_MARGIN;
++	__v4l2_ctrl_modify_range(imx766->exposure, IMX766_EXPOSURE_MIN,
++				 exposure_max, IMX766_EXPOSURE_STEP,
++				 exposure_max);
++	__v4l2_ctrl_s_ctrl(imx766->exposure, exposure_max);
++
++	if (imx766->sd.ctrl_handler->error)
++		return imx766->sd.ctrl_handler->error;
++
++	imx766->mode = mode;
++
++set_format:
++	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
++
++	return 0;
++}
++
++static int imx766_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *sd_state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	struct imx766 *imx766 = to_imx766(sd);
++
++	/* Media bus code index is constant, but code formats are not */
++	if (code->index > 0)
++		return -EINVAL;
++
++	code->code = imx766_get_format_code(imx766);
++
++	return 0;
++}
++
++static int imx766_enum_frame_size(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *sd_state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	struct imx766 *imx766 = to_imx766(sd);
++
++	if (fse->index >= imx766->num_modes)
++		return -EINVAL;
++
++	if (fse->code != imx766_get_format_code(imx766))
++		return -EINVAL;
++
++	fse->min_width = imx766->modes[fse->index]->width;
++	fse->max_width = fse->min_width;
++	fse->min_height = imx766->modes[fse->index]->height;
++	fse->max_height = fse->min_height;
++
++	return 0;
++}
++
++static int imx766_get_selection(struct v4l2_subdev *sd,
++				struct v4l2_subdev_state *sd_state,
++				struct v4l2_subdev_selection *sel)
++{
++	struct imx766 *imx766 = to_imx766(sd);
++	const struct v4l2_mbus_framefmt *fmt;
++	const struct imx766_mode *mode;
++
++	switch (sel->target) {
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++		sel->r.left = 0;
++		sel->r.top = 0;
++		sel->r.width = IMX766_NATIVE_WIDTH;
++		sel->r.height = IMX766_NATIVE_HEIGHT;
++		return 0;
++	case V4L2_SEL_TGT_CROP:
++		/* The analogue window of the mode the pad format selects */
++		fmt = v4l2_subdev_state_get_format(sd_state, 0);
++		mode = imx766_find_nearest_mode(imx766, fmt->width,
++						fmt->height);
++		sel->r = mode->crop;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int imx766_init_state(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state)
++{
++	struct imx766 *imx766 = to_imx766(sd);
++	struct v4l2_subdev_format fmt = {
++		.which = V4L2_SUBDEV_FORMAT_TRY,
++		.pad = 0,
++		.format = {
++			/* Media bus code depends on current flip controls */
++			.width = imx766->mode->width,
++			.height = imx766->mode->height,
++		},
++	};
++
++	imx766_set_pad_format(sd, state, &fmt);
++
++	return 0;
++}
++
++static const struct v4l2_subdev_video_ops imx766_video_ops = {
++	.s_stream = v4l2_subdev_s_stream_helper,
++};
++
++static const struct v4l2_subdev_pad_ops imx766_pad_ops = {
++	.set_fmt = imx766_set_pad_format,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.get_selection = imx766_get_selection,
++	.enum_mbus_code = imx766_enum_mbus_code,
++	.enum_frame_size = imx766_enum_frame_size,
++	.enable_streams = imx766_enable_streams,
++	.disable_streams = imx766_disable_streams,
++};
++
++static const struct v4l2_subdev_ops imx766_subdev_ops = {
++	.video = &imx766_video_ops,
++	.pad = &imx766_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops imx766_internal_ops = {
++	.init_state = imx766_init_state,
++};
++
++static const struct media_entity_operations imx766_subdev_entity_ops = {
++	.link_validate = v4l2_subdev_link_validate,
++};
++
++static int imx766_identify_sensor(struct imx766 *imx766)
++{
++	u64 val;
++	int ret;
++
++	ret = cci_read(imx766->regmap, IMX766_REG_CHIP_ID, &val, NULL);
++	if (ret) {
++		dev_err(imx766->dev, "failed to read chip id: %d\n", ret);
++		return ret;
++	}
++
++	if (val != IMX766_CHIP_ID) {
++		dev_err(imx766->dev, "chip id mismatch: %x!=%llx\n",
++			IMX766_CHIP_ID, val);
++		return -ENODEV;
++	}
++
++	dev_info(imx766->dev, "IMX766 chip id 0x%llx\n", val);
++
++	return 0;
++}
++
++/*
++ * Only C-PHY with three trios is supported: the 10T module is wired for it
++ * and the register lists set C-PHY signalling. A mode is offered when the
++ * endpoint lists its link frequency; the first mode of a given size wins,
++ * so the half-rate bring-up mode is only used when the endpoint lists
++ * 286800000 without 573600000.
++ */
++static int imx766_check_hwcfg(struct imx766 *imx766)
++{
++	struct fwnode_handle *fwnode = dev_fwnode(imx766->dev), *ep;
++	struct v4l2_fwnode_endpoint bus_cfg = {
++		.bus_type = V4L2_MBUS_UNKNOWN,
++	};
++	unsigned long freq_bitmap;
++	unsigned int i, j;
++	int ret;
++
++	if (!fwnode)
++		return -ENODEV;
++
++	ep = fwnode_graph_get_next_endpoint(fwnode, NULL);
++	if (!ep)
++		return -EINVAL;
++
++	ret = v4l2_fwnode_endpoint_alloc_parse(ep, &bus_cfg);
++	fwnode_handle_put(ep);
++	if (ret)
++		return ret;
++
++	if (bus_cfg.bus_type != V4L2_MBUS_CSI2_CPHY) {
++		dev_err(imx766->dev,
++			"only MIPI C-PHY is supported (DT bus-type = <1>)\n");
++		ret = -EINVAL;
++		goto endpoint_free;
++	}
++
++	if (bus_cfg.bus.mipi_csi2.num_data_lanes != IMX766_NUM_TRIOS) {
++		dev_err(imx766->dev, "Invalid number of trios: %u\n",
++			bus_cfg.bus.mipi_csi2.num_data_lanes);
++		ret = -EINVAL;
++		goto endpoint_free;
++	}
++
++	ret = v4l2_link_freq_to_bitmap(imx766->dev, bus_cfg.link_frequencies,
++				       bus_cfg.nr_of_link_frequencies,
++				       imx766_link_freq_menu,
++				       ARRAY_SIZE(imx766_link_freq_menu),
++				       &freq_bitmap);
++	if (ret)
++		goto endpoint_free;
++
++	imx766->num_modes = 0;
++	for (i = 0; i < ARRAY_SIZE(imx766_supported_modes); i++) {
++		const struct imx766_mode *mode = &imx766_supported_modes[i];
++		bool taken = false;
++
++		if (!(freq_bitmap & BIT(mode->link_freq_index)))
++			continue;
++
++		for (j = 0; j < imx766->num_modes; j++)
++			if (imx766->modes[j]->width == mode->width &&
++			    imx766->modes[j]->height == mode->height)
++				taken = true;
++		if (taken)
++			continue;
++
++		imx766->modes[imx766->num_modes++] = mode;
++		dev_dbg(imx766->dev, "mode %ux%u, link %lld Hz\n",
++			mode->width, mode->height,
++			imx766_link_freq_menu[mode->link_freq_index]);
++	}
++
++endpoint_free:
++	v4l2_fwnode_endpoint_free(&bus_cfg);
++
++	return ret;
++}
++
++/*
++ * Stock sequence (Qtech module power settings): VANA, CUSTOM1, VDIG, VIO,
++ * 1 ms, MCLK 19.2 MHz, 1 ms, reset high, 17 ms. Off: reset low 1 ms, MCLK
++ * off 1 ms, VIO, VDIG, VANA, CUSTOM1. Reset is held low from probe and
++ * between power cycles.
++ */
++static int imx766_power_on(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct imx766 *imx766 = to_imx766(sd);
++	unsigned int i;
++	int ret;
++
++	if (imx766->off_time) {
++		s64 off_us = ktime_us_delta(ktime_get(), imx766->off_time);
++
++		if (off_us < IMX766_MIN_OFF_US)
++			fsleep(IMX766_MIN_OFF_US - off_us);
++	}
++
++	gpiod_set_value_cansleep(imx766->reset_gpio, 1);
++
++	for (i = 0; i < IMX766_NUM_SUPPLIES; i++) {
++		ret = regulator_enable(imx766->supplies[i].consumer);
++		if (ret) {
++			dev_err(dev, "failed to enable %s: %d\n",
++				imx766->supplies[i].supply, ret);
++			goto disable_regulators;
++		}
++	}
++
++	fsleep(USEC_PER_MSEC);
++
++	ret = clk_prepare_enable(imx766->mclk);
++	if (ret)
++		goto disable_regulators;
++
++	fsleep(USEC_PER_MSEC);
++
++	gpiod_set_value_cansleep(imx766->reset_gpio, 0);
++	fsleep(17 * USEC_PER_MSEC);
++
++	return 0;
++
++disable_regulators:
++	while (i--)
++		regulator_disable(imx766->supplies[i].consumer);
++	imx766->off_time = ktime_get();
++
++	return ret;
++}
++
++static int imx766_power_off(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct imx766 *imx766 = to_imx766(sd);
++	unsigned int i;
++
++	gpiod_set_value_cansleep(imx766->reset_gpio, 1);
++	fsleep(USEC_PER_MSEC);
++
++	clk_disable_unprepare(imx766->mclk);
++	fsleep(USEC_PER_MSEC);
++
++	for (i = 0; i < IMX766_NUM_SUPPLIES; i++)
++		regulator_disable(imx766->supplies[imx766_supply_off_order[i]].consumer);
++	imx766->off_time = ktime_get();
++
++	return 0;
++}
++
++static int imx766_probe(struct i2c_client *client)
++{
++	struct imx766 *imx766;
++	unsigned long freq;
++	unsigned int i;
++	int ret;
++
++	imx766 = devm_kzalloc(&client->dev, sizeof(*imx766), GFP_KERNEL);
++	if (!imx766)
++		return -ENOMEM;
++
++	imx766->dev = &client->dev;
++	v4l2_i2c_subdev_init(&imx766->sd, client, &imx766_subdev_ops);
++
++	imx766->regmap = devm_cci_regmap_init_i2c(client, 16);
++	if (IS_ERR(imx766->regmap))
++		return dev_err_probe(imx766->dev, PTR_ERR(imx766->regmap),
++				     "failed to init CCI\n");
++
++	imx766->mclk = devm_v4l2_sensor_clk_get(imx766->dev, NULL);
++	if (IS_ERR(imx766->mclk))
++		return dev_err_probe(imx766->dev, PTR_ERR(imx766->mclk),
++				     "failed to get MCLK clock\n");
++
++	freq = clk_get_rate(imx766->mclk);
++	if (freq != IMX766_MCLK_FREQ)
++		return dev_err_probe(imx766->dev, -EINVAL,
++				     "MCLK clock frequency %lu is not supported\n",
++				     freq);
++
++	ret = imx766_check_hwcfg(imx766);
++	if (ret)
++		return dev_err_probe(imx766->dev, ret,
++				     "failed to check HW configuration\n");
++
++	imx766->reset_gpio = devm_gpiod_get_optional(imx766->dev, "reset",
++						     GPIOD_OUT_HIGH);
++	if (IS_ERR(imx766->reset_gpio))
++		return dev_err_probe(imx766->dev, PTR_ERR(imx766->reset_gpio),
++				     "cannot get reset GPIO\n");
++
++	for (i = 0; i < IMX766_NUM_SUPPLIES; i++)
++		imx766->supplies[i].supply = imx766_supply_names[i];
++
++	ret = devm_regulator_bulk_get(imx766->dev, IMX766_NUM_SUPPLIES,
++				      imx766->supplies);
++	if (ret)
++		return dev_err_probe(imx766->dev, ret,
++				     "failed to get supply regulators\n");
++
++	/* The sensor must be powered on to read the CHIP_ID register */
++	ret = imx766_power_on(imx766->dev);
++	if (ret)
++		return ret;
++
++	ret = imx766_identify_sensor(imx766);
++	if (ret) {
++		dev_err_probe(imx766->dev, ret, "failed to find sensor\n");
++		goto power_off;
++	}
++
++	/* After the chip ID, so a probe-only test still reads it */
++	if (!imx766->num_modes) {
++		ret = dev_err_probe(imx766->dev, -EINVAL,
++				    "link-frequencies match no mode\n");
++		goto power_off;
++	}
++
++	imx766->mode = imx766->modes[0];
++	ret = imx766_init_controls(imx766);
++	if (ret) {
++		dev_err_probe(imx766->dev, ret, "failed to init controls\n");
++		goto power_off;
++	}
++
++	imx766->sd.state_lock = imx766->ctrl_handler.lock;
++	imx766->sd.internal_ops = &imx766_internal_ops;
++	imx766->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	imx766->sd.entity.ops = &imx766_subdev_entity_ops;
++	imx766->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++	imx766->pad.flags = MEDIA_PAD_FL_SOURCE;
++
++	ret = media_entity_pads_init(&imx766->sd.entity, 1, &imx766->pad);
++	if (ret) {
++		dev_err_probe(imx766->dev, ret,
++			      "failed to init media entity pads\n");
++		goto v4l2_ctrl_handler_free;
++	}
++
++	ret = v4l2_subdev_init_finalize(&imx766->sd);
++	if (ret < 0) {
++		dev_err_probe(imx766->dev, ret,
++			      "failed to finalize subdev init\n");
++		goto media_entity_cleanup;
++	}
++
++	pm_runtime_set_active(imx766->dev);
++	pm_runtime_set_autosuspend_delay(imx766->dev, IMX766_AUTOSUSPEND_MS);
++	pm_runtime_use_autosuspend(imx766->dev);
++	pm_runtime_enable(imx766->dev);
++
++	ret = v4l2_async_register_subdev_sensor(&imx766->sd);
++	if (ret < 0) {
++		dev_err_probe(imx766->dev, ret,
++			      "failed to register V4L2 subdev\n");
++		goto subdev_cleanup;
++	}
++
++	pm_runtime_idle(imx766->dev);
++
++	return 0;
++
++subdev_cleanup:
++	v4l2_subdev_cleanup(&imx766->sd);
++	pm_runtime_disable(imx766->dev);
++	pm_runtime_dont_use_autosuspend(imx766->dev);
++	pm_runtime_set_suspended(imx766->dev);
++
++media_entity_cleanup:
++	media_entity_cleanup(&imx766->sd.entity);
++
++v4l2_ctrl_handler_free:
++	v4l2_ctrl_handler_free(imx766->sd.ctrl_handler);
++
++power_off:
++	imx766_power_off(imx766->dev);
++
++	return ret;
++}
++
++static void imx766_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct imx766 *imx766 = to_imx766(sd);
++
++	v4l2_async_unregister_subdev(sd);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&sd->entity);
++	v4l2_ctrl_handler_free(sd->ctrl_handler);
++	pm_runtime_disable(imx766->dev);
++	pm_runtime_dont_use_autosuspend(imx766->dev);
++
++	if (!pm_runtime_status_suspended(imx766->dev)) {
++		imx766_power_off(imx766->dev);
++		pm_runtime_set_suspended(imx766->dev);
++	}
++}
++
++static const struct dev_pm_ops imx766_pm_ops = {
++	SET_RUNTIME_PM_OPS(imx766_power_off, imx766_power_on, NULL)
++};
++
++static const struct of_device_id imx766_of_match[] = {
++	{ .compatible = "sony,imx766" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, imx766_of_match);
++
++static struct i2c_driver imx766_i2c_driver = {
++	.driver = {
++		.name = "imx766",
++		.pm = &imx766_pm_ops,
++		.of_match_table = imx766_of_match,
++	},
++	.probe = imx766_probe,
++	.remove = imx766_remove,
++};
++
++module_i2c_driver(imx766_i2c_driver);
++
++MODULE_DESCRIPTION("Sony IMX766 image sensor driver");
++MODULE_LICENSE("GPL");

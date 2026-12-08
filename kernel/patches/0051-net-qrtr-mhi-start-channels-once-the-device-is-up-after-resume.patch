@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sat, 17 Oct 2026 17:50:00 -0700
+Subject: [PATCH] net: qrtr: mhi: start the channels once the device is up after a resume
+
+resume_early prepared the IPCR channels at once. That needs the MHI
+device in mission mode, so the controller had to power it up inside the
+system resume before: ath11k on WCN6855 spends 1.1 s there (waiting for
+the MHI boot loader), and the whole resume waits with it.
+
+If the device is not in mission mode yet, schedule a work item that
+waits for it (100 ms steps, up to 30 s) and then prepares the channels,
+queues the receive buffers and says hello. suspend_late and remove
+cancel it.
+---
+diff --git a/net/qrtr/mhi.c b/net/qrtr/mhi.c
+--- a/net/qrtr/mhi.c
++++ b/net/qrtr/mhi.c
+@@ -14,6 +14,9 @@
+ 	struct qrtr_endpoint ep;
+ 	struct mhi_device *mhi_dev;
+ 	struct device *dev;
++	/* channels prepared after a system resume, once the device reached mission mode */
++	struct delayed_work resume_work;
++	int resume_tries;
+ };
+ 
+ /* From MHI to QRTR */
+@@ -106,6 +109,8 @@
+ 	return 0;
+ }
+ 
++static void qcom_mhi_qrtr_resume_work(struct work_struct *work);
++
+ static int qcom_mhi_qrtr_probe(struct mhi_device *mhi_dev,
+ 			       const struct mhi_device_id *id)
+ {
+@@ -121,6 +126,7 @@
+ 	qdev->ep.xmit = qcom_mhi_qrtr_send;
+ 
+ 	dev_set_drvdata(&mhi_dev->dev, qdev);
++	INIT_DELAYED_WORK(&qdev->resume_work, qcom_mhi_qrtr_resume_work);
+ 
+ 	/* start channels */
+ 	rc = mhi_prepare_for_transfer(mhi_dev);
+@@ -151,6 +157,7 @@
+ {
+ 	struct qrtr_mhi_dev *qdev = dev_get_drvdata(&mhi_dev->dev);
+ 
++	cancel_delayed_work_sync(&qdev->resume_work);
+ 	qrtr_endpoint_unregister(&qdev->ep);
+ 	mhi_unprepare_from_transfer(mhi_dev);
+ 	dev_set_drvdata(&mhi_dev->dev, NULL);
+@@ -162,11 +169,50 @@
+ };
+ MODULE_DEVICE_TABLE(mhi, qcom_mhi_qrtr_id_table);
+ 
++static int qcom_mhi_qrtr_start(struct qrtr_mhi_dev *qdev)
++{
++	int rc;
++
++	rc = mhi_prepare_for_transfer(qdev->mhi_dev);
++	if (rc) {
++		dev_err(qdev->dev, "failed to prepare for autoqueue transfer %d\n", rc);
++		return rc;
++	}
++
++	rc = qcom_mhi_qrtr_queue_dl_buffers(qdev->mhi_dev);
++	if (rc)
++		return rc;
++
++	qrtr_endpoint_hello(&qdev->ep);
++
++	return 0;
++}
++
++/* After a resume with a late power up: wait (100 ms steps, up to 30 s) for mission mode. */
++static void qcom_mhi_qrtr_resume_work(struct work_struct *work)
++{
++	struct qrtr_mhi_dev *qdev = container_of(to_delayed_work(work), struct qrtr_mhi_dev,
++						 resume_work);
++
++	if (qdev->mhi_dev->mhi_cntrl->ee != MHI_EE_AMSS) {
++		if (++qdev->resume_tries < 300)
++			schedule_delayed_work(&qdev->resume_work, msecs_to_jiffies(100));
++		else
++			dev_err(qdev->dev, "device not in mission mode 30 s after resume\n");
++		return;
++	}
++
++	qcom_mhi_qrtr_start(qdev);
++}
++
+ static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
+ {
+ 	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
++	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
+ 	enum mhi_state state;
+ 
++	cancel_delayed_work_sync(&qdev->resume_work);
++
+ 	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
+ 	/*
+ 	 * If the device is in suspend state, then no need for the
+@@ -196,19 +242,16 @@
+ 	if (state == MHI_STATE_M3)
+ 		return 0;
+ 
+-	rc = mhi_prepare_for_transfer(mhi_dev);
+-	if (rc) {
+-		dev_err(dev, "failed to prepare for autoqueue transfer %d\n", rc);
+-		return rc;
++	/* The controller may power the device up after the system resume (ath11k does, so the
++	 * screen does not wait for the Wi-Fi firmware): start the channels once it is up.
++	 */
++	if (mhi_dev->mhi_cntrl->ee != MHI_EE_AMSS) {
++		qdev->resume_tries = 0;
++		schedule_delayed_work(&qdev->resume_work, 0);
++		return 0;
+ 	}
+ 
+-	rc = qcom_mhi_qrtr_queue_dl_buffers(mhi_dev);
+-	if (rc)
+-		return rc;
+-
+-	qrtr_endpoint_hello(&qdev->ep);
+-
+-	return 0;
++	return qcom_mhi_qrtr_start(qdev);
+ }
+ 
+ static const struct dev_pm_ops qcom_mhi_qrtr_pm_ops = {

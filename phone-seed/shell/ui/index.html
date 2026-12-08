@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <script src="sr-boot.js"></script>   <!-- Screen reader (#200): first, so its touch hold comes before every page gesture; inert while off -->
+  <title>Home</title>
+  <link rel="preload" href="/theme/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/theme/fonts/GeistMono-Variable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/theme/fonts.css">
+  <link rel="stylesheet" id="theme-link" href="/theme/theme.css">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="trays.css">
+  <link rel="stylesheet" href="glass.css">
+  <link rel="stylesheet" href="passcode.css">
+  <link rel="stylesheet" href="clocks.css">
+  <!-- A reload while locked (an agent's UI change) keeps the lock screen from the first paint (style.css
+       html.boot-lock, app.js bootLock); app.js clears the key when it unlocks. A new web process (a phone-shell
+       restart) has no sessionStorage: phone-shell.py loads the page with ?boot=lock while the server is locked and
+       ?boot=dark (dark: the screen is off or in the always-on view, app.js screenOff), issue #573. Locked and dark
+       also sets html.boot-veil: black until app.js has the lock screen complete (issue #587). -->
+  <script>(() => { try { const b = (/[?&]boot=([a-z,]*)/.exec(location.search) || [])[1] || "";
+    if (Number(sessionStorage.getItem("phone-lock-server")) || /\block\b/.test(b)) document.documentElement.classList.add("boot-lock");
+    if (/\bdark\b/.test(b)) sessionStorage.setItem("phone-dark", "1");
+    if (sessionStorage.getItem("phone-dark") === "1" && document.documentElement.classList.contains("boot-lock")) document.documentElement.classList.add("boot-veil");
+  } catch (e) { /* no storage */ } })();</script>
+  <!-- Mods (docs/MODS.md): the owner's enabled customizations for this page, one sheet, kept last by mods.js -->
+  <link rel="stylesheet" id="mods-link" href="/mods/home.css">
+  <script src="mods.js" data-page="home"></script>
+</head>
+<body>
+  <!-- Custom wallpaper, blurred variant (customize.js). Static, behind everything. -->
+  <div id="wall" aria-hidden="true"></div>
+  <div id="lib-blur" aria-hidden="true"></div>   <!-- the App Library's blurred backdrop (#126, style.css, app.js dockFade) -->
+  <div id="app">
+    <header id="statusbar" data-part="status-bar">
+      <div class="sb-left">
+        <span id="sb-time" data-part="status-clock">--:--</span>
+        <span id="sb-weather" class="weather" hidden></span>
+      </div>
+      <div id="sb-right" class="sb-right" data-part="status-icons"></div>
+    </header>
+
+    <!-- Horizontal pager: [Apps 1][Apps 2]...[App Library], Apps 1 first and leftmost. The Agents page that sat left of
+         Apps 1 is gone (owner 2026-11-14): chats live in the Agents app (apps/agents). The app pages are built by app.js
+         (fixed grid, no scrolling). Each page is its own viewport-sized layer (see the pager comment in app.js). -->
+    <div id="pager" data-part="home-pages">
+      <div id="track">
+      </div>
+      <!-- Done pill of the icon edit mode (app.js) -->
+      <button type="button" id="editdone" aria-hidden="true" tabindex="-1"><span>Done</span></button>
+    </div>
+
+    <section id="bottom" aria-label="Home bar">
+      <div id="dots" data-part="page-dots" role="img" aria-label="Page dots"><i class="home"></i></div>
+      <!-- Dock (2026-10-21): up to 4 apps that stay still under every Apps page and fade out on the App Library.
+           app.js renderDock puts the same tile buttons as the grid into #dock-row. -->
+      <div id="dock" data-part="dock"><nav id="dock-row" aria-label="Dock"></nav></div>
+      <div id="indicator" class="pill-zone" data-part="nav-pill" aria-label="Home gesture area"></div>
+    </section>
+  </div>
+
+  <!-- Thread view (the chat sheet) -->
+  <section id="transcript" class="sheet" aria-hidden="true">
+    <header id="tr-head">
+      <div class="grab"></div>
+      <span id="tr-logo" class="logo"></span>
+      <button type="button" id="tr-title" class="tr-title">Chat</button>
+      <input id="tr-rename" class="cfield tr-rename" type="text" maxlength="80" enterkeyhint="done" autocomplete="off" aria-label="Chat title" hidden>
+      <button type="button" id="tr-chip" class="chip" aria-label="Choose model" hidden>
+        <span id="tr-chip-text"></span><svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>
+      </button>
+      <button type="button" id="tr-list-btn" class="round-ghost" aria-label="Chats">
+        <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
+      </button>
+    </header>
+    <div id="tr-body">
+      <div id="tr-list"></div>
+      <button type="button" id="tr-new" class="newpill" hidden>New</button>
+    </div>
+    <div id="tr-homebar" class="pill-zone" aria-label="Home gesture area"></div>
+    <form id="tr-compose" class="tr-compose" autocomplete="off">
+      <textarea id="tr-input" rows="1" enterkeyhint="send" placeholder="Reply" autocomplete="off" autocapitalize="sentences" aria-label="Reply to the agent"></textarea>
+      <button type="button" id="tr-stop" class="round-accent" aria-label="Stop agent" hidden><i class="sq"></i></button>
+      <button type="submit" id="tr-send" class="round-accent" aria-label="Send">
+        <svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+      </button>
+    </form>
+  </section>
+
+  <!-- Picker sheet: agent, model, chats -->
+  <section id="csheet" aria-hidden="true">
+    <div id="cs-scrim" class="cs-scrim"></div>
+    <div id="cs-panel" class="cs-panel" role="dialog" aria-modal="true">
+      <header id="cs-head">
+        <div class="grab"></div>
+        <div id="cs-title" class="cs-title"></div>
+        <button type="button" id="cs-act" class="cs-act" hidden></button>
+      </header>
+      <div id="cs-body"></div>
+    </div>
+  </section>
+
+  <div id="undo-toast" aria-live="polite"><span id="undo-text"></span><button type="button" id="undo-btn">Undo</button></div>
+
+  <!-- App overlay -->
+  <section id="appview" class="sheet" aria-hidden="true">
+    <iframe id="appframe" title="app"></iframe>
+    <div id="homebar" class="pill-zone"></div>
+  </section>
+
+  <!-- Settings view (built by settings.js) -->
+  <section id="settings" class="sheet" data-part="settings" aria-hidden="true">
+    <div id="st-scroll"></div>
+    <div id="st-pill" class="pill-zone"></div>
+  </section>
+
+  <!-- Lock screen -->
+  <section id="lock" aria-hidden="true">
+    <header><div id="lock-status" class="sb-right" data-part="lock-status-icons"></div></header>
+    <div class="lock-mid">
+      <div id="lock-date" data-part="lock-date"></div>
+      <div id="lock-clock" data-part="lock-clock">--:--</div>
+      <div id="lock-weather"></div>
+    </div>
+    <div id="lock-notifs" aria-live="polite"></div>
+    <div id="lock-media" class="lock-media" hidden>
+      <div class="lm-text"><div id="lm-title"></div><div id="lm-artist"></div></div>
+      <div class="lm-btns">
+        <button id="lm-prev" type="button" aria-label="Previous"></button>
+        <button id="lm-play" type="button" aria-label="Play"></button>
+        <button id="lm-next" type="button" aria-label="Next"></button>
+      </div>
+    </div>
+    <div class="spacer"></div>
+    <div class="lock-foot">
+      <div id="lock-charge" class="lock-charge" hidden></div>
+      <div id="lock-unseen" class="mono" hidden><i></i><span></span></div>
+      <div id="lock-indicator" class="pill-zone"></div>
+    </div>
+    <div id="lock-pin" hidden></div>
+  </section>
+
+  <!-- Always-on display (Settings > Display): true black, dim grey, drawn once a minute by app.js -->
+  <section id="aod" aria-hidden="true">
+    <div id="aod-in">
+      <div id="aod-date"></div>
+      <div id="aod-clock" data-part="aod-clock">--:--</div>
+      <div id="aod-batt"></div>
+      <div id="aod-icons"></div>
+    </div>
+  </section>
+
+  <!-- App switcher -->
+  <section id="switcher" aria-hidden="true">
+    <div id="sw-list"></div>
+    <div id="sw-empty" class="empty" hidden>
+      <svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="3"/><path d="M4 9.5h16"/></svg>
+      <div>No open apps</div>
+      <div class="sub">Apps you open show up here</div>
+    </div>
+  </section>
+
+  <div id="edge"></div>
+  <div id="edge-r"></div>
+  <!-- Confirm sheet (undo) -->
+  <div id="confirm" hidden>
+    <div id="confirm-scrim"></div>
+    <div id="confirm-sheet"></div>
+  </div>
+
+  <div id="popup" class="popup" hidden></div>
+  <div id="toast" hidden></div>
+
+  <!-- A reload that races a phone-server restart (phone-push changes files, the page reloads
+       300 ms later while the server restarts) can fail to fetch app.js or one of its imports.
+       WebKit then keeps this bare HTML for good, with no error in the journal. Retry, at most
+       5 times in 2 minutes. app.js sets window.setReduceMotion near its top, after its imports. -->
+  <script>
+    function appRetry() {
+      let n = [];
+      try { n = JSON.parse(sessionStorage.getItem("appRetry") || "[]").filter((t) => Date.now() - t < 120000); } catch (e) { /* ignore */ }
+      if (window.setReduceMotion || n.length >= 5) return;
+      n.push(Date.now());
+      try { sessionStorage.setItem("appRetry", JSON.stringify(n)); } catch (e) { /* ignore */ }
+      setTimeout(() => location.reload(), 500 + n.length * 700);
+    }
+    setTimeout(() => { if (!window.setReduceMotion) appRetry(); }, 8000);
+  </script>
+  <script type="module" src="app.js" onerror="appRetry()"></script>
+  <script type="module" src="trays.js"></script>
+  <script type="module" src="screenrec.js"></script>
+  <script type="module" src="callpill.js"></script>
+  <script type="module" src="livepill.js"></script>
+  <script type="module" src="badges.js"></script><!-- counts on web app icons (shell/badges.mjs) -->
+  <script type="module" src="textsel.js"></script>
+  <script type="module" src="welcome.js"></script><!-- the first run: setup and welcome in one flow (docs/ONBOARDING.md) -->
+</body>
+</html>

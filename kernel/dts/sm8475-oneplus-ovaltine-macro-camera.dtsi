@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * OnePlus 10T (ovaltine) macro camera: OmniVision OV02B10 (Shine module,
+ * 2 MP, fixed focus), stock cam-sensor3. DRAFT, not built.
+ *
+ * Include after sm8475-oneplus-ovaltine-camera.dtsi, -camss.dtsi and
+ * -front-camera.dtsi (the front file enables &cci1; this one only adds a
+ * device on its master 0). It replaces the macro part of
+ * ../more-sensors/sm8475-oneplus-ovaltine-more-cameras.dtsi: do not include
+ * both, the labels clash.
+ *
+ * Wiring from the stock A.09 DT and the odm module settings (MODULES.md):
+ * CCI1 (ac16000) master 0 on gpio114/115 (the cci2_default pins that
+ * sm8450.dtsi already gives cci1), 7-bit address 0x3d at 400 kHz, CSIPHY 0
+ * with one D-PHY lane (laneAssign 0x0000), MCLK2 on gpio102 at 24 MHz, reset
+ * gpio25, vio pm8350c_l2 1.8 V, vana a GPIO-switched LDO (tlmm gpio9, input
+ * pm8350c_bob) at 2.8 V, no vdig (the sensor has its own core regulator).
+ * EEPROM P24C64E at 0x52 on the same master.
+ *
+ * Media path: sensor -> msm_csiphy0 -> msm_csid3 -> msm_vfe3_rdi0. msm_csid3
+ * and msm_vfe3 are CSID lite 0 and VFE lite 0 (indexes 3 in the sm8450 tables
+ * of patch 0012): the three full pairs are taken by the ultrawide (0), the
+ * front (1) and the main (2), and a CSID only feeds the VFE of the same index.
+ * The lite path has never run on this board; the fallback is to borrow
+ * csid0/vfe0 while the ultrawide is idle (macrocam-raw.sh shared).
+ *
+ * CAMSS registers its media device only when every sensor on its ports has
+ * probed, so a failing OV02B10 would also hide the other cameras. For a
+ * probe-only test (chip ID), put
+ *   #define OVALTINE_MACRO_PROBE_ONLY
+ * before the #include of this file: the sensor then probes on its own and
+ * CAMSS does not wait for it.
+ */
+
+/ {
+	/*
+	 * Stock camera_vana1_ldo (cam-res-mgr): macro AVDD, enabled by tlmm
+	 * gpio9, fed from pm8350c_bob. Stock ramp 135 us. tlmm gpio9 is free:
+	 * the battery dtsi uses PMIC gpio9, another controller.
+	 */
+	vreg_cam_vana1: regulator-cam-vana1 {
+		compatible = "regulator-fixed";
+		regulator-name = "camera_vana1_ldo";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&tlmm 9 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <135>;
+		vin-supply = <&vreg_bob>;
+		pinctrl-0 = <&cam_vana1_en_default>;
+		pinctrl-names = "default";
+	};
+};
+
+&tlmm {
+	/* Stock cam_sensor_mclk2_active / cam_sensor_active_rst2. */
+	cam_mclk2_default: cam-mclk2-default-state {
+		pins = "gpio102";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_macro_rst_default: cam-macro-rst-default-state {
+		pins = "gpio25";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	/* Stock cam_sensor_vana1_default. */
+	cam_vana1_en_default: cam-vana1-en-default-state {
+		pins = "gpio9";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&cci1_i2c0 {
+	/* Stock i2c mode FAST for this module; sm8450.dtsi defaults to 1 MHz. */
+	clock-frequency = <400000>;
+
+	cam_macro: camera@3d {
+		compatible = "ovti,ov02b10";
+		reg = <0x3d>;
+
+		/* The driver's register list is the stock one for 24 MHz. */
+		clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clock-rates = <24000000>;
+
+		reset-gpios = <&tlmm 25 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&cam_mclk2_default>, <&cam_macro_rst_default>;
+		pinctrl-names = "default";
+
+		dovdd-supply = <&vreg_l2c_1p8>;
+		avdd-supply = <&vreg_cam_vana1>;
+
+		orientation = <1>;	/* back */
+		/*
+		 * Stock says roll 90, but stock also streams with page 1
+		 * 0x12 = 3 (mirror and flip, a 180 degree turn). The driver
+		 * streams unflipped by default, so the unflipped image is
+		 * 90 + 180 = 270, the same reasoning as the main camera. If the
+		 * picture comes out upside down, this is the value to change.
+		 */
+		rotation = <270>;
+
+		port {
+			cam_macro_ep: endpoint {
+				data-lanes = <1>;
+				/* Stock mode 0: 660 Mbit/s on one lane. */
+				link-frequencies = /bits/ 64 <330000000>;
+#ifndef OVALTINE_MACRO_PROBE_ONLY
+				remote-endpoint = <&camss_csiphy0_ep>;
+#endif
+			};
+		};
+	};
+
+	/*
+	 * Module EEPROM (stock eeprom3, P24C64E, 64 kbit). Answers only while
+	 * the sensor rails are up. Calibration data for later tuning; left off
+	 * for the first bring-up.
+	 */
+	eeprom@52 {
+		compatible = "atmel,24c64";
+		reg = <0x52>;
+		read-only;
+		vcc-supply = <&vreg_l2c_1p8>;
+		status = "disabled";
+	};
+};
+
+#ifndef OVALTINE_MACRO_PROBE_ONLY
+&camss {
+	ports {
+		/* Stock cam-sensor3 csiphy-sd-index 0; one lane (laneAssign 0x0000). */
+		port@0 {
+			reg = <0>;
+
+			camss_csiphy0_ep: endpoint {
+				data-lanes = <0>;
+				remote-endpoint = <&cam_macro_ep>;
+			};
+		};
+	};
+};
+#endif

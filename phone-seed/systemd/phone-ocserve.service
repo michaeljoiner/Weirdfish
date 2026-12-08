@@ -1,0 +1,32 @@
+[Unit]
+StartLimitIntervalSec=0
+Description=Resident OpenCode server for the voice assistant and agent turns (127.0.0.1:4097)
+# Its own unit, so a phone-server restart never takes it down (docs/ASSISTANT.md "Lifecycle").
+# phone-server checks its health on every use and restarts it when it stops answering (shell/agents.mjs).
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+WorkingDirectory=%h/phone
+# Same environment as the agents phone-server starts (shell/util.mjs ENV): the bash tool of an attached
+# turn runs in this process.
+Environment=PATH=/usr/local/lib/phone-agent/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PHONE_API=http://127.0.0.1:7777
+Environment=BROWSER=/usr/local/bin/phone-open-url
+# The password for the local API (the agent can run commands): made once, mode 600, read by phone-server.
+ExecStartPre=/bin/sh -c 'f=%h/.local/share/phone/ocserve.env; grep -qs "^OPENCODE_SERVER_PASSWORD=" $$f || { umask 077; echo "OPENCODE_SERVER_PASSWORD=$$(od -An -N12 -tx1 /dev/urandom | tr -d " \\n")" > $$f; }'
+EnvironmentFile=-%h/.local/share/phone/ocserve.env
+ExecStart=/usr/bin/opencode serve --hostname 127.0.0.1 --port 4097
+Restart=always
+RestartSec=3
+# Never give up after a crash loop (no start limit: the default 5 starts in 10 s would leave it dead until
+# reboot, #80), but back off to 30 s between tries while it keeps failing.
+RestartSteps=5
+RestartMaxDelaySec=30
+# opencode does not exit on SIGTERM while idle; do not wait long for it.
+TimeoutStopSec=4
+# 300 to 700 MB resident: under memory pressure it goes before the shell and the apps, and comes back.
+OOMScoreAdjust=300
+
+[Install]
+WantedBy=graphical-session.target

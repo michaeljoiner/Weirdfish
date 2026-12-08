@@ -1,0 +1,108 @@
+From: agent30 <agent30@ovaltine>
+Subject: [PATCH] media: qcom: camss: the raw path carries 8192-wide lines
+
+Every CAMSS stage clamped widths to 8191: CSIPHY and CSID sink pads (and the
+CSID test-generator source), the VFE sink pad and the video nodes. The
+imx766's full mode (stock mode 0, 8192x6144, kernel/patches/0141) was cut by
+one pixel at the first link, so 50 MP raw could not stream.
+
+The raw (RDI) path has no such limit: CSIPHY and CSID pass lines through
+(CSID 680 programs a width only for the pixel pipe's IPP crop), and the RDI
+write master holds the stride in 16-byte units in a 16-bit field
+(VFE_BUS_IMAGE_CFG0_DATA), so a RAW10 line of 8192 pixels (10240 bytes) fits.
+Raise those limits to CAMSS_RAW_MAX_WIDTH (16383). The VFE pixel path and the
+line-based (PIX) video nodes keep 8191.
+
+Draft for the build after #181 (board #119 follow-up, camera's 50 MP).
+---
+diff --git a/drivers/media/platform/qcom/camss/camss-csid.c b/drivers/media/platform/qcom/camss/camss-csid.c
+index 6d59610..86a7cfd 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid.c
++++ b/drivers/media/platform/qcom/camss/camss-csid.c
+@@ -860,7 +860,7 @@ static void csid_try_format(struct csid_device *csid,
+ 		if (i >= csid->res->formats->nformats)
+ 			fmt->code = MEDIA_BUS_FMT_UYVY8_1X16;
+ 
+-		fmt->width = clamp_t(u32, fmt->width, 1, 8191);
++		fmt->width = clamp_t(u32, fmt->width, 1, CAMSS_RAW_MAX_WIDTH);
+ 		fmt->height = clamp_t(u32, fmt->height, 1, 8191);
+ 
+ 		fmt->field = V4L2_FIELD_NONE;
+@@ -890,7 +890,7 @@ static void csid_try_format(struct csid_device *csid,
+ 			if (i >= csid->res->formats->nformats)
+ 				fmt->code = MEDIA_BUS_FMT_UYVY8_1X16;
+ 
+-			fmt->width = clamp_t(u32, fmt->width, 1, 8191);
++			fmt->width = clamp_t(u32, fmt->width, 1, CAMSS_RAW_MAX_WIDTH);
+ 			fmt->height = clamp_t(u32, fmt->height, 1, 8191);
+ 
+ 			fmt->field = V4L2_FIELD_NONE;
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy.c b/drivers/media/platform/qcom/camss/camss-csiphy.c
+index ab63adf..5ef74ef 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy.c
+@@ -398,7 +398,7 @@ static void csiphy_try_format(struct csiphy_device *csiphy,
+ 		if (i >= csiphy->res->formats->nformats)
+ 			fmt->code = MEDIA_BUS_FMT_UYVY8_1X16;
+ 
+-		fmt->width = clamp_t(u32, fmt->width, 1, 8191);
++		fmt->width = clamp_t(u32, fmt->width, 1, CAMSS_RAW_MAX_WIDTH);
+ 		fmt->height = clamp_t(u32, fmt->height, 1, 8191);
+ 
+ 		fmt->field = V4L2_FIELD_NONE;
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index 5c9b258..6baf860 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -1483,7 +1483,9 @@ static void vfe_try_format(struct vfe_line *line,
+ 		if (i >= line->nformats)
+ 			fmt->code = MEDIA_BUS_FMT_UYVY8_1X16;
+ 
+-		fmt->width = clamp_t(u32, fmt->width, 1, 8191);
++		/* the pixel path keeps its 8191 limit; RDI lines only write the raw lines out */
++		fmt->width = clamp_t(u32, fmt->width, 1,
++				     line->id == VFE_LINE_PIX ? 8191 : CAMSS_RAW_MAX_WIDTH);
+ 		fmt->height = clamp_t(u32, fmt->height, 1, 8191);
+ 
+ 		fmt->field = V4L2_FIELD_NONE;
+diff --git a/drivers/media/platform/qcom/camss/camss-video.c b/drivers/media/platform/qcom/camss/camss-video.c
+index 040b7ac..b53e67b 100644
+--- a/drivers/media/platform/qcom/camss/camss-video.c
++++ b/drivers/media/platform/qcom/camss/camss-video.c
+@@ -519,7 +519,8 @@ static int video_enum_framesizes(struct file *file, void *fh,
+ 
+ 	fsize->type = V4L2_FRMSIZE_TYPE_CONTINUOUS;
+ 	fsize->stepwise.min_width = CAMSS_FRAME_MIN_WIDTH;
+-	fsize->stepwise.max_width = CAMSS_FRAME_MAX_WIDTH;
++	fsize->stepwise.max_width = (video->line_based) ?
++		CAMSS_FRAME_MAX_WIDTH : CAMSS_RAW_MAX_WIDTH;
+ 	fsize->stepwise.min_height = CAMSS_FRAME_MIN_HEIGHT;
+ 	fsize->stepwise.max_height = (video->line_based) ?
+ 		CAMSS_FRAME_MAX_HEIGHT_PIX : CAMSS_FRAME_MAX_HEIGHT_RDI;
+@@ -579,7 +580,8 @@ static int __video_try_fmt(struct camss_video *video, struct v4l2_format *f)
+ 	memset(pix_mp, 0, sizeof(*pix_mp));
+ 
+ 	pix_mp->pixelformat = fi->pixelformat;
+-	pix_mp->width = clamp_t(u32, width, 1, CAMSS_FRAME_MAX_WIDTH);
++	pix_mp->width = clamp_t(u32, width, 1, (video->line_based) ?
++				CAMSS_FRAME_MAX_WIDTH : CAMSS_RAW_MAX_WIDTH);
+ 	pix_mp->height = clamp_t(u32, height, 1, CAMSS_FRAME_MAX_HEIGHT_RDI);
+ 	pix_mp->num_planes = fi->planes;
+ 	for (i = 0; i < pix_mp->num_planes; i++) {
+diff --git a/drivers/media/platform/qcom/camss/camss.h b/drivers/media/platform/qcom/camss/camss.h
+index 6971685..98fbb9c 100644
+--- a/drivers/media/platform/qcom/camss/camss.h
++++ b/drivers/media/platform/qcom/camss/camss.h
+@@ -25,6 +25,12 @@
+ #include "camss-vfe.h"
+ #include "camss-format.h"
+ 
++/*
++ * Widest line the raw (RDI) path carries: CSIPHY and CSID pass lines through, and the RDI write master holds
++ * the stride in 16-byte units in a 16-bit field. 8191 cut the 8192-wide full-resolution modes of 50 MP sensors.
++ */
++#define CAMSS_RAW_MAX_WIDTH		16383
++
+ #define to_camss(ptr_module)	\
+ 	container_of(ptr_module, struct camss, ptr_module)
+ 

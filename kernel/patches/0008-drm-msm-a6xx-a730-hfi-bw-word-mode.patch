@@ -1,0 +1,59 @@
+From: draft
+Subject: [PATCH] drm/msm/a6xx: let the A730 GMU keep its bandwidth votes across frequency changes
+
+Experiment, runtime switchable with msm.a730_bw_mode. See the comment in the patch for the modes.
+The AP side OPP bandwidth vote is unchanged.
+---
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -154,6 +154,33 @@
+ 		 A8XX_GMU_PWR_CLK_STATUS_GX_HM_CLK_OFF));
+ }
+ 
++/*
++ * What the A730 GMU is told about DDR/CNOC bandwidth in a GX_BW_PERF_VOTE.
++ * Mainline sends bw index 0 on every frequency change. Index 0 is the "all
++ * zero" row of the GMU bw table: the GMU withdraws its SH0/MC0/ACV and CN0
++ * votes while the GPU is active. Downstream never does that: a frequency
++ * vote carries INVALID_BW_VOTE (0xff in the index, 0xffff in the AB field,
++ * meaning "leave the bus alone") and bus votes always use level >= 1.
++ *
++ *  0: bw index 0 (mainline behaviour)
++ *  1: 0xffff00ff, downstream "no bandwidth change"
++ *  2: 0xffff0001, downstream lowest non-zero level (GMU votes level 1)
++ *  3: 0x000000ff, invalid index, AB field left at 0
++ */
++static unsigned int a730_bw_mode;
++module_param_named(a730_bw_mode, a730_bw_mode, uint, 0644);
++MODULE_PARM_DESC(a730_bw_mode, "A730 GX_BW_PERF_VOTE bw word: 0 mainline, 1 no change, 2 level 1, 3 index 0xff only");
++
++static u32 a730_hfi_bw_word(void)
++{
++	switch (READ_ONCE(a730_bw_mode)) {
++	case 1: return 0xffff00ff;
++	case 2: return 0xffff0001;
++	case 3: return 0x000000ff;
++	default: return 0;
++	}
++}
++
+ void a6xx_gmu_set_freq(struct msm_gpu *gpu, struct dev_pm_opp *opp,
+ 		       bool suspended)
+ {
+@@ -221,9 +248,15 @@
+ 		return;
+ 
+ 	if (!gmu->legacy) {
++		/* No GMU bandwidth table in use: the AP votes DDR through the OPP */
++		bool ap_votes_bw = !bw_index;
++
++		if (ap_votes_bw && adreno_is_a730(adreno_gpu))
++			bw_index = a730_hfi_bw_word();
++
+ 		a6xx_hfi_set_freq(gmu, perf_index, bw_index);
+ 		/* With Bandwidth voting, we now vote for all resources, so skip OPP set */
+-		if (!bw_index)
++		if (ap_votes_bw)
+ 			dev_pm_opp_set_opp(&gpu->pdev->dev, opp);
+ 		return;
+ 	}

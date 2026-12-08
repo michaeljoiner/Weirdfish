@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * OnePlus 10T (ovaltine) main camera: Sony IMX766 (Qtech module, 50 MP) over
+ * MIPI C-PHY, stock cam-sensor0. DRAFT, not built.
+ *
+ * Include after sm8475-oneplus-ovaltine-camera.dtsi and -camss.dtsi (it
+ * reopens their regulators-4 block and &camss ports), next to
+ * -front-camera.dtsi. It replaces the main part of
+ * ../more-sensors/sm8475-oneplus-ovaltine-more-cameras.dtsi and the
+ * endpoint override ../cphy/sm8475-oneplus-ovaltine-main-cphy.dtsi: do not
+ * include either of those with it, the labels clash.
+ *
+ * Needs the CAMSS C-PHY series (../cphy, 0023 to 0036 once renumbered) and
+ * the imx766 driver (0037-media-i2c-add-imx766.patch).
+ *
+ * Wiring from the stock A.09 DT and the odm module settings (MODULES.md):
+ * CCI0 (ac15000) master 0 on gpio110/111, 7-bit address 0x10, CSIPHY 1 with
+ * 3 C-PHY trios in order (laneAssign 0x0210), MCLK0 on gpio100 at 19.2 MHz,
+ * reset gpio120, vana pm8010i_l3 2.8 V, custom1 pm8010i_l5 1.8 V, vdig
+ * pm8010i_l1 1.104 V, vio pm8350c_l2 1.8 V. AF actuator AK7377 at 0x0c (vaf
+ * pm8010i_l7 2.8 V) and EEPROM at 0x50 on the same master; OIS (ROHM
+ * BU63169, 0x0e) left out.
+ *
+ * Media path: sensor -> msm_csiphy1 -> msm_csid2 -> msm_vfe2_rdi0 (the
+ * ultrawide holds csid0/vfe0 and the front csid1/vfe1).
+ *
+ * CAMSS registers its media device only when every sensor on its ports has
+ * probed, so a failing IMX766 also hides the ultrawide and the front. For a
+ * probe-only test (chip ID), put
+ *   #define OVALTINE_MAIN_PROBE_ONLY
+ * before the #include of this file: the sensor then probes on its own and
+ * CAMSS does not wait for it.
+ */
+
+#include <dt-bindings/media/video-interfaces.h>
+
+&apps_rsc {
+	/* Reopens the PM8010 "i" block of -camera.dtsi (its vdd-l*-supply are set there). */
+	regulators-4 {
+		/* Main DVDD, stock cam_vdig of cam-sensor0. Stock range 1.104 to 1.2 V. */
+		vreg_l1i_1p104: ldo1 {
+			regulator-name = "vreg_l1i_1p104";
+			regulator-min-microvolt = <1104000>;
+			regulator-max-microvolt = <1104000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* Main AVDD, stock cam_vana. */
+		vreg_l3i_2p8: ldo3 {
+			regulator-name = "vreg_l3i_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/*
+		 * Main "cam_v_custom1", 1.8 V. Stock enables it right after VANA
+		 * in the sensor power-up and also for eeprom0.
+		 */
+		vreg_l5i_1p8: ldo5 {
+			regulator-name = "vreg_l5i_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* Main AF actuator supply, stock cam_vaf of cam-sensor0. */
+		vreg_l7i_2p8: ldo7 {
+			regulator-name = "vreg_l7i_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+&tlmm {
+	/* Stock cam_sensor_mclk0_active / cam_sensor_active_rst0. */
+	cam_mclk0_default: cam-mclk0-default-state {
+		pins = "gpio100";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_main_rst_default: cam-main-rst-default-state {
+		pins = "gpio120";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&cci0_i2c0 {
+	/* 1 MHz (sm8450.dtsi default) matches the stock FAST_PLUS setting. */
+
+	/*
+	 * AK7377 voice coil driver of the main camera (stock 0x0c, vaf pm8010i_l7). The sensor's
+	 * lens-focus link makes CAMSS wait for it, so a VCM that fails to probe takes every camera
+	 * away: kernel #104 had the node without the link and the driver bound (3-000c).
+	 */
+	main_vcm: lens@c {
+		compatible = "asahi-kasei,ak7377";
+		reg = <0x0c>;
+		vdd-supply = <&vreg_l7i_2p8>;
+		vio-supply = <&vreg_l2c_1p8>;
+	};
+
+	cam_main: camera@10 {
+		compatible = "sony,imx766";
+		reg = <0x10>;
+
+		/* The driver's register lists are the stock ones for 19.2 MHz. */
+		clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		reset-gpios = <&tlmm 120 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&cam_mclk0_default>, <&cam_main_rst_default>;
+		pinctrl-names = "default";
+
+		avdd-supply = <&vreg_l3i_2p8>;
+		custom1-supply = <&vreg_l5i_1p8>;
+		dvdd-supply = <&vreg_l1i_1p104>;
+		dovdd-supply = <&vreg_l2c_1p8>;
+		lens-focus = <&main_vcm>;
+
+		orientation = <1>;	/* back */
+		/*
+		 * Stock says roll 90, but stock also streams with 0x0101 = 3
+		 * (H and V flip, a 180 degree turn). The driver streams unflipped
+		 * by default, so the unflipped image is 90 + 180 = 270. If the
+		 * picture comes out upside down, this is the value to change.
+		 */
+		rotation = <270>;
+
+		/*
+		 * No lens-focus yet: the V4L2 async code waits for a lens-focus
+		 * target even when its node is disabled, and CAMSS would then
+		 * never register its media device (ultrawide and front gone too).
+		 * Add it with the AK7377 node once a driver exists.
+		 */
+
+		port {
+			cam_main_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				/* Trios, 1-based. No clock-lanes, no lane-polarities. */
+				data-lanes = <1 2 3>;
+				/*
+				 * Link frequency = half the C-PHY symbol rate per
+				 * trio. The driver offers a mode only when its
+				 * rate is listed here:
+				 *   573600000  4096x3072 2x2 binned, 30 fps (stock mode 1)
+				 *              and 4096x3072 2x crop, 1x1, 30 fps (stock
+				 *              mode 13, chosen with the CROP selection)
+				 *   547200000  4096x2304 2x2 binned, 30 fps (stock mode 3)
+				 *   626400000  4096x2304 2x2 binned, 30 to 60 fps by blanking
+				 *              (stock mode 4); replaces mode 3 when listed
+				 *   588000000  2048x1536 4x4 binned, 30 fps (from stock mode 8)
+				 *   1267200000 8192x6144 1x1 remosaic, 24 fps (stock mode 0)
+				 *   286800000  4096x3072 at half rate, 15 fps, bring-up
+				 *              only, used when 573600000 is not listed
+				 *
+				 * Bring-up (README steps 3 to 5): half-rate 4096x3072
+				 * and 2048x1536. Normal use (step 6):
+				 *   /bits/ 64 <573600000 547200000 588000000>
+				 */
+				link-frequencies = /bits/ 64 <573600000 547200000 588000000 626400000 1267200000>;
+#ifndef OVALTINE_MAIN_PROBE_ONLY
+				remote-endpoint = <&camss_csiphy1_ep>;
+#endif
+			};
+		};
+	};
+
+	/*
+	 * Module EEPROM (stock eeprom0, GT24P128C2CSLI, 128 kbit). Answers only
+	 * while the sensor rails are up. Calibration data for later tuning;
+	 * left off for the first bring-up.
+	 */
+	eeprom@50 {
+		compatible = "atmel,24c128";
+		reg = <0x50>;
+		read-only;
+		vcc-supply = <&vreg_l5i_1p8>;
+		status = "disabled";
+	};
+};
+
+#ifndef OVALTINE_MAIN_PROBE_ONLY
+&camss {
+	ports {
+		/* Stock cam-sensor0 csiphy-sd-index 1. */
+		port@1 {
+			reg = <1>;
+
+			camss_csiphy1_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				/*
+				 * CAMSS numbers trios from 0. Patch 0024 maps trio n
+				 * to CTRL5 bit 2n + 1 (mask 0x2a for all three), and
+				 * the CSID lane_assign becomes 0x210, the stock
+				 * laneAssign.
+				 */
+				data-lanes = <0 1 2>;
+				remote-endpoint = <&cam_main_ep>;
+			};
+		};
+	};
+};
+#endif

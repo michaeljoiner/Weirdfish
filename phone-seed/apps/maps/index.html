@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#e8e6df">
+<title>Maps</title>
+<link rel="stylesheet" href="/theme/fonts.css">
+<link rel="stylesheet" href="/theme/theme.css">
+<link rel="stylesheet" href="/theme/app-kit.css">
+<link rel="stylesheet" href="vendor/maplibre-gl.css">
+<link rel="stylesheet" href="style.css">
+</head><body>
+<div id="map"></div>
+<div id="nav" hidden></div>
+<form id="sf" autocomplete="off">
+  <button type="button" id="sback" aria-label="Back" hidden></button>
+  <span id="sicon"></span>
+  <input id="q" type="search" placeholder="Search places and addresses" enterkeyhint="search" autocapitalize="words" autocorrect="off" spellcheck="false">
+  <button type="button" id="sclear" aria-label="Clear" hidden></button>
+</form>
+<div id="chips"></div>
+<div id="status" hidden></div>
+<div id="panel" hidden></div>
+<div id="btns">
+  <button id="compass" aria-label="Turn the map north" hidden><img src="img/compass.png" alt=""></button>
+  <button id="bstyle" aria-label="Map style"></button>
+  <button id="loc" aria-label="My location"></button>
+</div>
+<div id="sheet" hidden></div>
+<script src="vendor/maplibre-gl.js"></script>
+<script src="/theme/app-kit.js"></script>
+<script src="voice.js"></script>
+<script src="app.js"></script>
+<script src="perf.js"></script>
+</body></html>

@@ -1,0 +1,40 @@
+Hyprland: do not ask EGL for "lose context on reset" (OnePlus 10T, 2026-10-21)
+
+With EXT_create_context_robustness Hyprland creates its context with
+EGL_LOSE_CONTEXT_ON_RESET_EXT. Mesa freedreno then reports
+GL_GUILTY_CONTEXT_RESET from glGetGraphicsResetStatus after any msm hangcheck
+recovery that names one of Hyprland's submits, and CHyprOpenGLImpl::begin()
+aborts on the next frame ("Cannot continue until proper GPU reset handling is
+implemented"). On the phone that happened three times on 2026-10-18 (16:27,
+19:13, 23:14); the 23:14 one was a GMU hang at 23:13 while the screen was off,
+so the abort showed up on the next wake.
+
+Without reset notification Mesa's glGetGraphicsResetStatus always returns
+GL_NO_ERROR, the context is never switched to the lost dispatch, and the
+compositor keeps drawing once the kernel has recovered the GPU (freedreno GL
+uses a kernel-managed VM, so msm does not mark it unusable). The cost is at
+most a glitched frame from the dropped submit. HYPRLAND_LOSE_CONTEXT_ON_RESET=1
+restores the upstream behaviour.
+
+--- a/src/render/OpenGL.cpp
++++ b/src/render/OpenGL.cpp
+@@ -182,11 +182,17 @@
+         attrs.push_back(EGL_CONTEXT_PRIORITY_HIGH_IMG);
+     }
+ 
+-    if (m_exts.EXT_create_context_robustness) {
++    // OnePlus 10T, 2026-10-21: with "lose context on reset" any GPU hang recovery that names our submit makes
++    // glGetGraphicsResetStatus report a reset, and begin() then aborts, because there is no code to rebuild
++    // the renderer. On freedreno the kernel replays the queue after a recovery and the context keeps working,
++    // so without reset notification we lose at most a frame instead of the whole session. The old behaviour
++    // comes back with HYPRLAND_LOSE_CONTEXT_ON_RESET=1.
++    if (m_exts.EXT_create_context_robustness && Env::envEnabled("HYPRLAND_LOSE_CONTEXT_ON_RESET")) {
+         Log::logger->log(Log::DEBUG, "EGL: EXT_create_context_robustness supported, requesting lose on reset");
+         attrs.push_back(EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT);
+         attrs.push_back(EGL_LOSE_CONTEXT_ON_RESET_EXT);
+-    }
++    } else if (m_exts.EXT_create_context_robustness)
++        Log::logger->log(Log::DEBUG, "EGL: EXT_create_context_robustness supported, not requesting reset notification (survive GPU recovery)");
+ 
+     if (m_exts.KHR_context_flush_control) {
+         Log::logger->log(Log::DEBUG, "EGL: Using KHR_context_flush_control");

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Quiesce audio and the DSPs before a reboot or power-off. Unloading the
+# sound card takes about 20 s (AudioReach graph teardown); left to the
+# kernel's own shutdown it overruns the 30 s hypervisor watchdog, which then
+# resets the phone and drops the reboot reason (no fastboot).
+fuser -k /dev/snd/* 2>/dev/null
+sleep 0.5
+modprobe -r snd_soc_sc8280xp 2>/dev/null
+for r in /sys/class/remoteproc/remoteproc*; do
+  [ "$(cat "$r/state" 2>/dev/null)" = running ] && echo stop > "$r/state"
+done
+sync

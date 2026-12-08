@@ -1,0 +1,215 @@
+#!/usr/bin/python3
+"""phone-pad: game controllers connected to the phone (Bluetooth or USB), their battery, and a rumble test.
+
+  phone-pad list            one line per controller: event node, kind, bus, battery, rumble, name
+  phone-pad json            the same as JSON (shell/system.mjs, GET /api/bluetooth/controllers)
+  phone-pad home EVENT      the pad's Home (Xbox, PS, Guide) button opens Big Picture, like a console: started per
+                            pad by udev (89-phone-pad-home.rules, user unit phone-pad-home@EVENT). It blocks on the
+                            pad's events (no timers) and ends when the pad goes. With Steam or a game in front it does
+                            nothing (Steam takes the button); with the screen off it wakes it; locked, the lock screen
+                            stays (the API refuses to open apps behind it)
+  phone-pad rumble [ID] [MS] [STRENGTH]
+                            rumble one controller (ID = event node like event7, a MAC, or nothing for the
+                            first one that can), MS 400 by default, STRENGTH 0..100 (default 75)
+
+A controller is an input device with a joystick node (joydev's js*), minus the touch bridge's virtual mouse
+(phone-steam-mouse, bin/phone-steam-touch). Kind (the button glyphs Steam shows) comes from the USB or
+Bluetooth vendor id: 045e xbox, 054c playstation, 057e nintendo, 28de steam, 3537 gamesir, 2dc8 8bitdo,
+anything else generic. Battery is the kernel's (hid-playstation, hid-nintendo, hid-microsoft with
+HID_BATTERY_STRENGTH: a power_supply under the same HID device); BLE pads that report it over the GATT
+battery service (Xbox Wireless) get it from BlueZ in shell/system.mjs instead. Reads sysfs only; the
+rumble test opens the event node (the session has access through systemd's uaccess for joysticks).
+docs/STEAM.md, "Controllers".
+"""
+import glob
+import json
+import os
+import re
+import struct
+import sys
+import time
+import fcntl
+
+VENDORS = {"045e": "xbox", "054c": "playstation", "057e": "nintendo", "28de": "steam", "3537": "gamesir",
+           "2dc8": "8bitdo", "0f0d": "nintendo", "20d6": "xbox", "0e6f": "xbox", "24c6": "xbox"}
+BUSES = {"0003": "usb", "0005": "bluetooth"}
+
+
+def rd(p, default=""):
+    try:
+        with open(p) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def pad_buttons(keyhex):
+    """True when the KEY bitmask (/proc/bus/input/devices, 64-bit words, most significant first) has a joystick or
+    gamepad button: BTN_JOYSTICK 0x120 to BTN_THUMBR 0x13e."""
+    words = keyhex.split()
+    bits = 0
+    for w in words:
+        bits = (bits << 64) | int(w, 16)
+    return bool(bits >> 0x120 & ((1 << 0x1f) - 1))
+
+
+def controllers():
+    out = []
+    try:
+        with open("/proc/bus/input/devices") as f:
+            blocks = f.read().split("\n\n")
+    except OSError:
+        return out
+    for b in blocks:
+        m = {k: re.search(p, b, re.M) for k, p in (
+            ("id", r"^I: Bus=(\w+) Vendor=(\w+) Product=(\w+)"), ("name", r'^N: Name="(.*)"'),
+            ("uniq", r"^U: Uniq=(.*)$"), ("sysfs", r"^S: Sysfs=(.*)$"), ("h", r"^H: Handlers=(.*)$"))}
+        if not (m["id"] and m["name"] and m["h"] and m["sysfs"]):
+            continue
+        key = re.search(r"^B: KEY=(.*)$", b, re.M)
+        if not pad_buttons(key.group(1) if key else ""):
+            continue                       # an accelerometer or a mouse with a js node (no gamepad or joystick buttons)
+        handlers = m["h"].group(1).split()
+        js = [h for h in handlers if h.startswith("js")]
+        ev = [h for h in handlers if h.startswith("event")]
+        name = m["name"].group(1)
+        if not js or not ev or name == "phone-steam-mouse":
+            continue
+        bus, ven, prod = (x.lower()[-4:] for x in m["id"].groups())
+        sysfs = "/sys" + m["sysfs"].group(1)
+        uniq = (m["uniq"].group(1) if m["uniq"] else "").strip().upper()
+        kind = VENDORS.get(ven, "generic")
+        low = name.lower()
+        if "joy-con" in low or "pro controller" in low:
+            kind = "nintendo"
+        elif "xbox" in low:
+            kind = "xbox"
+        elif "dualsense" in low or "wireless controller" == low:
+            kind = "playstation"
+        caps = rd(os.path.join(sysfs, "capabilities/ff"), "0")
+        rumble = any(int(w, 16) for w in caps.split()) if caps else False
+        out.append({"event": ev[0], "js": js[0], "name": name, "kind": kind, "bus": BUSES.get(bus, bus),
+                    "vendor": ven, "product": prod, "mac": uniq if re.match(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$", uniq) else "",
+                    "rumble": rumble, **battery(sysfs, uniq)})
+    return out
+
+
+def battery(input_sysfs, uniq):
+    """The kernel's battery for this pad: a power_supply whose device is the pad's HID device (the input
+    device's parent), or whose name carries the pad's address."""
+    hid = os.path.realpath(os.path.join(input_sysfs, "device"))
+    mac = uniq.lower()
+    for ps in glob.glob("/sys/class/power_supply/*"):
+        n = os.path.basename(ps).lower()
+        dev = os.path.realpath(os.path.join(ps, "device"))
+        if dev == hid or (mac and mac in n.replace("_", ":")):
+            cap = rd(ps + "/capacity")
+            if not cap:
+                lvl = rd(ps + "/capacity_level").lower()
+                cap = {"full": "100", "high": "80", "normal": "50", "low": "20", "critical": "5"}.get(lvl, "")
+            return {"battery": int(cap) if cap.isdigit() else None, "charging": rd(ps + "/status") == "Charging"}
+    return {"battery": None, "charging": False}
+
+
+# struct ff_effect (linux/input.h) for FF_RUMBLE on a 64-bit kernel: type, id, direction, trigger (button,
+# interval), replay (length, delay), 2 bytes pad, then the union (rumble: strong, weak magnitude), 32 bytes.
+EVIOCSFF = 0x40304580          # _IOW('E', 0x80, struct ff_effect), sizeof 48
+EVIOCRMFF = 0x40044581
+FF_RUMBLE, EV_FF = 0x50, 0x15
+
+
+def rumble(target=None, ms=400, strength=75):
+    pads = [p for p in controllers() if p["rumble"]]
+    if target:
+        t = target.upper()
+        pads = [p for p in pads if p["event"].upper() == t or p["mac"] == t]
+    if not pads:
+        print("no controller that can rumble" + (" matches " + target if target else ""), file=sys.stderr)
+        return 1
+    p = pads[0]
+    mag = max(0, min(100, int(strength))) * 0xFFFF // 100
+    eff = struct.pack("HhHHHHHxx", FF_RUMBLE, -1, 0, 0, 0, int(ms), 0) + struct.pack("HH", mag, mag)
+    eff = eff.ljust(48, b"\0")
+    fd = os.open("/dev/input/" + p["event"], os.O_RDWR)
+    try:
+        buf = bytearray(eff)
+        fcntl.ioctl(fd, EVIOCSFF, buf, True)
+        eid = struct.unpack_from("h", buf, 2)[0]
+        now = time.time()
+        sec, usec = int(now), int((now % 1) * 1e6)
+        os.write(fd, struct.pack("llHHi", sec, usec, EV_FF, eid, 1))
+        time.sleep(ms / 1000.0 + 0.05)
+        fcntl.ioctl(fd, EVIOCRMFF, eid)
+    finally:
+        os.close(fd)
+    print("rumbled %s (%s, %s) %d ms" % (p["name"], p["event"], p["kind"], ms))
+    return 0
+
+
+BTN_MODE, EV_KEY = 0x13c, 0x01
+API = os.environ.get("PHONE_API", "http://127.0.0.1:7777")
+RUN = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+
+
+def home(event):
+    import subprocess
+    node = "/dev/input/" + os.path.basename(event)
+    key = rd("/sys/class/input/%s/device/capabilities/key" % os.path.basename(event))
+    if not pad_buttons(key):
+        return 0                           # not a gamepad (the accelerometer, the touch bridge's mouse)
+    name = rd("/sys/class/input/%s/device/name" % os.path.basename(event))
+    print("watching %s (%s)" % (node, name), flush=True)
+    fd = os.open(node, os.O_RDONLY)
+    last = 0.0
+    while True:
+        try:
+            data = os.read(fd, 24 * 64)
+        except OSError:
+            return 0                       # the pad went away
+        if not data:
+            return 0
+        for i in range(0, len(data) - 23, 24):
+            _s, _u, typ, code, val = struct.unpack_from("llHHi", data, i)
+            if typ != EV_KEY or code != BTN_MODE or val != 1 or time.monotonic() - last < 1.0:
+                continue
+            last = time.monotonic()
+            try:
+                cls = json.loads(subprocess.run(["hyprctl", "-j", "activewindow"], capture_output=True, text=True,
+                                                timeout=2).stdout or "{}").get("class") or ""
+            except (OSError, ValueError, subprocess.SubprocessError):
+                cls = ""
+            if re.match(r"^(steam|gamescope|steam_app_)", cls, re.I):
+                continue                   # Steam handles its own button
+            if rd(os.path.join(RUN, "phone-screen"), "on") != "on":
+                subprocess.run([os.path.expanduser("~/phone/bin/power-key"), "wake"], timeout=10)
+            hdr = os.path.join(RUN, "phone-api-header")
+            r = subprocess.run(["curl", "-s", "-m", "5", "-X", "POST", API + "/api/open", "-H", "Content-Type: application/json",
+                                "--data", '{"desktop":"steam-bigpicture"}'] + (["-H", "@" + hdr] if os.access(hdr, os.R_OK) else []),
+                               capture_output=True, text=True, timeout=8)
+            print("home button: %s" % (r.stdout.strip()[:120] or "no answer"), flush=True)
+
+
+def main(argv):
+    cmd = argv[0] if argv else "list"
+    if cmd == "json":
+        print(json.dumps(controllers()))
+    elif cmd == "list":
+        for p in controllers():
+            bat = "%d%%%s" % (p["battery"], " charging" if p["charging"] else "") if p["battery"] is not None else "battery ?"
+            print("%-8s %-11s %-9s %-14s %-9s %s %s" % (p["event"], p["kind"], p["bus"], bat,
+                                                       "rumble" if p["rumble"] else "-", p["name"], p["mac"]))
+    elif cmd == "home" and len(argv) > 1:
+        return home(argv[1])
+    elif cmd == "rumble":
+        a = argv[1:]
+        target = a[0] if a and not a[0].isdigit() else None
+        nums = [int(x) for x in a if x.isdigit()]
+        return rumble(target, *(nums[:2] or [400]))
+    else:
+        print(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

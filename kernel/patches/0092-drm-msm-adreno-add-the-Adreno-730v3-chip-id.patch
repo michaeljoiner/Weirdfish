@@ -1,0 +1,29 @@
+From: gpu2 lane <draft>
+Subject: [PATCH] drm/msm/adreno: add the Adreno 730v3 chip id (0x07030002)
+
+drm/msm/adreno: add the Adreno 730v3 chip id (0x07030002)
+
+SM8475 carries the third spin of the A730 (stock: qcom,chipid = <0x7030002>,
+"Adreno730v3"). The catalog entry only matched 0x07030001, so SM8475 boards
+had to use "qcom,adreno-730.1", and the chip id word the driver writes to the
+GMU firmware (GMU_GENERAL_10, built from the patch id) was 0x07030100 where
+the downstream driver writes 0x07030200 for this part. The GMU firmware picks
+chip specific behaviour from that word.
+
+Match 0x07030002 with the same entry (same firmware, hardware clock gating
+list, protect list and reglists as 0x07030001; downstream shares the gen7_0_0
+core settings between the two). Mesa already carries both ids.
+---
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_catalog.c b/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+index 4f1f6be..3649e3d 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+@@ -1541,7 +1541,7 @@ static const struct adreno_info a7xx_gpus[] = {
+ 			{ 142, 3 },
+ 		),
+ 	}, {
+-		.chip_ids = ADRENO_CHIP_IDS(0x07030001),
++		.chip_ids = ADRENO_CHIP_IDS(0x07030001, 0x07030002),
+ 		.family = ADRENO_7XX_GEN1,
+ 		.fw = {
+ 			[ADRENO_FW_SQE] = "a730_sqe.fw",

@@ -1,0 +1,149 @@
+From: camfocus lane <noreply@localhost>
+Subject: [PATCH] media: qcom: camss: two video nodes on one sensor, stop one without resetting the other
+
+Two video nodes can stream from one sensor (the image on RDI0 and the IMX766
+phase detection data on RDI1, see the csid-680 meta_dt patch).
+
+1. camss-video: the first node to start starts the sensor, CSIPHY and CSID,
+   the last node to stop stops them (a second s_stream(1) on a sensor that
+   uses the subdev stream helpers fails with -EALREADY, and the first node to
+   stop would cut the other one off). Same as the camhw 0002 test patch.
+2. camss-vfe: vfe_disable_output() ended with a global VFE reset even when
+   another line of the same VFE was still streaming. The SM8450 stop fix
+   already halts and disables this line's CSID RDI and stops its write
+   master, so skip the reset while other lines stream; the last line resets.
+
+The camhw test on kernel #122 (before stop_fix 7 became the default) logged
+ten SMMU write faults when both nodes stopped.
+
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index 94d2dd0..5c9b258 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -865,6 +865,7 @@ static int vfe_disable_output(struct vfe_line *line)
+ 	unsigned long flags;
+ 	struct csid_device *csid = vfe_stop_fix_csid(vfe);
+ 	unsigned int i;
++	bool others;
+ 
+ 	if (csid && (camss_stop_fix & BIT(0))) {
+ 		/* stop the source first and let the frame in flight land */
+@@ -902,6 +903,21 @@ static int vfe_disable_output(struct vfe_line *line)
+ 		camss_dbg_step(0x2103, "csid%d rdi%u disabled", csid->id, line->id);
+ 	}
+ 
++	/*
++	 * A global reset clears every write master of this VFE. When another
++	 * line still streams (the image on RDI0 while the phase detection data
++	 * on RDI1 stops), leave the VFE alone: this line's client is already
++	 * stopped and its CSID path disabled.
++	 */
++	mutex_lock(&vfe->stream_lock);
++	others = vfe->stream_count > 1;
++	mutex_unlock(&vfe->stream_lock);
++	if (others) {
++		camss_dbg_step(0x2104, "vfe%d line %u stopped, other lines stream: no reset",
++			       vfe->id, line->id);
++		return 0;
++	}
++
+ 	return vfe_reset(vfe);
+ }
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss-video.c b/drivers/media/platform/qcom/camss/camss-video.c
+index df7993f..040b7ac 100644
+--- a/drivers/media/platform/qcom/camss/camss-video.c
++++ b/drivers/media/platform/qcom/camss/camss-video.c
+@@ -7,6 +7,7 @@
+  * Copyright (c) 2013-2015, The Linux Foundation. All rights reserved.
+  * Copyright (C) 2015-2018 Linaro Ltd.
+  */
++#include <linux/mutex.h>
+ #include <linux/slab.h>
+ #include <media/media-entity.h>
+ #include <media/v4l2-dev.h>
+@@ -234,6 +235,64 @@ static int video_check_format(struct camss_video *video)
+ 	return 0;
+ }
+ 
++/*
++ * Two video nodes (for example the image on RDI0 and the IMX766 phase detection
++ * data on RDI1) can stream from one sensor. The sensor, CSIPHY and CSID must
++ * then be started by the first node and stopped by the last one: the second
++ * s_stream(1) on a sensor driver that uses the subdev stream helpers fails with
++ * -EALREADY, and the first node to stop would otherwise cut the other one off.
++ */
++static DEFINE_MUTEX(camss_stream_users_lock);
++static struct {
++	struct v4l2_subdev *sd;
++	unsigned int users;
++} camss_stream_users[16];
++
++/* true when the caller is the first user and has to start the subdev */
++static bool camss_stream_get(struct v4l2_subdev *sd)
++{
++	unsigned int i, free = ARRAY_SIZE(camss_stream_users);
++	bool first = false;
++
++	mutex_lock(&camss_stream_users_lock);
++	for (i = 0; i < ARRAY_SIZE(camss_stream_users); i++) {
++		if (camss_stream_users[i].sd == sd && camss_stream_users[i].users)
++			break;
++		if (!camss_stream_users[i].users && free == ARRAY_SIZE(camss_stream_users))
++			free = i;
++	}
++	if (i < ARRAY_SIZE(camss_stream_users)) {
++		camss_stream_users[i].users++;
++	} else if (free < ARRAY_SIZE(camss_stream_users)) {
++		camss_stream_users[free].sd = sd;
++		camss_stream_users[free].users = 1;
++		first = true;
++	} else {
++		first = true;	/* table full: behave as before */
++	}
++	mutex_unlock(&camss_stream_users_lock);
++
++	return first;
++}
++
++/* true when the caller was the last user and has to stop the subdev */
++static bool camss_stream_put(struct v4l2_subdev *sd)
++{
++	unsigned int i;
++	bool last = true;
++
++	mutex_lock(&camss_stream_users_lock);
++	for (i = 0; i < ARRAY_SIZE(camss_stream_users); i++) {
++		if (camss_stream_users[i].sd == sd && camss_stream_users[i].users) {
++			last = --camss_stream_users[i].users == 0;
++			break;
++		}
++	}
++	mutex_unlock(&camss_stream_users_lock);
++
++	return last;
++}
++
+ static int video_prepare_streaming(struct vb2_queue *q)
+ {
+ 	struct camss_video *video = vb2_get_drv_priv(q);
+@@ -281,6 +340,9 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
+ 		entity = pad->entity;
+ 		subdev = media_entity_to_v4l2_subdev(entity);
+ 
++		if (!camss_stream_get(subdev))
++			continue;
++
+ 		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
+ 		if (ret < 0 && ret != -ENOIOCTLCMD)
+ 			goto error;
+@@ -325,6 +387,9 @@ static void video_stop_streaming(struct vb2_queue *q)
+ 			continue;
+ 		}
+ 
++		if (!camss_stream_put(subdev))
++			continue;
++
+ 		camss_dbg_step(0x1100, "before s_stream(0) on %s", subdev->name);
+ 		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
+ 		camss_dbg_step(0x1102, "after s_stream(0) on %s ret %d", subdev->name, ret);

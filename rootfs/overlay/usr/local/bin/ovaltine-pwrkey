@@ -1,0 +1,31 @@
+#!/usr/bin/python3
+# Short power-key press toggles the panel while no graphical session owns
+# the display (console mode). A compositor binds the key itself.
+import glob, os, struct, subprocess
+
+EV = struct.Struct("llHHi")          # struct input_event on 64-bit
+KEY_POWER, EV_KEY = 116, 1
+
+def find_pwrkey():
+    for name in glob.glob("/sys/class/input/event*/device/name"):
+        if open(name).read().strip() == "pmic_pwrkey":
+            return "/dev/input/" + name.split("/")[4]
+    raise SystemExit("pmic_pwrkey not found")
+
+def session_active():
+    return subprocess.run(["pgrep", "-x", "Hyprland"], capture_output=True).returncode == 0
+
+def blank(on):
+    try:
+        with open("/sys/class/graphics/fb0/blank", "w") as f:
+            f.write("1" if on else "0")
+    except OSError:
+        pass
+
+blanked = False
+with open(find_pwrkey(), "rb") as dev:
+    while True:
+        _, _, etype, code, value = EV.unpack(dev.read(EV.size))
+        if etype == EV_KEY and code == KEY_POWER and value == 1 and not session_active():
+            blanked = not blanked
+            blank(blanked)

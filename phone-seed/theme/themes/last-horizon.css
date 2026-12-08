@@ -1,0 +1,45 @@
+/* name: Last Horizon, mode: dark, accent: #B59790 */
+:root {
+  --bg: #0C0B0C;
+  --bg-outer: #070607;
+  --surface: #181718;
+  --surface-2: #272627;
+  --surface-3: #1C1B1C;
+  --card: #131213;
+  --border: #242324;
+  --border-2: #2E2D2E;
+  --track: #242324;
+  --dot-off: #414141;
+  --text: #FAFCFB;
+  --text-dim: #A0A0A0;
+  --text-dim-2: #C1C2C2;
+  --text-dim-3: #969797;
+  --text-dim-4: #969797;
+  --text-dim-5: #9B9C9B;
+  --text-label: #D6D8D7;
+  --accent: #B59790;
+  --accent-text: #0C0B0C;
+  --danger: #C38B7B;
+  --ok: #87A9B0;
+  --tile-from: #2E2D2E;
+  --tile-to: #181718;
+  --tile-border: rgba(255, 255, 255, 0.07);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --wallpaper: radial-gradient(120% 55% at 50% 110%, #3F3534 0%, transparent 60%), linear-gradient(var(--bg), var(--bg));
+}

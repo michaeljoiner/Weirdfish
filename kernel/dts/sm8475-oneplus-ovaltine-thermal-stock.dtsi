@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * OnePlus 10T (ovaltine): the kernel side of the thermal design with stock's numbers (thermal2 lane,
+ * 2026-10-19; replaces the unapplied T5). Goes to kernel/dts/sm8475-oneplus-ovaltine-thermal-stock.dtsi,
+ * included from the board dts after the cpu-cooling include (T7-board-include.patch). Device tree only.
+ *
+ * Split (docs/POWER.md "Thermal"): the kernel keeps the silicon safe with the trips stock's own DT has;
+ * the skin policy is phone-thermald, as on stock (OPLUS userspace, not the DT). Stock's skin thermistor
+ * zones carry only 125 C placeholders, so no skin trip is added here. Every number below is from
+ * reference/stock-a09/live.dts (read only, node names given, nothing copied).
+ *
+ * Cooling state numbers. cpufreq states index the hardware LUT, the same table on stock and here:
+ * cpu4 state 15 = 1113.6 MHz (max state 19 = 633.6), cpu7 state 15 = 1401.6 MHz (max 20 = 787.2).
+ * GPU: stock's state 7 is its pwrlevel 7 = 515 MHz (13 levels, 900 down to 220). The board dts carries
+ * stock's 13 levels too (gpu2 0003), so GPU_CAP_STATE is stock's 7 = 515 MHz. With mainline's 12-OPP
+ * SM8450 table (818 down to 220) the same cap would be state 6 = 492 MHz.
+ *
+ *  1. xo-therm (stock xo-config0 78 C hyst 8, xo-config1 80 C hyst 10). At 78 C stock jumps cpu4 and
+ *     cpu7 to state 15 and up, the GPU to 7 and up (and apc1 pause, cdsp 5: no such cooling devices
+ *     on mainline). At 80 C stock hotplugs cpu5, cpu6, cpu7 and turns LTE/NR off; the mainline
+ *     equivalent here is the lowest state of both big clusters (cpu-pause and modem cooling do not
+ *     exist upstream). T2's map1 also stepped cpu0 (A510), which stock never touches: dropped.
+ *  2. GPU junction (stock gpuss-0/1 tj_cfg 95 C hyst 5, full range on the GPU): mainline's 85 C passive
+ *     moves to 95 C, its 90 C "hot" (notification only) to 100 C. The 110 C critical stays.
+ *  3. DDR (stock ddr ddr0-config 90 C hyst 5: cpu4 and cpu7 full range, plus a DDR cooling device that
+ *     mainline lacks). mainline's mem-thermal already has the 90 C trip (ddr_config0) with no map.
+ *  4. PMIC die (stock pm8350_tz and pm8450_tz trip0 95 C: cpu4 and cpu7 state 15 and up, GPU 7 and up).
+ *     pm8350c_tz maps only cdsp and the modem (no mainline cooling devices); pm8350b_tz has no maps.
+ *  5. Board thermistors, checked against stock's adc_tm@3400 (eight channels, the hardware and driver
+ *     maximum, ADC_TM5_NUM_CHANNELS = 8): 0x44 xo, 0x144 msm, 0x146 hot pocket, 0x147 wide rfc (T2,
+ *     adc_tm 0..3), 0x14d sub board, 0x44c pmr735a pa3, 0x34a/0x34c pm8350b cp1/cp2.
+ *     Added: sub board (adc_tm 4; stock has it on adc_tm but no zone; the vadc channel and its pin
+ *     state are already in the battery dtsi) and pa3 (adc_tm 5, vadc channel and stock's high-Z pin
+ *     state on pmr735a gpio3, stock pinctrl@8800 pmr735a_pa3_therm_default). Both get stock's 125 C
+ *     placeholder trip, no map: they are readings for phone-thermald, as on stock.
+ *     Not added: cp1/cp2 (the SC8571 charge-pump NTCs; the port does not drive the charge pumps,
+ *     supervooc is shelved, and stock sets no pin state for them). adc_tm 6 and 7 stay free for the
+ *     battmgr lane's USB connector thermistors (0x14a/0x14b, real trips).
+ *  Not possible on mainline today, left out: nspss/cdsp 95 C (mainline has the trip, no cdsp cooling
+ *  device), modem 102/105 C (no modem cooling device), the BCL level maps and ibat 9/10 A (no PM8350B or
+ *  PM8350C BCL driver in the tree; gpu2 #348), cpu-pause at 110 C (mainline: critical 110 C).
+ */
+
+#include <dt-bindings/iio/qcom,spmi-adc7-pmr735a.h>
+#include <dt-bindings/thermal/thermal.h>
+
+#define GPU_CAP_STATE 7
+
+/* 1. xo-therm: stock's jump maps */
+&{/thermal-zones/xo-thermal/cooling-maps/map0} {
+	cooling-device = <&cpu4 15 THERMAL_NO_LIMIT>,
+			 <&cpu7 15 THERMAL_NO_LIMIT>,
+			 <&gpu GPU_CAP_STATE THERMAL_NO_LIMIT>;
+};
+
+&{/thermal-zones/xo-thermal/cooling-maps/map1} {
+	cooling-device = <&cpu4 19 19>,
+			 <&cpu7 20 20>;
+};
+
+/* 2. GPU junction at stock's 95 C */
+&gpu_top_alert0 {
+	temperature = <95000>;
+	hysteresis = <5000>;
+};
+
+&{/thermal-zones/gpu-top-thermal/trips/trip-point1} {
+	temperature = <100000>;
+};
+
+&gpu_bottom_alert0 {
+	temperature = <95000>;
+	hysteresis = <5000>;
+};
+
+&{/thermal-zones/gpu-bottom-thermal/trips/trip-point1} {
+	temperature = <100000>;
+};
+
+/* 3. DDR at 90 C: both big clusters, full range, as stock */
+&{/thermal-zones/mem-thermal} {
+	cooling-maps {
+		map0 {
+			trip = <&ddr_config0>;
+			cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+					 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+/* 4. PMIC die temperature at 95 C */
+&pm8350_thermal {
+	cooling-maps {
+		map0 {
+			trip = <&pm8350_trip0>;
+			cooling-device = <&cpu4 15 THERMAL_NO_LIMIT>,
+					 <&cpu7 15 THERMAL_NO_LIMIT>,
+					 <&gpu GPU_CAP_STATE THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/pm8450-thermal/trips} {
+	pm8450_trip0: trip0 {
+	};
+};
+
+&{/thermal-zones/pm8450-thermal} {
+	cooling-maps {
+		map0 {
+			trip = <&pm8450_trip0>;
+			cooling-device = <&cpu4 15 THERMAL_NO_LIMIT>,
+					 <&cpu7 15 THERMAL_NO_LIMIT>,
+					 <&gpu GPU_CAP_STATE THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+/* 5. Board thermistors: sub board and the RF PA3 NTC */
+&pmr735a_gpios {
+	/* stock: pmr735a_pa3_therm_default, the pad must be high-Z for the ADC (a hog, as no driver owns it) */
+	pinctrl-names = "default";
+	pinctrl-0 = <&pmr735a_pa3_therm_default>;
+
+	pmr735a_pa3_therm_default: pa3-therm-default-state {
+		pins = "gpio3";
+		function = "normal";
+		bias-high-impedance;
+	};
+};
+
+&pmk8350_vadc {
+	channel@44c {
+		reg = <PMR735A_ADC7_GPIO3_100K_PU>;
+		qcom,hw-settle-time = <200>;
+		qcom,ratiometric;
+		label = "pmr735a_pa3_therm";
+	};
+};
+
+&pmk8350_adc_tm {
+	sub-board-therm@4 {
+		reg = <4>;
+		io-channels = <&pmk8350_vadc PM8350_ADC7_GPIO4_100K_PU(1)>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+
+	pa3-therm@5 {
+		reg = <5>;
+		io-channels = <&pmk8350_vadc PMR735A_ADC7_GPIO3_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+};
+
+&{/thermal-zones} {
+	sub-board-thermal {
+		thermal-sensors = <&pmk8350_adc_tm 4>;
+
+		trips {
+			trip-point0 {
+				temperature = <125000>;
+				hysteresis = <1000>;
+				type = "passive";
+			};
+		};
+	};
+
+	pa3-thermal {
+		thermal-sensors = <&pmk8350_adc_tm 5>;
+
+		trips {
+			trip-point0 {
+				temperature = <125000>;
+				hysteresis = <1000>;
+				type = "passive";
+			};
+		};
+	};
+};

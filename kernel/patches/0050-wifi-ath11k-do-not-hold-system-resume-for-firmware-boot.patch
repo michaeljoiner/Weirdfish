@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sat, 17 Oct 2026 16:00:00 -0700
+Subject: [PATCH] wifi: ath11k: do not hold the system resume for the firmware boot
+
+With the default PM policy the chip is powered down in suspend_late, powered
+up again in resume_early (1.1 s on WCN6855: hif power up waits for the MHI
+boot loader) and resume then waits for the firmware (restart_completed,
+another 0.3 s). The whole system resume waited with them: on the OnePlus 10T
+the screen came on about 1.4 s later after the power key.
+
+Do the power up and the wait in a work item on system_long_wq instead
+(ab->workqueue is where the restart work it waits for runs). A completion,
+resume_done, makes ath11k_mac_op_start wait for it, so bringing an interface
+up right after the resume still finds the firmware ready, and the next
+suspend flushes the work first. The phone takes wlp1s0 down before every
+suspend, so mac80211 has nothing to reconfigure during the resume itself.
+
+Needs the qrtr MHI client to start its channels once the device reaches
+mission mode (patch 0051 in this series): its resume_early runs
+right after ath11k's and found the device still off.
+---
+diff --git a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/wireless/ath/ath11k/core.c
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -1253,6 +1253,8 @@
+ {
+ 	int ret;
+ 
++	flush_work(&ab->resume_work);
++
+ 	ret = ath11k_core_continue_suspend_resume(ab);
+ 	if (ret <= 0)
+ 		return ret;
+@@ -1295,16 +1297,19 @@
+ 	if (ab->actual_pm_policy == ATH11K_PM_WOW)
+ 		return 0;
+ 
++	/* The chip is powered up in ath11k_core_resume_work: that took 1.1 s here, inside the
++	 * system resume, because powering up waits for the MHI boot loader. The qrtr MHI client
++	 * starts its channels once the device reaches mission mode (net/qrtr/mhi.c).
++	 */
+ 	reinit_completion(&ab->restart_completed);
+-	ret = ath11k_hif_power_up(ab);
+-	if (ret)
+-		ath11k_warn(ab, "failed to power up hif during resume: %d\n", ret);
++	reinit_completion(&ab->resume_done);
++	ab->resume_power_up = true;
+ 
+-	return ret;
++	return 0;
+ }
+ EXPORT_SYMBOL(ath11k_core_resume_early);
+ 
+-static int ath11k_core_resume_default(struct ath11k_base *ab)
++static int ath11k_core_resume_finish(struct ath11k_base *ab)
+ {
+ 	struct ath11k *ar;
+ 	long time_left;
+@@ -1339,6 +1344,38 @@
+ 	return ret;
+ }
+ 
++/*
++ * Powering the chip up and waiting for its firmware took about 1.4 s inside the system resume
++ * (resume_early and resume), so the screen came on that much later after the power key. Do both
++ * here in the background instead; mac80211's start waits for resume_done, and the next suspend
++ * flushes this work first.
++ */
++static void ath11k_core_resume_work(struct work_struct *work)
++{
++	struct ath11k_base *ab = container_of(work, struct ath11k_base, resume_work);
++	int ret;
++
++	if (ab->resume_power_up) {
++		ab->resume_power_up = false;
++		ret = ath11k_hif_power_up(ab);
++		if (ret) {
++			ath11k_warn(ab, "failed to power up hif during resume: %d\n", ret);
++			complete_all(&ab->resume_done);
++			return;
++		}
++	}
++
++	ath11k_core_resume_finish(ab);
++	complete_all(&ab->resume_done);
++}
++
++static int ath11k_core_resume_default(struct ath11k_base *ab)
++{
++	/* system_long_wq, not ab->workqueue: the restart work this waits for runs there */
++	queue_work(system_long_wq, &ab->resume_work);
++	return 0;
++}
++
+ static int ath11k_core_resume_wow(struct ath11k_base *ab)
+ {
+ 	int ret;
+@@ -2721,6 +2758,9 @@
+ 
+ void ath11k_core_deinit(struct ath11k_base *ab)
+ {
++	cancel_work_sync(&ab->resume_work);
++	complete_all(&ab->resume_done);
++
+ 	mutex_lock(&ab->core_lock);
+ 
+ 	ath11k_core_pdev_destroy(ab);
+@@ -2783,6 +2823,9 @@
+ 	init_completion(&ab->htc_suspend);
+ 	init_completion(&ab->wow.wakeup_completed);
+ 	init_completion(&ab->restart_completed);
++	INIT_WORK(&ab->resume_work, ath11k_core_resume_work);
++	init_completion(&ab->resume_done);
++	complete_all(&ab->resume_done);
+ 
+ 	ab->dev = dev;
+ 	ab->hif.bus = bus;
+diff --git a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/ath11k/core.h
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -1079,6 +1079,12 @@
+ 	} fw;
+ 
+ 	struct completion restart_completed;
++	/* System resume returns before the firmware is back (resume_work finishes it);
++	 * resume_done is complete whenever the firmware is not booting after a resume.
++	 */
++	struct work_struct resume_work;
++	struct completion resume_done;
++	bool resume_power_up;
+ 
+ #ifdef CONFIG_NL80211_TESTMODE
+ 	struct {
+diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -6634,6 +6634,10 @@
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	/* After a system resume the firmware may still be booting (ath11k_core_resume_work) */
++	if (!wait_for_completion_timeout(&ab->resume_done, ATH11K_RESET_TIMEOUT_HZ))
++		ath11k_warn(ab, "firmware not back from resume, starting anyway\n");
++
+ 	ath11k_mac_drain_tx(ar);
+ 	mutex_lock(&ar->conf_mutex);
+ 

@@ -1,0 +1,93 @@
+From: Agent 30 (kernel #106) <draft>
+Subject: [PATCH] drm/msm/a6xx: the preemption watchdog touches the GPU only while it is powered
+
+Patch 0057 made the preemption watchdog read CP and RBBM registers (a diagnostic dump) and, with
+msm.a7xx_preempt_rescue, finish a preemption by hand. Upstream's watchdog does no register access: it marks the
+preemption faulted and queues recovery. Ours runs in timer context with no check that the GPU is still powered.
+The keepalive vote taken at trigger time keeps GX out of IFPC, not the device out of runtime suspend: a preemption
+whose CP_SW interrupt was lost stays TRIGGERED, the GPU can then look idle and runtime-suspend, and the timer
+fires later against a powered-down GPU. An MMIO access there stalls the bus with the CPU inside it, which on this
+SoC ends as a silent hypervisor-watchdog reset with nothing in the log.
+
+Take a runtime PM reference with pm_runtime_get_if_active() before any register access in the watchdog and do
+nothing if the GPU is not active (resume re-initialises the preemption state in a6xx_preempt_hw_init()). Stop the
+watchdog with timer_delete_sync() at the start of both suspend paths, so none can be running or pending while the
+GMU powers the GPU down. Preemption off (one ring) is unchanged: the timer is never set up then.
+
+Found while reviewing the band-aids for issue #1055 / board #106 (OnePlus 10T, A730v3, SM8475). Not tied to a
+reproduced hang yet: the hang traces of 11/05 15:17 and 11/07 09:53 end with the GPU active, not suspended.
+---
+--- a/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
+@@ -4,6 +4,7 @@
+ /* Copyright (c) 2024 Valve Corporation */
+ 
+ #include "msm_gem.h"
++#include <linux/pm_runtime.h>
+ #include "a6xx_gpu.h"
+ #include "a6xx_gmu.xml.h"
+ #include "a6xx_preempt.h"
+@@ -123,7 +124,19 @@
+ 	if (atomic_read(&a6xx_gpu->preempt_state) != PREEMPT_TRIGGERED)
+ 		return;
+ 
+-	/* The keepalive vote taken at trigger time keeps the GPU powered */
++	/*
++	 * Touch the GPU only while it is powered. The keepalive vote taken at trigger time keeps GX out of IFPC, not
++	 * the device out of runtime suspend: a preemption whose interrupt was lost leaves the state TRIGGERED, the GPU
++	 * can then look idle and suspend, and this timer fired later read CP and RBBM registers of a powered-down GPU.
++	 * An MMIO access there stalls the bus with the CPU stuck in it, so nothing can report it. Resume re-initialises
++	 * the preemption state (a6xx_preempt_hw_init), so a suspended GPU needs nothing from us.
++	 */
++	if (pm_runtime_get_if_active(&gpu->pdev->dev) <= 0) {
++		dev_warn_ratelimited(dev->dev, "%s: preempt watchdog fired with the GPU not active, left to resume\n",
++				     gpu->name);
++		return;
++	}
++
+ 	cntl = gpu_read(gpu, REG_A6XX_CP_CONTEXT_SWITCH_CNTL);
+ 	a6xx_preempt_dump(a6xx_gpu, cntl);
+ 
+@@ -131,14 +144,16 @@
+ 		dev_err(dev->dev, "%s: CP finished the preemption but the interrupt never came, completing it by hand\n",
+ 			gpu->name);
+ 		a6xx_preempt_irq(gpu);
+-		return;
++		goto out;
+ 	}
+ 
+ 	if (!try_preempt_state(a6xx_gpu, PREEMPT_TRIGGERED, PREEMPT_FAULTED))
+-		return;
++		goto out;
+ 
+ 	dev_err(dev->dev, "%s: preemption timed out\n", gpu->name);
+ 	kthread_queue_work(gpu->worker, &gpu->recover_work);
++out:
++	pm_runtime_put_autosuspend(&gpu->pdev->dev);
+ }
+ 
+ static void preempt_prepare_postamble(struct a6xx_gpu *a6xx_gpu)
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -2253,6 +2253,10 @@
+ 	int i, ret;
+ 
+ 	trace_msm_gpu_suspend(0);
++
++	/* no preempt watchdog may run against a GPU that is going down (see a6xx_preempt_timer) */
++	if (gpu->nr_rings > 1)
++		timer_delete_sync(&a6xx_gpu->preempt_timer);
+ 
+ 	a6xx_llc_deactivate(a6xx_gpu);
+ 
+@@ -2281,6 +2285,10 @@
+ 	int i;
+ 
+ 	trace_msm_gpu_suspend(0);
++
++	/* no preempt watchdog may run against a GPU that is going down (see a6xx_preempt_timer) */
++	if (gpu->nr_rings > 1)
++		timer_delete_sync(&a6xx_gpu->preempt_timer);
+ 
+ 	a6xx_llc_deactivate(a6xx_gpu);
+ 

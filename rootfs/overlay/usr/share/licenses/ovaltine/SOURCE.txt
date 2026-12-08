@@ -1,0 +1,14 @@
+Source code
+
+Parts of this phone's software are under the GNU General Public License (the Linux kernel, BusyBox and other
+packages) and the GNU Lesser General Public License (libcamera, GTK and others).
+
+Their complete source code is published with every release of the phone image, in the same place, as
+ovaltine-source-<date>.tar. Take the tarball from the same release as the image you installed.
+
+It contains the Linux kernel tree this phone is built on with every change made to it, the start-up (initramfs)
+sources, and the build recipes and changes of the packages this phone builds itself (Hyprland, libcamera,
+GTK 2, the sensor and modem services). Every other package is unchanged from Arch Linux ARM, which publishes its
+source; `pacman -Q` lists the exact versions.
+
+Not covered: the Qualcomm and OnePlus firmware, which is not open source.

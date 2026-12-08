@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# ovaltine-cameras-wait: block until the SLPI remoteproc runs, then 2 s more (its init owns the CCI1 pins
+# of the front camera for a moment, issue #419). Gives up after 40 s and lets the drivers load anyway.
+i=0
+while [ $i -lt 80 ]; do
+	for r in /sys/class/remoteproc/remoteproc*; do
+		[ "$(cat "$r/name" 2>/dev/null)" = slpi ] && [ "$(cat "$r/state" 2>/dev/null)" = running ] && {
+			sleep 2
+			echo "ovaltine-cameras-wait: slpi running, waited $((i / 2)) s + 2 s"
+			exit 0
+		}
+	done
+	sleep 0.5; i=$((i + 1))
+done
+echo "ovaltine-cameras-wait: slpi not running after 40 s, loading anyway"
+exit 0

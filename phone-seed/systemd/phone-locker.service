@@ -1,0 +1,22 @@
+[Unit]
+StartLimitIntervalSec=0
+Description=Phone lock screen (Wayland session lock, ext-session-lock-v1)
+# Not WantedBy anything: phone-server starts it when the phone locks, hypr/hyprland.lua at session start with a PIN.
+
+[Service]
+Environment=LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so
+ExecStartPre=/usr/bin/env -u LD_PRELOAD /usr/local/bin/phone-wayland-wait 30
+ExecStart=/usr/bin/python3 %h/phone/shell/phone-locker.py
+# A crash leaves the session locked (the compositor keeps it); this puts a locker back on it, 1 s after the first
+# failure. A locker that keeps failing at start backs off to one try every 10 s instead of Python and WebKit every
+# second for ever (#145; no start limit, so it never gives up). Meanwhile phone-server starts the plain fallback
+# locker when no session lock is up 7 s after locking (server.mjs, issue #935). A clean exit (after an unlock)
+# is not restarted here: phone-server starts the next one a few seconds later, which waits as the standby (no session
+# lock, no surface, about 28 MB private) and takes the lock when the flag appears (#172). A lock with no standby up
+# starts it cold, as before; either start resets the backoff.
+Restart=on-failure
+RestartSec=1
+RestartSteps=4
+RestartMaxDelaySec=10
+TimeoutStopSec=5
+MemoryMax=900M

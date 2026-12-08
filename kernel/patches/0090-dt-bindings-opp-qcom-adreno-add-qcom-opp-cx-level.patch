@@ -1,0 +1,33 @@
+From: gpu2 lane <draft>
+Subject: [PATCH] dt-bindings: opp: qcom-adreno: add qcom,opp-cx-level
+
+dt-bindings: opp: qcom-adreno: add qcom,opp-cx-level
+
+Some Adreno GPUs run their GX rail at corners that need the CX rail above the
+corner the GMU holds for itself. The firmware of the Adreno 730v3 (SM8475,
+stock qcom,cx-level per power level) takes one CX corner per GPU operating
+point together with the GX corner. Describe it as an OPP property next to
+qcom,opp-acd-level.
+---
+diff --git a/Documentation/devicetree/bindings/opp/opp-v2-qcom-adreno.yaml b/Documentation/devicetree/bindings/opp/opp-v2-qcom-adreno.yaml
+index 0bd7d6b..cfe37dd 100644
+--- a/Documentation/devicetree/bindings/opp/opp-v2-qcom-adreno.yaml
++++ b/Documentation/devicetree/bindings/opp/opp-v2-qcom-adreno.yaml
+@@ -49,6 +49,17 @@ patternProperties:
+           via 'HFI_H2F_MSG_ACD' packet.
+         $ref: /schemas/types.yaml#/definitions/uint32
+ 
++      qcom,opp-cx-level:
++        description: |
++          The RPMh corner (RPMH_REGULATOR_LEVEL_*) the CX rail needs to be at
++          while the GX rail runs at this OPP. The GMU votes for it together
++          with the GX corner. It may be left out for OPPs that need no more
++          than the corner the GMU already holds for itself, then the GMU
++          makes no CX vote for this OPP. The GMU firmware takes it as an index
++          into the CX corner list of the RPMh command DB, the driver converts
++          it.
++        $ref: /schemas/types.yaml#/definitions/uint32
++
+     required:
+       - opp-hz
+       - opp-level

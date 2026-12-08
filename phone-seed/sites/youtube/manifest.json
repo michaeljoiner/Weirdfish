@@ -1,0 +1,9 @@
+{
+  "type": "webapp",
+  "name": "YouTube",
+  "url": "https://m.youtube.com/",
+  "themeColor": "#0f0f0f",
+  "color": "#0f0f0f",
+  "description": "Web app for m.youtube.com",
+  "icon": "icon.png"
+}

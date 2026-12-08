@@ -1,0 +1,367 @@
+#!/usr/bin/python3
+# phone-launch: the stock launcher for level C patch mods (#275, docs/MODS-V2.md "Patch mods" and "Start guard").
+#
+#   phone-launch REL [ARGS...]      REL is a path under ~/phone: shell/phone-shell.py, bin/phone-gyrod, ...
+#   phone-launch --config REL       for a config file a program reads itself (hypr/hyprland.lua, #287): prints the
+#                                   built file's path when it is to be used, nothing for stock
+#   phone-launch --config-failed REL   the built config failed to load: record the fallback (stock from now on)
+#
+# A unit (or a program that starts another one) runs a program through this file instead of directly:
+#   ExecStart=/usr/bin/python3 %h/phone/bin/phone-launch shell/phone-shell.py
+# With no patch for it, it execs the stock file, the same command line the unit had before (python3 for a Python
+# program, the file itself otherwise). Nothing else runs then.
+#
+# With patches (what shell/mods.mjs built last time: mods/.built/<path> and .manifest.json, never built here):
+#   - a Python program runs in this interpreter from the built source, while __file__, sys.argv[0] and sys.path[0]
+#     stay the stock paths, so PHONE_DIR and other paths it works out from its own file don't change. Its sibling
+#     modules in shell/ (import motion) load from their built source the same way, under their stock paths.
+#     Nothing is written next to stock (no __pycache__ from patched code).
+#   - a shell script runs as `sh -c SOURCE STOCKPATH ARGS` with its own interpreter, so $0 is the stock path; any
+#     other interpreter gets the built file's path.
+#   A built file is used only while its stock file has the size and mtime it had at the build and the built file
+#   matches the build's sha256; otherwise stock (shell/mods.mjs builds again).
+#
+# Start guard, outside the patched code: mods/boot-c/<path>.json counts starts with patches that did not reach the
+# healthy mark: still running after 30 s, ended with exit 0 (a program that does its work and ends), or still running
+# when it was asked to stop. This process stays as a small parent (it forwards signals and passes the exit code on)
+# while patched code runs. Two such starts in a row with the same patches and the third one starts stock, writing
+# {fallback: {ids, at, reason, files}}; shell/mods.mjs then switches those mods off and tells the owner.
+#
+# hyprland.lua (#287): the stock file starts with a few lines that ask --config whether a built copy is current (only
+# when one exists), run it with dofile and stop; if it fails to load, the rest of the stock file runs and they call
+# --config-failed, which writes the same fallback at once (a config fails the same way every time).
+# Socket activation: the patched child gets LISTEN_PID set to its own pid, since systemd named this parent.
+#
+# Stock (no patch): PHONE_MODS=off, the mods/STOCK file, the stock look (state.json stock:true), a stock file changed
+# since the build, a built file that isn't its build's, or any error here.
+# It is stock and on the deny list (shell/modpatch.mjs DENY) and imports nothing from shell/: a patch can't reach it.
+import hashlib
+import json
+import os
+import re
+import signal
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.realpath(os.environ.get("PHONE_MODS_STOCK_DIR") or os.path.dirname(HERE))
+DIR = os.environ.get("PHONE_MODS_DIR") or os.path.expanduser("~/.local/share/phone/mods")
+BUILT = os.path.join(DIR, ".built")
+START_S = (float(os.environ.get("PHONE_MODS_START_MS") or 0) or 30000) / 1000
+FAILS = 2
+# what this launcher starts (shell/modpatch.mjs ALLOW level C); never the protected ones, whatever a manifest says
+LEVEL_C = re.compile(r"^(?:shell/[^/]+\.py|bin/[^/]+|hypr/hyprland\.lua)$")
+CONFIGS = {"hypr/hyprland.lua"}
+PROTECTED = re.compile(r"^(?:bin/phone-launch[^/]*|bin/phone-mod[^/]*|bin/phone-shell-update|bin/phone-location-agent"
+                       r"|shell/(?:phone-locker|fprint-helper|alarmd|agentd)\.py)$")
+SHELLS = {"sh", "bash", "dash", "zsh"}
+ARG_MAX = 100000   # a script longer than this runs from its built path ($0 is then that path)
+
+
+def log(s):
+    print("phone-launch: " + s, file=sys.stderr, flush=True)
+
+
+def read_json(f, d):
+    try:
+        with open(f, encoding="utf-8") as h:
+            return json.load(h)
+    except Exception:
+        return d
+
+
+def write_json(f, v):
+    try:
+        os.makedirs(os.path.dirname(f), mode=0o700, exist_ok=True)
+        t = "%s.tmp-%d" % (f, os.getpid())
+        with open(t, "w", encoding="utf-8") as h:
+            h.write(json.dumps(v) + "\n")
+        os.replace(t, f)
+    except Exception as e:
+        log("can't write %s: %s" % (os.path.basename(f), e))
+
+
+def sha256(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def is_python(stock, rel):
+    if rel.endswith(".py"):
+        return True
+    try:
+        with open(stock, "rb") as h:
+            first = h.readline(200)
+        return first.startswith(b"#!") and b"python" in first
+    except OSError:
+        return False
+
+
+def entry_source(rel, e):
+    """The built source of one manifest entry, or (None, why) when it can't be used."""
+    try:
+        st = os.stat(os.path.join(ROOT, rel))
+    except OSError:
+        return None, "%s is gone" % rel
+    # node's mtimeMs is the ns time in ms as a double
+    if st.st_size != e.get("size") or abs(st.st_mtime_ns / 1e6 - float(e.get("mtimeMs") or 0)) > 0.01:
+        return None, "%s changed since the build" % rel
+    with open(os.path.join(BUILT, rel), "rb") as h:
+        src = h.read()
+    if e.get("sha") and sha256(src) != e["sha"]:
+        return None, "the built %s doesn't match its build" % rel
+    return src, ""
+
+
+IMPORT = re.compile(rb"^[ \t]*(?:import|from)[ \t]+([A-Za-z_][A-Za-z_0-9]*)", re.M)
+
+
+def imported(rel, entries):
+    """The shell/ modules a Python program imports, directly or through each other (built source where there is one)."""
+    seen, todo = set(), [rel]
+    while todo:
+        p = todo.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        try:
+            with open(os.path.join(BUILT if p in entries else ROOT, p), "rb") as h:
+                src = h.read()
+        except OSError:
+            continue
+        for m in IMPORT.finditer(src):
+            q = "shell/%s.py" % m.group(1).decode()
+            if q not in seen and os.path.isfile(os.path.join(ROOT, q)):
+                todo.append(q)
+    seen.discard(rel)
+    return {p for p in seen if p in entries}
+
+
+def wanted(rel, python):
+    """{rel: (source bytes, ids)} for the program and, for a Python program in shell/, its patched siblings; or why not."""
+    if os.environ.get("PHONE_MODS") == "off":
+        return None, "PHONE_MODS=off"
+    if os.path.exists(os.path.join(DIR, "STOCK")):
+        return None, "the STOCK file"
+    if read_json(os.path.join(DIR, "state.json"), {}).get("stock") is True:
+        return None, "the stock look"
+    man = read_json(os.path.join(BUILT, ".manifest.json"), None)
+    if not isinstance(man, dict) or not isinstance(man.get("files"), dict):
+        return None, ""
+    mine = [rel]
+    if python and rel.startswith("shell/"):
+        mine += sorted(imported(rel, man["files"]))
+    files = {}
+    for p in mine:
+        e = man["files"].get(p)
+        if not isinstance(e, dict) or not LEVEL_C.match(p) or PROTECTED.match(p):
+            continue
+        src, why = entry_source(p, e)
+        if src is None:
+            return None, why   # all or none, as the server's loader
+        files[p] = (src, [i for i in e.get("ids") or [] if isinstance(i, str)])
+    return files, ""
+
+
+def exec_stock(rel, stock, python, args):
+    sys.stdout.flush()
+    if python:
+        os.execv(sys.executable, [sys.executable, stock] + args)
+    os.execv(stock, [stock] + args)
+
+
+def run_python(stock, files, rel, args):
+    """In the child: the program from its built source (or stock, when only siblings are patched) under stock paths."""
+    import builtins
+    import importlib.abc
+    import importlib.machinery
+    import importlib.util
+    import types
+
+    here = os.path.dirname(stock)
+
+    class Loader(importlib.abc.Loader):
+        def __init__(self, path, src):
+            self.path, self.src = path, src
+
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            exec(compile(self.src, self.path, "exec"), module.__dict__)
+
+    sibs = {os.path.basename(p)[:-3]: (os.path.join(ROOT, p), s) for p, (s, _) in files.items() if p != rel and p.endswith(".py")}
+
+    class Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path, target=None):
+            if "." in name or name not in sibs:
+                return None
+            # only where the import would find the stock file anyway (the shell folder on sys.path)
+            spec = importlib.machinery.PathFinder.find_spec(name, path or sys.path)
+            want = sibs[name][0]
+            if not spec or not spec.origin or os.path.realpath(spec.origin) != os.path.realpath(want):
+                return None
+            return importlib.util.spec_from_file_location(name, want, loader=Loader(want, sibs[name][1]))
+
+    sys.meta_path.insert(0, Finder())
+    sys.argv = [stock] + args
+    sys.path[0] = here
+    src = files[rel][0] if rel in files else open(stock, "rb").read()
+    main = types.ModuleType("__main__")
+    main.__file__ = stock
+    main.__builtins__ = builtins
+    main.__spec__ = None
+    main.__package__ = None
+    sys.modules["__main__"] = main
+    sys.dont_write_bytecode = True
+    exec(compile(src, stock, "exec"), main.__dict__)
+
+
+def run_script(stock, built, src, args):
+    """In the child: a non-Python program from its built file, with its own interpreter."""
+    first = src.split(b"\n", 1)[0]
+    argv = first[2:].decode("utf-8", "replace").split() if first.startswith(b"#!") else ["/bin/sh"]
+    names = [os.path.basename(a) for a in argv if not a.startswith("-")]
+    shell = names and (names[0] in SHELLS or (names[0] == "env" and len(names) > 1 and names[1] in SHELLS))
+    if shell and len(src) < ARG_MAX and b"\0" not in src:
+        os.execv(argv[0], argv + ["-c", src.decode("utf-8", "surrogateescape"), stock] + args)
+    os.execv(argv[0], argv + [built] + args)
+
+
+def supervise(pid, mark):
+    """In the parent: forward signals, mark healthy (alive at START_S, exit 0, or asked to stop), pass the exit on."""
+    stopping = []
+
+    def fwd(sig, _frame):
+        if sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            stopping.append(sig)
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGUSR1, signal.SIGUSR2, signal.SIGQUIT):
+        signal.signal(s, fwd)
+    t0, healthy = time.monotonic(), False
+    while True:
+        if not healthy and (stopping or time.monotonic() - t0 >= START_S):
+            healthy = True
+            mark(True)
+        try:
+            done, status = os.waitpid(pid, 0 if healthy else os.WNOHANG)
+        except ChildProcessError:
+            return 1
+        except InterruptedError:
+            continue
+        if done:
+            break
+        time.sleep(0.25)
+    code = os.waitstatus_to_exitcode(status)
+    if not healthy:
+        if code == 0:
+            mark(True)
+        else:
+            log("ended with %s before the healthy mark: the next start counts it" % code)
+    if code < 0:
+        # ended by a signal: end the same way, so systemd sees what it would have seen without this parent
+        sys.stdout.flush()
+        sys.stderr.flush()
+        signal.signal(-code, signal.SIG_DFL)
+        os.kill(os.getpid(), -code)
+    return code if code >= 0 else 128 - code
+
+
+def boot_file(rel):
+    return os.path.join(DIR, "boot-c", rel.replace("/", "__") + ".json")
+
+
+def files_key(files):
+    return sha256(json.dumps({p: sha256(s) for p, (s, _) in sorted(files.items())}).encode())[:16]
+
+
+def config(mode, rel):
+    """--config / --config-failed REL (see the top)."""
+    if rel not in CONFIGS:
+        print("phone-launch: %s is not a config file it knows" % rel, file=sys.stderr)
+        return 2
+    try:
+        files, why = wanted(rel, False)
+    except Exception as e:
+        files, why = None, "launcher error: %s" % e
+    files = {p: v for p, v in (files or {}).items() if p == rel}
+    if not files:
+        if why and mode == "--config":
+            log("stock %s: %s" % (rel, why))
+        return 0
+    ids = sorted({i for _, (_, ii) in files.items() for i in ii})
+    key, bootf = files_key(files), boot_file(rel)
+    b = read_json(bootf, {})
+    if b.get("key") == key and (b.get("fallback") or int(b.get("fails") or 0) >= 1):
+        return 0                     # it failed with these patches: stock until a new build
+    if mode == "--config-failed":
+        fb = {"ids": ids, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "reason": "%s did not load with it" % rel, "files": sorted(files), "path": rel}
+        write_json(bootf, {"key": key, "fails": 1, "path": rel, "fallback": fb})
+        log("stock %s: it did not load with %s" % (rel, ", ".join(ids)))
+        return 0
+    write_json(bootf, {"key": key, "fails": 0, "path": rel, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "ids": ids})
+    print(os.path.join(BUILT, rel))
+    return 0
+
+
+def main():
+    if len(sys.argv) >= 3 and sys.argv[1] in ("--config", "--config-failed"):
+        return config(sys.argv[1], os.path.normpath(sys.argv[2]))
+    if len(sys.argv) < 2:
+        print("usage: phone-launch REL [ARGS...]", file=sys.stderr)
+        return 2
+    rel, args = os.path.normpath(sys.argv[1]), sys.argv[2:]
+    if rel.startswith("/") or any(s in ("", ".", "..") or s.startswith(".") for s in rel.split("/")) or not LEVEL_C.match(rel) or rel in CONFIGS:
+        print("phone-launch: %s is not a program under ~/phone it starts" % sys.argv[1], file=sys.stderr)
+        return 2
+    stock = os.path.join(ROOT, rel)
+    if not os.path.isfile(stock):
+        print("phone-launch: no %s" % stock, file=sys.stderr)
+        return 2
+    python = is_python(stock, rel)
+    try:
+        files, why = ({}, "protected") if PROTECTED.match(rel) else wanted(rel, python)
+        if not python:
+            files = {p: v for p, v in (files or {}).items() if p == rel}
+    except Exception as e:
+        files, why = None, "launcher error: %s" % e
+    if not files:
+        if why and why != "protected":
+            log("stock %s: %s" % (rel, why))
+        exec_stock(rel, stock, python, args)
+
+    ids = sorted({i for _, (_, ii) in files.items() for i in ii})
+    key, bootf = files_key(files), boot_file(rel)
+    b = read_json(bootf, {})
+    fails = int(b.get("fails") or 0) if b.get("key") == key else 0
+    if fails >= FAILS:
+        fb = {"ids": ids, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "reason": "%s did not start with it" % rel,
+              "files": sorted(files), "path": rel}
+        write_json(bootf, {"key": key, "fails": 0, "path": rel, "fallback": fb})
+        log("stock %s: it did not start with %s %d times in a row" % (rel, ", ".join(ids), fails))
+        exec_stock(rel, stock, python, args)
+    write_json(bootf, {"key": key, "fails": fails + 1, "path": rel, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "ids": ids})
+    log("%s with patches from %s: %s" % (rel, ", ".join(ids), ", ".join(sorted(files))))
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+    parent = str(os.getpid())
+    pid = os.fork()
+    if pid == 0:
+        if os.environ.get("LISTEN_PID") == parent:
+            os.environ["LISTEN_PID"] = str(os.getpid())   # socket activation names the process that got the fds
+        if python:
+            run_python(stock, files, rel, args)
+            sys.exit(0)
+        run_script(stock, os.path.join(BUILT, rel), files[rel][0], args)
+
+    def mark(ok):
+        write_json(bootf, {"key": key, "fails": 0, "path": rel, "healthyAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "ids": ids})
+    return supervise(pid, mark)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

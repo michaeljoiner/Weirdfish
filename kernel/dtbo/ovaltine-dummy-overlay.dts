@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Minimal dtbo entry for the OnePlus 10T (ovaltine). The OPLUS ABL picks a
+ * dtbo overlay by oplus,project-id (and region) and resets the phone when
+ * none matches. These root properties are copied from entry 8 of the stock
+ * OxygenOS 12 dtbo (project 21842 = 0x5552, region 3, as the ABL log
+ * reports for this phone). No fragments, so applying it leaves the
+ * mainline DTB unchanged.
+ */
+/dts-v1/;
+/plugin/;
+
+/ {
+	qcom,pmic-id = <0x2f 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x41 0x41>;
+	qcom,pmic-id-size = <0x0a>;
+	model = "Qualcomm Technologies, Inc. Cape MTP, Ovaltine";
+	compatible = "qcom,cape-mtp", "qcom,cape", "qcom,mtp";
+	qcom,msm-id = <0x213 0x10000>, <0x21c 0x10000>, <0x212 0x10000>;
+	qcom,board-id = <0x10008 0x00>;
+	oplus,project-id = <0x5552>;
+	oplus,region-id = <0x03>;
+};

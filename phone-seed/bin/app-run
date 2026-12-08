@@ -1,0 +1,86 @@
+#!/bin/sh
+# app-run [--id NAME] -c 'shell command'    |    app-run [--id NAME] -- PROGRAM ARGS...
+#
+# Start an app in its own transient systemd scope under the user manager's app.slice:
+#   app-<NAME>-<PID>.scope   (NAME: --id, else the program's basename; PID: this process)
+# so phone-memd can measure, freeze and kill it per app. systemd-run --scope execs the
+# program in this very process, so the PID is unchanged and Hyprland's workspace rule for
+# `hypr exec` still finds the window. The command line is saved in
+# $XDG_RUNTIME_DIR/phone-apps/app-<NAME>-<PID>.cmd (line 1 the id, then the command) so a
+# killed app can be relaunched from the switcher.
+#
+# Never blocks a launch: if scopes do not work here (probe cached per boot), the program is
+# simply exec'd in the caller's cgroup. PHONE_NO_SCOPE=1 forces that.
+id=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --id) id=$2; shift 2 ;;
+    -c) mode=sh; shift; break ;;
+    --) mode=argv; shift; break ;;
+    *) mode=argv; break ;;
+  esac
+done
+[ $# -gt 0 ] || { echo "usage: app-run [--id NAME] -c 'cmd' | -- prog args" >&2; exit 2; }
+
+# Everything below avoids forks (no $(...), sed, tr or cut on the common path): each one cost a few ms on an A510,
+# about 40 ms of every native app launch before 2026-11-01 (kernel lane). The output is the same as before.
+sqv() {   # REPLY = $1 single-quoted for sh (' becomes '\'')
+  s=$1; REPLY=
+  while :; do
+    case $s in
+      *"'"*) REPLY="$REPLY${s%%\'*}'\\''"; s=${s#*\'} ;;
+      *) REPLY="'$REPLY$s'"; break ;;
+    esac
+  done
+}
+if [ "$mode" = sh ]; then
+  str=$1
+  first=${str%% *}
+else
+  str=
+  for a in "$@"; do sqv "$a"; str="$str $REPLY"; done
+  str=${str# }
+  first=$1
+fi
+name=${id:-${first##*/}}
+case $name in
+  *[!A-Za-z0-9_.:-]*) name=$(printf %s "$name" | tr -c 'A-Za-z0-9_.:-' '-') ;;   # rare: odd characters
+esac
+[ ${#name} -le 60 ] || name=$(printf %s "$name" | cut -c1-60)
+[ -n "$name" ] || name=app
+unit="app-$name-$$"
+
+run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+dir=$run/phone-apps
+[ -d "$dir" ] || mkdir -p "$dir" 2>/dev/null
+{ printf '%s\n%s\n' "$name" "$str" > "$dir/$unit.cmd"; } 2>/dev/null
+# Apps are the kernel OOM killer's first choice (the user manager runs at -900; raising is allowed).
+{ echo 300 > /proc/self/oom_score_adj; } 2>/dev/null
+
+plain() { if [ "$mode" = sh ]; then exec sh -c "$str"; else exec "$@"; fi; }
+
+[ "${PHONE_NO_SCOPE:-0}" = 1 ] && plain "$@"
+ok=; [ -r "$dir/.scope-ok" ] && read -r ok < "$dir/.scope-ok"
+if [ -z "$ok" ]; then
+  if systemd-run --user --scope --quiet --collect --slice=app.slice true >/dev/null 2>&1; then ok=1; else ok=0; fi
+  printf '%s\n' "$ok" > "$dir/.scope-ok" 2>/dev/null
+fi
+[ "$ok" = 1 ] || plain "$@"
+
+# No $VAR expansion by systemd-run: it expands the command line itself, and an unbraced $NAME takes the whole word, so
+# Player's manifest exec '$HOME/phone/bin/phone-player' became an empty `sh -c` and Player never opened from Home
+# (2026-11-27, systemd 262: "Invalid environment variable name evaluates to an empty string"). sh expands it instead.
+# Probed once (as .scope-ok is): a systemd without the option runs as before.
+nx=; [ -r "$dir/.scope-noexpand" ] && read -r nx < "$dir/.scope-noexpand"
+if [ -z "$nx" ]; then
+  if systemd-run --user --scope --quiet --collect --slice=app.slice --expand-environment=no true >/dev/null 2>&1; then nx=1; else nx=0; fi
+  printf '%s\n' "$nx" > "$dir/.scope-noexpand" 2>/dev/null
+fi
+xo=--quiet; [ "$nx" = 1 ] && xo=--expand-environment=no
+
+if [ "$mode" = sh ]; then
+  exec systemd-run --user --scope --quiet --collect --slice=app.slice --unit="$unit" "$xo" \
+    --description="$name" --property=MemoryAccounting=yes -- sh -c "$str"
+fi
+exec systemd-run --user --scope --quiet --collect --slice=app.slice --unit="$unit" "$xo" \
+  --description="$name" --property=MemoryAccounting=yes -- "$@"

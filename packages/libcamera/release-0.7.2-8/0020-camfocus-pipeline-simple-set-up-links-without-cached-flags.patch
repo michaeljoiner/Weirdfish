@@ -1,0 +1,60 @@
+From: camfocus lane <noreply@localhost>
+Subject: [PATCH] pipeline: simple: set up links without trusting the cached link flags
+
+PipeWire's libcamera monitor enumerates the media graph once and keeps it.
+The Camera app runs libcamera in a new process for every pipeline and
+leaves its links enabled (for example msm_csiphy1 -> msm_csid0 for the main
+camera). PipeWire's copy still says that link is disabled, so setupLinks()
+skips disabling it and enabling msm_csiphy4 -> msm_csid0 for the front
+camera fails with EBUSY (camss allows one enabled link per CSID sink):
+
+  Failed to setup link 'msm_csiphy4'[1] -> 'msm_csid0'[0]: Device or resource busy
+  pw.link: Format negotiation failed (-16)
+
+So browsers and GNOME Snapshot got no frames (issue #402, #162).
+Disable every other mutable link and enable the pipeline link without
+looking at the cache; the kernel returns at once for a link whose state
+does not change. Seen 2026-10-30 on the phone with pw.sh (camfocus lane).
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 0cb8ed9..78fb154 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -844,12 +844,20 @@ int SimpleCameraData::setupLinks()
+ 			if (e.supportsRouting && pad != e.sink && pad != e.source)
+ 				continue;
+ 
++			/*
++			 * The cached link flags date from when this process
++			 * enumerated the media graph. Another process (a
++			 * long-lived PipeWire next to short-lived camera apps)
++			 * may have changed the links since, so do not trust
++			 * them: disable every other mutable link. The kernel
++			 * returns at once for a link that already has the
++			 * requested state.
++			 */
+ 			for (MediaLink *link : pad->links()) {
+ 				if (link == sinkLink)
+ 					continue;
+ 
+-				if ((link->flags() & MEDIA_LNK_FL_ENABLED) &&
+-				    !(link->flags() & MEDIA_LNK_FL_IMMUTABLE)) {
++				if (!(link->flags() & MEDIA_LNK_FL_IMMUTABLE)) {
+ 					ret = link->setEnabled(false);
+ 					if (ret < 0)
+ 						return ret;
+@@ -857,11 +865,9 @@ int SimpleCameraData::setupLinks()
+ 			}
+ 		}
+ 
+-		if (!(sinkLink->flags() & MEDIA_LNK_FL_ENABLED)) {
+-			ret = sinkLink->setEnabled(true);
+-			if (ret < 0)
+-				return ret;
+-		}
++		ret = sinkLink->setEnabled(true);
++		if (ret < 0)
++			return ret;
+ 
+ 		sinkLink = e.sourceLink;
+ 	}

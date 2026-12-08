@@ -1,0 +1,66 @@
+From: gpu2 lane <draft>
+Subject: [PATCH] drm/msm/a6xx: A730 bring-up knobs for two CP settings kgsl applies (msm.a730_cp_quirks)
+
+drm/msm/a6xx: A730 bring-up knobs for two CP settings kgsl applies (msm.a730_cp_quirks)
+
+EXPERIMENT for the A730 IFPC investigation, not for upstream in this form.
+
+With IFPC enabled the CP faulted after waking from a collapse ("CP | opcode
+error | possible opcode=0x00000000", an IB read from a garbage address). Two
+settings differ from the downstream driver for the same GPU (gen7_0_x and
+gen7_4_0, same a730_sqe.fw):
+
+ * CP_ME_INIT mask bit 11. kgsl sets it unless the GPU has ADRENO_DMS ("By
+   default DMS is enabled from CP side, disable it if not supported"). The
+   A730 core has no DMS flag, so kgsl always sets it. This driver never does.
+   If the SQE firmware defaults to DMS, its save and restore around a
+   collapse would use state this driver never set up.
+ * CP_CHICKEN_DBG and CP_BV_CHICKEN_DBG = 1 (CP instruction cache prefetch off),
+   written for the same list of GPUs.
+
+Both are read at every GPU power-up, so a run can flip them without a reboot.
+If one of them cures the fault, the knob becomes an unconditional A730 setting.
+---
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -16,6 +16,16 @@
+ 
+ #define GPU_PAS_ID 13
+ 
++/*
++ * Bring-up knobs for the A730 IFPC investigation: two things the downstream driver does for gen7_0_x and
++ * gen7_4_0 that this driver does not, read at every GPU power-up so they can be flipped between runs.
++ *  bit 0: CP_ME_INIT bit 11, the CP's DMS support off (kgsl sets it unless the GPU has ADRENO_DMS)
++ *  bit 1: CP_CHICKEN_DBG and CP_BV_CHICKEN_DBG = 1, CP instruction cache prefetch off (kgsl, same GPUs)
++ */
++static unsigned int a730_cp_quirks;
++module_param_named(a730_cp_quirks, a730_cp_quirks, uint, 0644);
++MODULE_PARM_DESC(a730_cp_quirks, "A730 bring-up: bit0 CP_ME_INIT DMS off, bit1 CP icache prefetch off");
++
+ static u64 a6xx_gmu_get_timestamp(struct msm_gpu *gpu)
+ {
+ 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+@@ -955,6 +965,10 @@
+ 	/* Enable the register init list with the spinlock */
+ 	mask |= BIT(8);
+ 
++	/* No DMS here: tell the CP, as kgsl does for GPUs without it */
++	if (adreno_is_a730(adreno_gpu) && (READ_ONCE(a730_cp_quirks) & BIT(0)))
++		mask |= BIT(11);
++
+ 	OUT_RING(ring, mask);
+ 
+ 	/* Enable multiple hardware contexts */
+@@ -1419,6 +1433,12 @@
+ 		} else
+ 			gpu_write(gpu, REG_A6XX_CP_APRIV_CNTL,
+ 				  BIT(6) | BIT(5) | BIT(3) | BIT(2) | BIT(1));
++	}
++
++	if (adreno_is_a730(adreno_gpu) && (READ_ONCE(a730_cp_quirks) & BIT(1))) {
++		/* CP instruction cache prefetch brings nothing on A730, kgsl turns it off */
++		gpu_write(gpu, REG_A6XX_CP_CHICKEN_DBG, 0x1);
++		gpu_write(gpu, REG_A7XX_CP_BV_CHICKEN_DBG, 0x1);
+ 	}
+ 
+ 	if (adreno_is_a750(adreno_gpu)) {

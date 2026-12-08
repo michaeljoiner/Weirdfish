@@ -1,0 +1,177 @@
+From 58c372aba94513ec71c51e57d1686b92eb877c04 Mon Sep 17 00:00:00 2001
+From: isp lane <isp@ovaltine.local>
+Date: Sun, 18 Oct 2026 20:59:09 -0700
+Subject: [PATCH] pipeline: simple: Select the capture device by entity name
+
+On Qualcomm CAMSS the shortest path from a sensor ends in a raw dump (RDI)
+video node, next to the IFE pixel path output (msm_vfeN_video3, NV12 from
+the hardware ISP). Add a capture_entity regular expression to the simple
+pipeline's per driver configuration, and a LIBCAMERA_SIMPLE_CAPTURE
+environment variable for tests, that picks the first capture device whose
+entity name matches during the breadth first search. Without a match, or
+without a pattern, the shortest path is used as before.
+
+A pipeline that ends in a processed format has no Bayer pattern, so the
+capture format is only remapped for a sensor transform when it is raw, and
+the software ISP stride hint is only asked for raw captures.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 62 ++++++++++++++++++++----
+ 1 file changed, 53 insertions(+), 9 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index e26f438..53414e7 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -13,6 +13,7 @@
+ #include <memory>
+ #include <optional>
+ #include <queue>
++#include <regex>
+ #include <set>
+ #include <stdint.h>
+ #include <string.h>
+@@ -280,7 +281,8 @@ class SimpleCameraData : public Camera::Private
+ public:
+ 	SimpleCameraData(SimplePipelineHandler *pipe,
+ 			 unsigned int numStreams,
+-			 MediaEntity *sensor);
++			 MediaEntity *sensor,
++			 const std::string &capturePattern = {});
+ 
+ 	bool isValid() const { return sensor_ != nullptr; }
+ 	SimplePipelineHandler *pipe();
+@@ -468,7 +470,8 @@ private:
+ 
+ SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
+ 				   unsigned int numStreams,
+-				   MediaEntity *sensor)
++				   MediaEntity *sensor,
++				   const std::string &capturePattern)
+ 	: Camera::Private(pipe), streams_(numStreams), rawStream_(nullptr)
+ {
+ 	/*
+@@ -489,6 +492,18 @@ SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
+ 	MediaEntity *entity = nullptr;
+ 	MediaEntity *video = nullptr;
+ 	MediaPad *sinkPad;
++	MediaPad *videoSinkPad = nullptr;
++
++	/*
++	 * A capture pattern (configuration file or LIBCAMERA_SIMPLE_CAPTURE)
++	 * selects the capture device by entity name, for devices where the
++	 * shortest path is not the wanted one (for instance a hardware ISP
++	 * output next to raw dump outputs). Without a match the shortest path
++	 * is used.
++	 */
++	std::optional<std::regex> captureRegex;
++	if (!capturePattern.empty())
++		captureRegex = std::regex(capturePattern);
+ 
+ 	queue.push({ sensor, nullptr });
+ 
+@@ -496,12 +511,22 @@ SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
+ 		std::tie(entity, sinkPad) = queue.front();
+ 		queue.pop();
+ 
+-		/* Found the capture device. */
++		/* Found a capture device. */
+ 		if (entity->function() == MEDIA_ENT_F_IO_V4L) {
+ 			LOG(SimplePipeline, Debug)
+ 				<< "Found capture device " << entity->name();
+-			video = entity;
+-			break;
++			if (!captureRegex ||
++			    std::regex_search(entity->name(), *captureRegex)) {
++				video = entity;
++				videoSinkPad = sinkPad;
++				break;
++			}
++			if (!video) {
++				video = entity;
++				videoSinkPad = sinkPad;
++			}
++			visited.insert(entity);
++			continue;
+ 		}
+ 
+ 		visited.insert(entity);
+@@ -546,6 +571,9 @@ SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
+ 	if (!video)
+ 		return;
+ 
++	entity = video;
++	sinkPad = videoSinkPad;
++
+ 	/*
+ 	 * With the parents, we can follow back our way from the capture device
+ 	 * to the sensor. Store all the entities in the pipeline, from the
+@@ -1523,9 +1551,14 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	/* Configure the video node, taking into account any Bayer pattern change. */
++	/*
++	 * Configure the video node, taking into account any Bayer pattern
++	 * change. A pipeline that ends in a processed format (an ISP output,
++	 * NV12 for instance) has no Bayer pattern to follow.
++	 */
+ 	V4L2PixelFormat videoFormat;
+-	if (format.code == pipeConfig->code) {
++	bool rawCapture = BayerFormat::fromPixelFormat(pipeConfig->captureFormat).isValid();
++	if (format.code == pipeConfig->code || !rawCapture) {
+ 		videoFormat = video->toV4L2PixelFormat(pipeConfig->captureFormat);
+ 	} else {
+ 		/*
+@@ -1543,7 +1576,7 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	captureFormat.size = pipeConfig->captureSize;
+ 
+ 	uint32_t requested_bpl = 0;
+-	if (data->swIsp_)
++	if (data->swIsp_ && rawCapture)
+ 		requested_bpl = data->swIsp_->preferredInputStride(videoFormat.toPixelFormat(), pipeConfig->captureSize);
+ 	captureFormat.planes[0].bpl = requested_bpl;
+ 
+@@ -1891,6 +1924,7 @@ bool SimplePipelineHandler::matchDevice(std::shared_ptr<MediaDevice> media,
+ 	}
+ 
+ 	swIspEnabled_ = info.swIspEnabled;
++	std::string capturePattern;
+ 	const GlobalConfiguration &configuration = cameraManager()->_d()->configuration();
+ 	for (const ValueNode &entry :
+ 	     configuration.configuration()["pipelines"]["simple"]["supported_devices"]
+@@ -1898,6 +1932,7 @@ bool SimplePipelineHandler::matchDevice(std::shared_ptr<MediaDevice> media,
+ 		auto name = entry["driver"].get<std::string>();
+ 		if (name == info.driver) {
+ 			swIspEnabled_ = entry["software_isp"].get<bool>().value_or(swIspEnabled_);
++			capturePattern = entry["capture_entity"].get<std::string>().value_or("");
+ 			LOG(SimplePipeline, Debug)
+ 				<< "Configuration file overrides software ISP for "
+ 				<< info.driver << " to " << swIspEnabled_;
+@@ -1905,6 +1940,14 @@ bool SimplePipelineHandler::matchDevice(std::shared_ptr<MediaDevice> media,
+ 		}
+ 	}
+ 
++	const char *captureEnv = utils::secure_getenv("LIBCAMERA_SIMPLE_CAPTURE");
++	if (captureEnv)
++		capturePattern = captureEnv;
++	if (!capturePattern.empty())
++		LOG(SimplePipeline, Info)
++			<< "Capture device pattern for " << info.driver
++			<< ": " << capturePattern;
++
+ 	/* Locate the sensors. */
+ 	std::vector<MediaEntity *> sensors = locateSensors(media.get());
+ 	if (sensors.empty()) {
+@@ -1925,7 +1968,8 @@ bool SimplePipelineHandler::matchDevice(std::shared_ptr<MediaDevice> media,
+ 
+ 	for (MediaEntity *sensor : sensors) {
+ 		std::unique_ptr<SimpleCameraData> data =
+-			std::make_unique<SimpleCameraData>(this, numStreams, sensor);
++			std::make_unique<SimpleCameraData>(this, numStreams, sensor,
++							   capturePattern);
+ 		if (!data->isValid()) {
+ 			LOG(SimplePipeline, Error)
+ 				<< "No valid pipeline for sensor '"
+-- 
+2.50.1 (Apple Git-155)
+

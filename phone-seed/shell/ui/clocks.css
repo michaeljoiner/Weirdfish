@@ -1,0 +1,152 @@
+/* Lock screen clock styles (clocks.js, issue #849). Every rule starts with :is(#lock-clock, #aod-clock, .clk-preview)
+   so it outranks the plain #lock-clock and #aod-clock rules in style.css. The lock view sizes them big over the wallpaper; .aod is the
+   always-on view: dim grey, thin or outlined, so few pixels are lit (the page moves the block every minute).
+   Fonts: Geist and Geist Mono (theme/fonts.css) and the phone's URW fonts by their local names (gsfonts package);
+   the url() after local() is only for the Mac-side renders (the phone has them installed). */
+@font-face { font-family: "Clock Serif"; src: local("P052"), local("P052-Roman"), local("P052 Roman"), url("/theme/fonts/sys/P052-Roman.otf"); font-weight: 400; }
+@font-face { font-family: "Clock Serif"; src: local("P052 Bold"), local("P052-Bold"), url("/theme/fonts/sys/P052-Bold.otf"); font-weight: 700; }
+@font-face { font-family: "Clock Serif"; src: local("P052 Italic"), local("P052-Italic"), url("/theme/fonts/sys/P052-Italic.otf"); font-weight: 400; font-style: italic; }
+@font-face { font-family: "Clock Geometric"; src: local("URW Gothic Book"), local("URWGothic-Book"), url("/theme/fonts/sys/URWGothic-Book.otf"); font-weight: 400; }
+@font-face { font-family: "Clock Geometric"; src: local("URW Gothic Demi"), local("URWGothic-Demi"), url("/theme/fonts/sys/URWGothic-Demi.otf"); font-weight: 600; }
+@font-face { font-family: "Clock Narrow"; src: local("Nimbus Sans Narrow Bold"), local("NimbusSansNarrow-Bold"), url("/theme/fonts/sys/NimbusSansNarrow-Bold.otf"); font-weight: 700; }
+@font-face { font-family: "Clock Narrow"; src: local("Nimbus Sans Narrow Regular"), local("NimbusSansNarrow-Regular"), url("/theme/fonts/sys/NimbusSansNarrow-Regular.otf"); font-weight: 400; }
+
+/* #185 text size: the lock and AOD clocks keep their size above 100% text, as on iOS (at 200% every style left the screen) */
+:is(#lock-clock, #aod-clock) { --t: min(var(--text-scale, 1), 1); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk { display: flex; align-items: baseline; justify-content: center; line-height: 1; font-variant-numeric: tabular-nums;
+  font-family: "Geist", system-ui, sans-serif; font-size: calc(104px * var(--t) * var(--clk-scale, 1)); font-weight: 600; --clk-ls: -0.035em; letter-spacing: var(--clk-ls); white-space: nowrap; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk .c { margin: 0 -0.02em; }
+/* Centring (owner 2026-12-03, Hero: "still a little too far to the right"): letter-spacing also follows a line's last
+   digit, so with the negative spacing every style uses, the ink ran past the span's box by that much and a centred
+   clock sat right of centre (18 device px for Geometric in Hero at -0.06em). The span that ends a line gets the
+   spacing back as padding, so its box is its ink: the minutes, and in Stacked the hours too. Styles and layouts set
+   --clk-ls, never letter-spacing itself. */
+:is(#lock-clock, #aod-clock, .clk-preview).clk .m, :is(#lock-clock, #aod-clock, .clk-preview).clk-stacked .h { padding-right: calc(-1 * var(--clk-ls, 0em)); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-stacked { flex-direction: column; align-items: center; font-size: calc(150px * var(--t) * var(--clk-scale, 1)); font-weight: 400; --clk-ls: -0.03em; line-height: 0.84; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-stacked .c { display: none; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-classic { font-weight: 600; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-thin { font-size: calc(118px * var(--t) * var(--clk-scale, 1)); font-weight: 200; --clk-ls: -0.02em; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-bold { font-size: calc(116px * var(--t) * var(--clk-scale, 1)); font-weight: 800; --clk-ls: -0.055em; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-split { font-size: calc(112px * var(--t) * var(--clk-scale, 1)); --clk-ls: -0.04em; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-split .h { font-weight: 800; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-split .c { font-weight: 300; opacity: 0.6; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-split .m { font-weight: 200; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-condensed { font-family: "Clock Narrow", "Geist", sans-serif; font-size: calc(170px * var(--t) * var(--clk-scale, 1)); font-weight: 700; --clk-ls: -0.01em; line-height: 0.9; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-serif { font-family: "Clock Serif", Georgia, serif; font-size: calc(118px * var(--t) * var(--clk-scale, 1)); font-weight: 400; --clk-ls: -0.02em; font-variant-numeric: lining-nums tabular-nums; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-serif .c { margin: 0 0.02em; position: relative; top: -0.06em; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-geometric { font-family: "Clock Geometric", "Geist", sans-serif; font-size: calc(120px * var(--t) * var(--clk-scale, 1)); font-weight: 600; --clk-ls: -0.03em; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-mono { font-family: "Geist Mono", ui-monospace, monospace; font-size: calc(92px * var(--t) * var(--clk-scale, 1)); font-weight: 300; --clk-ls: -0.04em; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-outline { font-size: calc(124px * var(--t) * var(--clk-scale, 1)); font-weight: 800; --clk-ls: -0.04em; color: transparent !important;
+  -webkit-text-stroke: calc(2.4px * var(--u)) var(--on-wall, #fff); text-shadow: none !important; }
+
+/* Analog: a dial of 12 ticks and two hands, all boxes rotated about the centre (no SVG). */
+:is(#lock-clock, #aod-clock, .clk-preview).clk-analog { font-size: calc(16px * var(--t) * var(--clk-scale, 1)); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-analog .dial { position: relative; width: calc(220px * var(--u)); height: calc(220px * var(--u)); zoom: var(--clk-scale, 1); border-radius: 50%;
+  background: rgba(255,255,255,0.10); box-shadow: inset 0 0 0 calc(1.5px * var(--u)) rgba(255,255,255,0.35); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-analog .tick { position: absolute; left: calc(50% - 1.5px * var(--u)); top: calc(10px * var(--u)); width: calc(3px * var(--u)); height: calc(10px * var(--u));
+  border-radius: 2px; background: currentColor; opacity: 0.55; transform-origin: 50% calc(100px * var(--u)); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-analog .tick.q { height: calc(18px * var(--u)); opacity: 1; width: calc(4px * var(--u)); left: calc(50% - 2px * var(--u)); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-analog .hand { position: absolute; left: 50%; bottom: 50%; transform-origin: 50% 100%; border-radius: calc(4px * var(--u)); background: currentColor; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-analog .hr { width: calc(9px * var(--u)); height: calc(58px * var(--u)); margin-left: calc(-4.5px * var(--u)); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-analog .mn { width: calc(6px * var(--u)); height: calc(88px * var(--u)); margin-left: calc(-3px * var(--u)); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-analog .hub { position: absolute; left: 50%; top: 50%; width: calc(14px * var(--u)); height: calc(14px * var(--u)); margin: calc(-7px * var(--u)) 0 0 calc(-7px * var(--u));
+  border-radius: 50%; background: currentColor; }
+
+/* Heavier where the wallpaper is busy (lockglass.js applyFit sets .fit-heavy on the lock only): a hairline stroke
+   over a pattern loses its edge even at the right contrast, so the thin styles step up a weight or two there. */
+html.locker #lock #lock-clock.fit-heavy.clk-stacked { font-weight: 520; }
+html.locker #lock #lock-clock.fit-heavy.clk-classic { font-weight: 700; }
+html.locker #lock #lock-clock.fit-heavy.clk-thin { font-weight: 380; }
+html.locker #lock #lock-clock.fit-heavy.clk-mono { font-weight: 480; }
+html.locker #lock #lock-clock.fit-heavy.clk-split .m { font-weight: 380; }
+html.locker #lock #lock-clock.fit-heavy.clk-split .c { opacity: 0.85; }
+html.locker #lock #lock-clock.fit-heavy.clk-serif { font-weight: 700; }
+html.locker #lock #lock-clock.fit-heavy.clk-outline { -webkit-text-stroke-width: calc(3.6px * var(--u)); }
+html.locker #lock #lock-clock.fit-heavy.clk-analog .hr { width: calc(11px * var(--u)); margin-left: calc(-5.5px * var(--u)); }
+html.locker #lock #lock-clock.fit-heavy.clk-analog .mn { width: calc(8px * var(--u)); margin-left: calc(-4px * var(--u)); }
+html.locker #lock #lock-clock.fit-heavy.clk-analog .tick { opacity: 0.85; }
+html.locker #lock :is(#lock-weather, #lock-hint).fit-heavy { font-weight: 560; }
+html.locker #lock #lock-date.fit-heavy { font-weight: 680; }
+
+/* ---- always-on view: dim, thin, outlined; the same shapes, far fewer lit pixels ---- */
+:is(#lock-clock, #aod-clock, .clk-preview).clk.aod { color: #6a6a6a; font-size: calc(96px * var(--t) * var(--clk-scale, 1)); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-stacked.aod { font-size: calc(132px * var(--t) * var(--clk-scale, 1)); font-weight: 200; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-classic.aod, :is(#lock-clock, #aod-clock, .clk-preview).clk-thin.aod, :is(#lock-clock, #aod-clock, .clk-preview).clk-mono.aod { font-weight: 150; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-mono.aod { font-size: calc(84px * var(--t) * var(--clk-scale, 1)); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-bold.aod, :is(#lock-clock, #aod-clock, .clk-preview).clk-outline.aod, :is(#lock-clock, #aod-clock, .clk-preview).clk-geometric.aod { color: transparent; -webkit-text-stroke: calc(1.4px * var(--u)) #707070; font-size: calc(108px * var(--t) * var(--clk-scale, 1)); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-split.aod .h { font-weight: 300; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-split.aod .m { font-weight: 100; }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-condensed.aod { font-weight: 400; font-size: calc(150px * var(--t) * var(--clk-scale, 1)); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-serif.aod { font-size: calc(108px * var(--t) * var(--clk-scale, 1)); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-analog.aod .dial { background: none; box-shadow: none; width: calc(190px * var(--u)); height: calc(190px * var(--u)); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-analog.aod .tick { opacity: 0; transform-origin: 50% calc(85px * var(--u)); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-analog.aod .tick.q { opacity: 1; height: calc(10px * var(--u)); width: calc(2px * var(--u)); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-analog.aod .hr { width: calc(3px * var(--u)); height: calc(50px * var(--u)); margin-left: calc(-1.5px * var(--u)); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-analog.aod .mn { width: calc(2px * var(--u)); height: calc(76px * var(--u)); margin-left: calc(-1px * var(--u)); }
+:is(#lock-clock, #aod-clock, .clk-preview).clk-analog.aod .hub { width: calc(6px * var(--u)); height: calc(6px * var(--u)); margin: calc(-3px * var(--u)) 0 0 calc(-3px * var(--u)); }
+
+/* Settings > Security > Lock screen > Clock style (settings.js clockPicker): each style small, lock and always-on. */
+.clk-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(10px * var(--u)); }
+.clk-tile { display: flex; flex-direction: column; gap: calc(4px * var(--u)); padding: calc(8px * var(--u)); border: 0; border-radius: calc(16px * var(--u));
+  background: var(--surface-2); color: var(--text); font: inherit; text-align: left; }
+.clk-tile.on { box-shadow: inset 0 0 0 calc(2px * var(--u)) var(--accent, #0a84ff); }
+/* Only the tile's own name and note (child combinator): ".clk-tile span" also hit the clock's digit spans inside the
+   previews and drew them at 12 px before the 0.34 scale, so every preview was a 5 px smudge (settingspolish 2026-11-17). */
+.clk-tile > b { font-size: calc(15px * var(--t) * var(--clk-scale, 1)); font-weight: 600; }
+.clk-tile > span { font-size: calc(12px * var(--t) * var(--clk-scale, 1)); color: var(--text-dim-2); }
+.clk-views { display: grid; grid-template-columns: 1fr 1fr; gap: calc(4px * var(--u)); }
+.clk-prev { height: calc(86px * var(--u)); border-radius: calc(10px * var(--u)); overflow: hidden; display: grid; place-items: center;
+  background: linear-gradient(160deg, #2d4a3c, #14261d); color: #fff; }
+.clk-prev.aod-prev { background: #000; }
+/* Centred on the view's middle whatever its unscaled width: a grid-centred clock wider than the view slid right and
+   was cut (the scale shrinks the drawing, not the box). */
+.clk-prev { position: relative; }
+.clk-prev .clk-preview { position: absolute; left: 50%; top: 50%; translate: -50% -50%; transform: scale(0.34); transform-origin: center; }
+.clk-prev .clk-preview.clk-stacked { transform: scale(0.24); }
+.clk-prev .clk-preview.clk-analog { transform: scale(0.36); }
+.clk-prev .clk-preview.clk-condensed { transform: scale(0.22); }
+
+/* Settings > Security > Lock screen > Clock layout (settings.js layoutPicker, freeStage): a small phone per layout, the
+   date, clock and two cards as bars where the layout puts them; the Free stage drags a real clock preview. */
+.lay-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: calc(8px * var(--u)); }
+.lay-tile { display: flex; flex-direction: column; gap: calc(3px * var(--u)); padding: calc(6px * var(--u)); border: 0; border-radius: calc(14px * var(--u));
+  background: var(--surface-2); color: var(--text); font: inherit; text-align: left; min-height: 44px; }
+.lay-tile.on { box-shadow: inset 0 0 0 calc(2px * var(--u)) var(--accent, #0a84ff); }
+.lay-tile b { font-size: calc(14px * var(--t)); font-weight: 600; }
+.lay-tile span { font-size: calc(11px * var(--t)); color: var(--text-dim-2); line-height: 1.25; }
+.lay-phone { position: relative; aspect-ratio: 1080 / 2412; border-radius: calc(10px * var(--u)); overflow: hidden;
+  background: linear-gradient(160deg, #2d4a3c, #14261d) center / cover no-repeat; }
+.lay-phone i { position: absolute; display: block; border-radius: 3px; background: #fff; }
+.lay-phone .lay-date { left: 30%; width: 40%; top: 9%; height: 2%; opacity: 0.85; }
+.lay-phone .lay-clock { left: 22%; width: 56%; top: 12.5%; height: 8%; box-shadow: 0 0 6px rgba(0,0,0,.35); }
+.lay-phone .lay-card { left: 6%; width: 88%; height: 7%; background: rgba(255,255,255,0.55); border-radius: 4px; }
+.lay-phone .lay-card { top: 26%; }
+.lay-phone .lay-card + .lay-card { top: 34.5%; }
+.lay-low .lay-date { top: 66%; } .lay-low .lay-clock { top: 69.5%; } .lay-low .lay-card { top: 14%; } .lay-low .lay-card + .lay-card { top: 22.5%; }
+.lay-left .lay-date { left: 9%; width: 34%; top: 8%; } .lay-left .lay-clock { left: 9%; width: 38%; top: 11%; height: 5.5%; }
+.lay-left .lay-card { top: 20%; } .lay-left .lay-card + .lay-card { top: 28.5%; }
+:is(.lay-hero, .lay-depth) .lay-date { top: 6%; } :is(.lay-hero, .lay-depth) .lay-clock { left: 5%; width: 90%; top: 9%; height: 17%; }
+:is(.lay-hero, .lay-depth) .lay-card { top: 31%; } :is(.lay-hero, .lay-depth) .lay-card + .lay-card { top: 39.5%; }
+.lay-depth::after { content: ""; position: absolute; left: 40%; top: 15%; width: 34%; height: 22%; border-radius: 50% 45% 40% 50%; background: #e2702e; }
+.lay-side .lay-date { left: 9%; width: 30%; top: 8%; } .lay-side .lay-clock { left: 9%; width: 30%; top: 11%; height: 20%; }
+.lay-side .lay-card { top: 35%; } .lay-side .lay-card + .lay-card { top: 43.5%; }
+.lay-status .lay-clock { left: 9%; width: 18%; top: 7%; height: 2.5%; } .lay-status .lay-date { left: 9%; width: 62%; top: 10.5%; height: 6%; opacity: 1; }
+.lay-status .lay-card { top: 20%; } .lay-status .lay-card + .lay-card { top: 28.5%; }
+.lay-dynamic .lay-date { left: 9%; width: 30%; top: 7%; } .lay-dynamic .lay-clock { left: 9%; width: 34%; top: 9.5%; height: 4.5%; }
+.lay-dynamic .lay-card { top: 17%; } .lay-dynamic .lay-card + .lay-card { top: 25.5%; }
+.lay-dynamic::after { content: "shrinks"; position: absolute; right: 6%; top: 9.5%; font-size: calc(9px * var(--t)); color: #fff; opacity: .8; }
+.lay-compact .lay-clock { left: 9%; width: 20%; top: 7%; height: 3%; } .lay-compact .lay-date { left: 32%; width: 40%; top: 7.5%; height: 2.2%; }
+.lay-compact .lay-card { top: 14%; } .lay-compact .lay-card + .lay-card { top: 22.5%; }
+.lay-free .lay-date { left: 46%; width: 34%; top: 40%; } .lay-free .lay-clock { left: 44%; width: 38%; top: 43%; height: 6%; }
+.lay-free .lay-card { top: 14%; } .lay-free .lay-card + .lay-card { top: 22.5%; }
+.lay-stage { position: relative; width: min(100%, calc(260px * var(--u))); margin: 0 auto; aspect-ratio: 1080 / 2412; border-radius: calc(22px * var(--u)); overflow: hidden;
+  background: linear-gradient(160deg, #2d4a3c, #14261d) center / cover no-repeat; touch-action: none; }
+.lay-fp { position: absolute; left: 50%; top: calc(2182 / 2412 * 100%); width: calc(171 / 1080 * 100%); aspect-ratio: 1; transform: translate(-50%, -50%);
+  border-radius: 50%; border: 2px dashed rgba(255,255,255,0.7); }
+.lay-chip { position: absolute; transform: translate(-50%, 0); display: flex; flex-direction: column; align-items: center; padding: calc(6px * var(--u)) calc(10px * var(--u));
+  border-radius: calc(14px * var(--u)); color: #fff; cursor: grab; touch-action: none; background: rgba(0,0,0,0.18); outline: 1px dashed rgba(255,255,255,0.6);
+  min-width: 44px; min-height: 44px; }
+.lay-chip.drag { background: rgba(0,0,0,0.32); outline-style: solid; }
+.lay-chip-date { font-style: normal; font-size: calc(9px * var(--t)); font-weight: 600; }
+.lay-chip .clk-preview { --clk-scale: 0.3; --t: 1; }
+.lay-help { font-size: calc(13px * var(--t)); color: var(--text-dim-2); text-align: center; margin: calc(8px * var(--u)) 0; }

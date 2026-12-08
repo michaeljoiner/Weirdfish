@@ -1,0 +1,50 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# session-start: run once by hypr/hyprland.lua at hyprland.start (after a boot and after a compositor restart).
+# With a lock screen passcode the session starts locked, and the lock comes first (passcode threat model T11,
+# docs/SECURITY.md 2026-11-04): the flag file, then phone-locker, then a wait (up to 8 s) for the locker's ready file
+# ("session locked"), and only then phone-server, the home window and the rest. Before, all of them started in the
+# same command, so the home window and the nav pill could be on screen and take touches before the lock was held.
+# Nothing that draws starts before a session lock is held, however long that takes (#176, 2026-11-15). Until then a
+# locker that had not locked in 8 s let the rest start anyway: after the 23:34 hard reset of 2026-11-14 the boot was so
+# short of CPU that neither phone-locker nor the fallback locked for almost 4 minutes, and the home screen ran unlocked
+# all that time. Now phone-locker starts first, the root-owned fallback joins at 8 s, and both are started again every
+# 30 s (a no-op while they run) until one holds the lock. If neither ever can, the screen stays black and locked: the
+# phone is reached over SSH (docs/TROUBLESHOOTING.md), never through an unlocked home screen.
+R=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+dbus-update-activation-environment --systemd --all
+# The pointer starts hidden (cursor.invisible in hypr/hyprland.lua); this shows it only while a mouse or touchpad is
+# plugged in (#358, docs/BOOT.md "Cursor"). Log: journalctl --user -t cursor-mouse.
+systemd-cat -t cursor-mouse "$(dirname "$0")/cursor-mouse" </dev/null &
+if [ -e /var/lib/phone-lock/pin-set ]; then
+  : > "$R/phone-locked"
+  rm -f "$R/phone-locker-ready"
+  # phone-server first (it draws nothing): it makes the per-boot API token, which the lock page needs to send the
+  # passcode at all (2026-11-04: started after the locker, every unlock got 401 until the locker restarted).
+  # Wall time, not loop counts: a pass of `sleep 0.1` costs far more than 0.1 s on a starved boot (bin/aod saw a 1.5 s
+  # count take 4.2 s), and these waits are exactly for starved boots.
+  ms() { d=$(date +%s%N); case $d in *N) echo $(( $(date +%s) * 1000 ));; *) echo $(( d / 1000000 ));; esac; }
+  systemctl --user restart --no-block phone-server
+  t0=$(ms); while [ ! -s "$R/phone-api-token" ] && [ $(( $(ms) - t0 )) -lt 5000 ]; do sleep 0.1; done
+  t0=$(ms)
+  systemctl --user start --no-block phone-locker
+  while [ ! -e "$R/phone-locker-ready" ] && [ $(( $(ms) - t0 )) -lt 8000 ]; do sleep 0.1; done
+  if [ ! -e "$R/phone-locker-ready" ]; then
+    # phone-locker cannot lock (issue #935), or not yet: the root-owned plain fallback takes the session lock first
+    # (phone-locker takes it over from the fallback once it is up).
+    echo "session-start: no lock after 8 s, starting the fallback locker; nothing else starts until one locks"
+    systemctl --user start --no-block phone-locker-fallback
+    next=30000
+    while [ ! -e "$R/phone-locker-ready" ]; do
+      sleep 0.1
+      if [ $(( $(ms) - t0 )) -ge "$next" ]; then
+        echo "session-start: still no session lock after $((next / 1000)) s: starting both lockers again"
+        systemctl --user start --no-block phone-locker phone-locker-fallback
+        next=$((next + 30000))
+      fi
+    done
+  fi
+  echo "session-start: locked after $(( $(ms) - t0 )) ms"
+fi
+if [ -e /var/lib/phone-lock/pin-set ]; then exec systemctl --user restart phone-shell phone-rotate phone-autobright phone-memd; fi
+exec systemctl --user restart phone-server phone-shell phone-rotate phone-autobright phone-memd

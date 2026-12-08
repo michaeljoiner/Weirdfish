@@ -1,0 +1,42 @@
+/* Documents (board #352). Theme variables only (docs/THEMES.md): the owner's theme, accent and text size change at
+   runtime. Glyphs are raster masks in currentColor (ic/*.png, make-icons.py), never SVG. */
+.g { display: block; width: 24px; height: 24px; background: currentColor; -webkit-mask: var(--m) center / contain no-repeat;
+  mask: var(--m) center / contain no-repeat; flex: none; }
+.g-big { width: 72px; height: 72px; color: var(--text-dim); margin: 0 auto 6px; }
+#home { padding: 0 var(--pk-gutter) calc(var(--pk-gutter) * 2); }
+.pk-skel-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.pk-skel-list .pk-skel { height: var(--pk-list-row); }
+
+/* list rows: a page thumbnail, the name, folder and date, the page reached */
+.doc-row { text-align: left; }
+.doc-th { width: 40px; height: 52px; flex: none; border-radius: 4px; background: var(--pk-raised); overflow: hidden;
+  display: grid; place-items: center; color: var(--text-dim); border: 1px solid var(--pk-hair); }
+.doc-th img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.doc-th .g { width: 20px; height: 20px; }
+.doc-row .pk-label { -webkit-line-clamp: 2; }
+.doc-at { color: var(--accent); }
+
+/* the reader: pages on a dim backdrop, the bar on top, the page number at the bottom */
+.rd { background: var(--pk-raised); }
+.rd .pk-header { background: var(--bg); border-bottom: 1px solid var(--pk-hair); padding-bottom: 0; }
+.rd .pk-nav { gap: 2px; }
+.rd .pk-nav-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center;
+  font-weight: 600; font-size: var(--pk-t-nav); opacity: 1; }
+.rd-scroll { position: relative; flex: 1; overflow: auto; touch-action: pan-x pan-y; overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch; }
+.rd-in { position: relative; margin: 0 auto; padding: 10px 0 80px; transform-origin: 0 0; }
+.pg { position: relative; margin: 0 auto 10px; background: var(--doc-paper, #fff); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18); width: calc(100% - 16px); }
+.pg img { width: 100%; height: 100%; display: block; }
+.pg.hit { outline: 3px solid var(--accent); outline-offset: 2px; }
+.rd-num { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); min-height: var(--pk-row);
+  padding: 0 16px; border-radius: 22px; display: flex; align-items: center; z-index: 3;
+  font-size: var(--pk-t-foot); font-variant-numeric: tabular-nums; color: var(--text); background: var(--bg);
+  border: 1px solid var(--pk-hair); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.16); transition: opacity var(--pk-fast); }
+.rd.bare .rd-num { opacity: 0; pointer-events: none; }
+.rd-msg { padding: 40px var(--pk-gutter); text-align: center; color: var(--text-dim); font-size: var(--pk-t-sub); }
+
+/* search inside a PDF: results as rows with the match in bold */
+.hit-row .pk-detail { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.hit-row b { color: var(--text); font-weight: 600; }
+.hits-note { color: var(--text-dim); font-size: var(--pk-t-foot); margin: 6px 4px 10px; }
+.hits-list { max-height: 55vh; overflow: auto; }

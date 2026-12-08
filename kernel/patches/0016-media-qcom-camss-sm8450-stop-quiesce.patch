@@ -1,0 +1,209 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Subject: [PATCH DEBUG 2/2] media: qcom: camss: sm8450 quiesce CSID and VFE before stream off completes
+
+Candidate fix for the SoC hang after stream off. Applies on top of
+0100-media-qcom-camss-sm8450-stop-debug.patch. Only touches SM8450 (CAMSS_8450).
+
+ - bit 0 of qcom_camss.stop_fix: halt the CSID RDI at a frame boundary, wait
+   stop_drain_ms (100) for the frame in flight, then turn off the VFE write
+   master, then disable the CSID RDI. Mainline never touches the CSID at stream
+   off (csid_set_stream only programs it while need_vc_update is set), so the
+   RDI keeps running into a write master that is disabled mid-frame.
+ - bit 1: non-relaxed VFE read after the write master write, plus a 2 ms settle.
+ - bit 2 (off by default): in csid power off, put the VFE (CAMNOC clock, IFE
+   clocks, IFE GDSC) before the CSID clocks, which carry GCC_CAMERA_HF/SF_AXI.
+
+stop_fix defaults to 3. Set it to 0 at runtime to get the old behaviour back.
+---
+diff --git a/drivers/media/platform/qcom/camss/camss-csid-680.c b/drivers/media/platform/qcom/camss/camss-csid-680.c
+index 345a67c..baba20a 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid-680.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-680.c
+@@ -312,6 +312,23 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
+ 	}
+ }
+ 
++/* Halt the RDI at the next frame boundary, the RDI stays configured */
++void csid_680_halt_rdi(struct csid_device *csid, u8 rdi)
++{
++	writel(CSID_RDI_CTRL_HALT_CMD_HALT_AT_FRAME_BOUNDARY,
++	       csid->base + CSID_RDI_CTRL(rdi));
++	/* read back so the halt has reached the block before we sleep */
++	(void)readl(csid->base + CSID_RDI_CTRL(rdi));
++}
++
++void csid_680_disable_rdi(struct csid_device *csid, u8 rdi)
++{
++	u32 val = readl(csid->base + CSID_RDI_CFG0(rdi));
++
++	writel(val & ~RDI_CFG0_ENABLE, csid->base + CSID_RDI_CFG0(rdi));
++	(void)readl(csid->base + CSID_RDI_CFG0(rdi));
++}
++
+ /*
+  * csid_reset - Trigger reset on CSID module and wait to complete
+  * @csid: CSID device
+diff --git a/drivers/media/platform/qcom/camss/camss-csid.c b/drivers/media/platform/qcom/camss/camss-csid.c
+index e40cec1..05d95c6 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid.c
++++ b/drivers/media/platform/qcom/camss/camss-csid.c
+@@ -743,6 +743,11 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
+ 		}
+ 		camss_dbg_step(0x4001, "csid%d power off: before disable_irq", csid->id);
+ 		disable_irq(csid->irq);
++		if (camss_stop_fix & BIT(2)) {
++			/* data path order: IFE and CAMNOC go down before the GCC AXI branches */
++			camss_dbg_step(0x4007, "csid%d early parent (vfe) put", csid->id);
++			csid->res->parent_dev_ops->put(camss, csid->id);
++		}
+ 		if (camss_skip_csid_clk_off) {
+ 			camss_dbg_step(0x4002, "SKIP csid%d clock disable", csid->id);
+ 		} else {
+@@ -753,8 +758,10 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
+ 		regulator_bulk_disable(csid->num_supplies,
+ 				       csid->supplies);
+ 		pm_runtime_put_sync(dev);
+-		camss_dbg_step(0x4005, "csid%d before parent (vfe) put", csid->id);
+-		csid->res->parent_dev_ops->put(camss, csid->id);
++		if (!(camss_stop_fix & BIT(2))) {
++			camss_dbg_step(0x4005, "csid%d before parent (vfe) put", csid->id);
++			csid->res->parent_dev_ops->put(camss, csid->id);
++		}
+ 		camss_dbg_step(0x4006, "csid%d power off done", csid->id);
+ 	}
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss-csid.h b/drivers/media/platform/qcom/camss/camss-csid.h
+index 5296b10..045793c 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid.h
++++ b/drivers/media/platform/qcom/camss/camss-csid.h
+@@ -248,4 +248,8 @@ u32 csid_hw_version(struct csid_device *csid);
+ u32 csid_src_pad_code(struct csid_device *csid, u32 sink_code,
+ 		      unsigned int match_format_idx, u32 match_code);
+ 
++/* CSID 680 RDI stop helpers used by the VFE stop path (SM8450 stop fix) */
++void csid_680_halt_rdi(struct csid_device *csid, u8 rdi);
++void csid_680_disable_rdi(struct csid_device *csid, u8 rdi);
++
+ #endif /* QC_MSM_CAMSS_CSID_H */
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index 16ee2ff..83356c6 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -8,6 +8,7 @@
+  * Copyright (C) 2015-2018 Linaro Ltd.
+  */
+ #include <linux/clk.h>
++#include <linux/delay.h>
+ #include <linux/completion.h>
+ #include <linux/interrupt.h>
+ #include <linux/iommu.h>
+@@ -22,6 +23,7 @@
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-subdev.h>
+ 
++#include "camss-csid.h"
+ #include "camss-vfe.h"
+ #include "camss.h"
+ 
+@@ -809,13 +811,34 @@ int vfe_put_output(struct vfe_line *line)
+ 	return 0;
+ }
+ 
++/* CSID that feeds this VFE, only for the SM8450 stop fix, else NULL */
++static struct csid_device *vfe_stop_fix_csid(struct vfe_device *vfe)
++{
++	struct camss *camss = vfe->camss;
++
++	if (camss->res->version != CAMSS_8450 || vfe->id >= camss->res->csid_num)
++		return NULL;
++
++	return &camss->csid[vfe->id];
++}
++
+ static int vfe_disable_output(struct vfe_line *line)
+ {
+ 	struct vfe_device *vfe = to_vfe(line);
+ 	struct vfe_output *output = &line->output;
+ 	unsigned long flags;
++	struct csid_device *csid = vfe_stop_fix_csid(vfe);
+ 	unsigned int i;
+ 
++	if (csid && (camss_stop_fix & BIT(0))) {
++		/* stop the source first and let the frame in flight land */
++		camss_dbg_step(0x2100, "csid%d rdi%u halt at frame boundary", csid->id,
++			       line->id);
++		csid_680_halt_rdi(csid, line->id);
++		msleep(min(camss_stop_drain_ms, 1000u));
++		camss_dbg_step(0x2101, "drain wait done");
++	}
++
+ 	spin_lock_irqsave(&vfe->output_lock, flags);
+ 	for (i = 0; i < output->wm_num; i++) {
+ 		if (camss_skip_vfe_wm_stop) {
+@@ -830,6 +853,19 @@ static int vfe_disable_output(struct vfe_line *line)
+ 	output->gen2.active_num = 0;
+ 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+ 
++	if (csid && (camss_stop_fix & BIT(1))) {
++		u32 ver = readl(vfe->base + VFE_HW_VERSION);
++
++		usleep_range(2000, 3000);
++		camss_dbg_step(0x2102, "vfe%d answers after wm stop, hw version 0x%x",
++			       vfe->id, ver);
++	}
++
++	if (csid && (camss_stop_fix & BIT(0))) {
++		csid_680_disable_rdi(csid, line->id);
++		camss_dbg_step(0x2103, "csid%d rdi%u disabled", csid->id, line->id);
++	}
++
+ 	return vfe_reset(vfe);
+ }
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index 5d2b414..7f0e266 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -5719,6 +5719,18 @@ bool camss_skip_csid_clk_off;
+ bool camss_skip_vfe_clk_off;
+ bool camss_skip_vfe_gdsc_off;
+ bool camss_skip_csiphy_poweroff;
++/*
++ * SM8450 stop sequencing fix, bit mask:
++ *  bit 0: halt the CSID RDI at a frame boundary and let the frame drain before
++ *         the VFE write master is turned off; disable the CSID RDI afterwards
++ *  bit 1: read the VFE back after the write master is off (flushes the bus
++ *         write and proves the block still answers) and settle 2 ms
++ *  bit 2: in csid power off, drop the VFE (clocks, GDSC) before the CSID
++ *         clocks, which include the GCC camera HF/SF AXI branches
++ * 0 restores the old behaviour.
++ */
++unsigned int camss_stop_fix = 0x4;
++unsigned int camss_stop_drain_ms = 100;
+ 
+ static void __iomem *camss_dbg_step_map;
+ 
+@@ -5773,6 +5785,10 @@ module_param_named(skip_vfe_clk_off, camss_skip_vfe_clk_off, bool, 0644);
+ MODULE_PARM_DESC(skip_vfe_clk_off, "Skip the VFE clock disable in vfe_put (leaks clock refs)");
+ module_param_named(skip_vfe_gdsc_off, camss_skip_vfe_gdsc_off, bool, 0644);
+ MODULE_PARM_DESC(skip_vfe_gdsc_off, "Skip releasing the IFE GDSC device link in vfe_put (leaks the link)");
++module_param_named(stop_fix, camss_stop_fix, uint, 0644);
++MODULE_PARM_DESC(stop_fix, "SM8450 stop fix bit mask: 1 csid halt+drain, 2 vfe flush+settle, 4 vfe put before csid clocks (default 4)");
++module_param_named(stop_drain_ms, camss_stop_drain_ms, uint, 0644);
++MODULE_PARM_DESC(stop_drain_ms, "Frame drain wait after the CSID halt, ms (default 100, capped at 1000)");
+ module_param_named(skip_csiphy_poweroff, camss_skip_csiphy_poweroff, bool, 0644);
+ MODULE_PARM_DESC(skip_csiphy_poweroff, "Skip all of csiphy_set_power(0) (leaks power)");
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss.h b/drivers/media/platform/qcom/camss/camss.h
+index 5743a02..dea722a 100644
+--- a/drivers/media/platform/qcom/camss/camss.h
++++ b/drivers/media/platform/qcom/camss/camss.h
+@@ -196,6 +196,8 @@ extern bool camss_skip_csid_clk_off;
+ extern bool camss_skip_vfe_clk_off;
+ extern bool camss_skip_vfe_gdsc_off;
+ extern bool camss_skip_csiphy_poweroff;
++extern unsigned int camss_stop_fix;
++extern unsigned int camss_stop_drain_ms;
+ 
+ __printf(2, 3)
+ void camss_dbg_step(unsigned int step, const char *fmt, ...);

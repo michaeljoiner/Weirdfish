@@ -1,0 +1,8 @@
+node_modules/
+*.log
+# Generated from theme/themes/<id>.css on every theme change (shell/appearance.mjs).
+theme/theme.css
+# Python byte code, written at run time: never tracked (a tracked .pyc makes ~/phone look changed and stops
+# Settings > Software update > Shell, which installs nothing over local changes; kernel lane 2026-11-03).
+__pycache__/
+*.pyc

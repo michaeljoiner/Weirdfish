@@ -1,0 +1,92 @@
+From: kernel lane <draft>
+Subject: [PATCH] drm/msm/a6xx: restore CP_AHB_CNTL and CP_LPAC_PROTECT_CNTL after IFPC on A730
+
+drm/msm/a6xx: restore CP_AHB_CNTL and CP_LPAC_PROTECT_CNTL after IFPC on A730
+
+The A730 IFPC restore list (patch 0068) is missing two registers that the
+downstream kgsl driver restores for the whole gen7_0_x family (gen7_0_0,
+gen7_0_1, gen7_4_0; adreno_gen7.c gen7_0_0_ifpc_pwrup_reglist):
+
+ - CP_AHB_CNTL (0x98d). hw_init() writes 0x1 here ("AHB default slave
+   response ERROR"). Without a restore entry the register comes back at its
+   reset value after every collapse, so after the first IFPC exit the CP no
+   longer runs with the setting hw_init() chose.
+ - CP_LPAC_PROTECT_CNTL (0xb09). Not written by this driver (no LPAC), but
+   kgsl restores it whether or not LPAC is enabled. Added for parity; the
+   value saved is whatever hw_init() left there. Defined in a6xx.xml for A7XX.
+
+Comparison of the rest (kgsl gen7_0_0 lists vs mainline + 0068), no change
+needed:
+ - SP_NC_MODE_CNTL: kgsl restores it in the IFPC + preemption list, 0068 in
+   the IFPC list; both restore it on IFPC exit.
+ - GRAS_NC_MODE_CNTL: kgsl restores it in the static list without an
+   aperture; mainline restores it per pipe (BR, BV) through the dynamic
+   triplet list. kgsl uses the same triplet format on gen7_0_x for perfcounter
+   selects, so the CP firmware understands it.
+ - TPL1_DBG_ECO_CNTL1: in mainline's shared a7xx list, not in kgsl's gen7_0_0
+   list. hw_init() writes it only on A750; on A730 the saved and restored
+   value is the reset value, so the extra entry is harmless.
+ - RBBM_PERFCTR_CNTL: in 0068's IFPC list because hw_init() writes it
+   unconditionally; kgsl adds it to the dynamic list only when perfcounters
+   are in use. Harmless.
+ - The 48 CP_PROTECT registers and CP_PROTECT_CNTL, TPL1_NC_MODE_CNTL,
+   CP_DBG_ECO_CNTL and the rest of the static list match.
+
+The IFPC list grows from 53 to 55 entries (ifpc_list_len is a u8).
+
+This is not shown to fix the CP fault seen with IFPC on (round 1 on #164,
+01:33 PDT 2026-11-01: iova 0xae000000200, ib1 0x8001000000B580D4, ib2
+0x00000AE00000020C, tmp/kernel/ifpc-fault-0133/). Neither register explains
+a garbage IB pointer directly. It removes the two differences between our
+restore list and downstream's, so the next IFPC soak tests the remaining
+causes (CP state after IFPC exit with preemption on, GMU wake ordering).
+A730 IFPC stays off by default (msm.a730_ifpc=0) with or without this.
+
+Source compared: android.googlesource.com/kernel/msm-modules/graphics,
+branch android-msm-p11-5.15-tm-wear-kr3-dr-p11-qpr3-release, adreno_gen7.c
+(gen7_patch_pwrup_reglist, the four static lists) and adreno.h
+(adreno_is_gen7_0_x_family). Applies on top of 0068.
+---
+--- a/drivers/gpu/drm/msm/adreno/a6xx_catalog.c	2026-11-01 08:50:35
++++ b/drivers/gpu/drm/msm/adreno/a6xx_catalog.c	2026-11-01 08:50:35
+@@ -1447,9 +1447,11 @@
+ DECLARE_ADRENO_REGLIST_LIST(a750_ifpc_reglist);
+ 
+ /*
+- * Applicable for A730: what stock kgsl restores on IFPC exit (gen7_0_0_ifpc_pwrup_reglist), plus
+- * SP_NC_MODE_CNTL, which kgsl keeps in its shared IFPC and preemption list, and RBBM_PERFCTR_CNTL,
+- * which hw_init() writes unconditionally here.
++ * Applicable for A730: what stock kgsl restores on IFPC exit (gen7_0_0_ifpc_pwrup_reglist, used for
++ * the whole gen7_0_x family: gen7_0_0, gen7_0_1, gen7_4_0), plus SP_NC_MODE_CNTL, which kgsl keeps
++ * in its gen7_0_0 IFPC and preemption list, and RBBM_PERFCTR_CNTL, which hw_init() writes
++ * unconditionally here. CP_AHB_CNTL is written by hw_init() and would otherwise come back at its
++ * reset value after every collapse.
+  */
+ static const u32 a730_ifpc_reglist_regs[] = {
+ 	REG_A6XX_TPL1_NC_MODE_CNTL,
+@@ -1457,6 +1459,7 @@
+ 	REG_A6XX_CP_DBG_ECO_CNTL,
+ 	REG_A6XX_RBBM_PERFCTR_CNTL,
+ 	REG_A6XX_CP_PROTECT_CNTL,
++	REG_A7XX_CP_LPAC_PROTECT_CNTL,
+ 	REG_A6XX_CP_PROTECT(0),
+ 	REG_A6XX_CP_PROTECT(1),
+ 	REG_A6XX_CP_PROTECT(2),
+@@ -1505,6 +1508,7 @@
+ 	REG_A6XX_CP_PROTECT(45),
+ 	REG_A6XX_CP_PROTECT(46),
+ 	REG_A6XX_CP_PROTECT(47),
++	REG_A6XX_CP_AHB_CNTL,
+ };
+ 
+ DECLARE_ADRENO_REGLIST_LIST(a730_ifpc_reglist);
+--- a/drivers/gpu/drm/msm/registers/adreno/a6xx.xml	2026-11-01 08:50:35
++++ b/drivers/gpu/drm/msm/registers/adreno/a6xx.xml	2026-11-01 08:50:35
+@@ -513,6 +513,7 @@
+ 	<reg32 offset="0x0ad0" name="CP_BV_APRIV_CNTL" variants="A7XX"/>
+ 	<reg32 offset="0x0ada" name="CP_BV_CHICKEN_DBG" variants="A7XX"/>
+ 
++	<reg32 offset="0x0b09" name="CP_LPAC_PROTECT_CNTL" type="a6xx_cp_protect_cntl" variants="A7XX"/>
+ 	<reg32 offset="0x0b0a" name="CP_LPAC_DRAW_STATE_ADDR" variants="A7XX"/>
+ 	<reg32 offset="0x0b0b" name="CP_LPAC_DRAW_STATE_DATA" variants="A7XX"/>
+ 	<reg32 offset="0x0b0c" name="CP_LPAC_ROQ_DBG_ADDR" variants="A7XX"/>

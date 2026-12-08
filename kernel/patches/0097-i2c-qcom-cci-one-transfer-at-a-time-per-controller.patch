@@ -1,0 +1,70 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 19:10:00 -0700
+Subject: [PATCH] i2c: qcom-cci: one transfer at a time per controller
+
+The two masters of a CCI share the interrupt status, the queue start
+register and the reset. A queue timeout on one master resets the whole
+controller (cci_reset), and the reset-done interrupt completes the
+completion of both masters, so a transfer that was waiting on the other
+master returns with whatever status it had before, and a read returns
+stale data.
+
+The OnePlus 10T has two sensors on each CCI (front S5K3P9 and macro
+OV02B10 on CCI1). At boot udev loads their drivers in parallel; on the
+#130 boot of 2026-10-18 18:46 the front sensor's first read timed out at
+7.880 s ("ac16000.cci: master 1 queue 0 timeout") 13 ms after the macro
+sensor on master 0 had finished its chip ID reads. With the retry of the
+next patch, more timeouts and resets come at that time. Take a controller
+mutex around each cci_xfer().
+---
+--- a/drivers/i2c/busses/i2c-qcom-cci.c
++++ b/drivers/i2c/busses/i2c-qcom-cci.c
+@@ -8,6 +8,7 @@
+ #include <linux/io.h>
+ #include <linux/interrupt.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+@@ -127,6 +128,13 @@
+ 	const struct cci_data *data;
+ 	struct clk_bulk_data *clocks;
+ 	int nclocks;
++	/*
++	 * One transfer at a time on the controller: both masters share the
++	 * interrupt status and the reset, and a timeout on one master resets
++	 * the whole controller: its reset-done interrupt completes a transfer
++	 * waiting on the other master too, with a stale status.
++	 */
++	struct mutex lock;
+ 	struct cci_master master[NUM_MASTERS];
+ };
+ 
+@@ -428,6 +436,7 @@
+ 	if (ret < 0)
+ 		goto err;
+ 
++	mutex_lock(&cci->lock);
+ 	for (i = 0; i < num; i++) {
+ 		if (msgs[i].flags & I2C_M_RD)
+ 			ret = cci_i2c_read(cci, cci_master->master,
+@@ -441,6 +450,7 @@
+ 		if (ret < 0)
+ 			break;
+ 	}
++	mutex_unlock(&cci->lock);
+ 
+ 	if (!ret)
+ 		ret = num;
+@@ -519,6 +529,10 @@
+ 	cci->data = device_get_match_data(dev);
+ 	if (!cci->data)
+ 		return -ENOENT;
++
++	ret = devm_mutex_init(dev, &cci->lock);
++	if (ret)
++		return ret;
+ 
+ 	for_each_available_child_of_node_scoped(dev->of_node, child) {
+ 		struct cci_master *master;

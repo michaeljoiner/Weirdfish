@@ -1,0 +1,45 @@
+/* name: Nord, mode: dark, accent: #81A1C1 */
+:root {
+  --bg: #2E3440;
+  --bg-outer: #191D23;
+  --surface: #383E4A;
+  --surface-2: #454A55;
+  --surface-3: #3C414C;
+  --card: #343A46;
+  --border: #434853;
+  --border-2: #4B505B;
+  --track: #434853;
+  --dot-off: #5C616A;
+  --text: #E4E8F0;
+  --text-dim: #B8BCC2;
+  --text-dim-2: #B8BDC6;
+  --text-dim-3: #B9BCC2;
+  --text-dim-4: #B9BCC2;
+  --text-dim-5: #B7BBC2;
+  --text-label: #C9CDD6;
+  --accent: #81A1C1;
+  --accent-text: #2E3440;
+  --danger: #DFB0B5;
+  --ok: #AAC395;
+  --tile-from: #4B505B;
+  --tile-to: #383E4A;
+  --tile-border: rgba(255, 255, 255, 0.07);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --wallpaper: radial-gradient(120% 55% at 50% 110%, #475567 0%, transparent 60%), linear-gradient(var(--bg), var(--bg));
+}

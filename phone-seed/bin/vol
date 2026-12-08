@@ -1,0 +1,29 @@
+#!/bin/sh
+# Change the volume and show the volume HUD on the overlay.
+#   vol up [step]   vol down [step]   vol mute   vol set PERCENT
+# Step defaults to 5 (percent). Never goes above 100% (no speaker protection in hardware).
+# Bind it in hypr/hyprland.lua instead of the raw wpctl lines, for example
+#   hl.bind("XF86AudioRaiseVolume", hl.dsp.exec_cmd(phone .. "/bin/vol up"), { locked = true, repeating = true })
+#   hl.bind("XF86AudioLowerVolume", hl.dsp.exec_cmd(phone .. "/bin/vol down"), { locked = true, repeating = true })
+ptok=@${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-api-header; [ -r "${ptok#@}" ] || ptok="X-Phone-Token:"   # phone-server's token (docs/API.md "Token")
+SINK=@DEFAULT_AUDIO_SINK@
+step=${2:-5}
+# One at a time (#145): a held key starts this per repeat, and their HUD posts arrived out of order. bin/power-key
+# takes the same lock to undo a step that was half of the screenshot chord.
+exec 9>"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-vol.lock"
+flock -w 1 9 2>/dev/null
+case "$1" in
+  up)   wpctl set-mute $SINK 0; wpctl set-volume -l 1 $SINK "${step}%+" ;;
+  down) wpctl set-volume $SINK "${step}%-" ;;
+  mute) wpctl set-mute $SINK toggle ;;
+  set)  wpctl set-volume -l 1 $SINK "${2:-50}%" ;;
+  *)    echo "usage: vol up|down [step] | mute | set PERCENT" >&2; exit 2 ;;
+esac
+# "Volume: 0.45 [MUTED]" -> value 45, muted true
+out=$(wpctl get-volume $SINK)
+value=$(printf '%s' "$out" | awk '{printf "%d", $2 * 100 + 0.5}')
+case "$out" in *MUTED*) muted=true ;; *) muted=false ;; esac
+curl -H "$ptok" -s -m 1 -X POST -H 'Content-Type: application/json' \
+  -d "{\"kind\":\"volume\",\"value\":${value:-0},\"muted\":$muted}" \
+  "${PHONE_API:-http://127.0.0.1:7777}/api/hud" >/dev/null 2>&1
+exit 0

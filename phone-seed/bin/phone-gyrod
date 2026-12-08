@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# phone-gyrod: the BMI260 gyroscope (behind the SLPI sensor hub) for Linux apps, at 25-400 Hz.
+# Written for the OnePlus 10T port (camstab lane, 2026-10-30). Python stdlib only.
+#
+# Socket activated (phone-gyrod.socket, $XDG_RUNTIME_DIR/phone-gyro.sock). The gyro runs only while a
+# client is connected; with no clients the SSC request is dropped, and 20 s later the daemon exits.
+# Nothing polls: the loop sleeps in select() on the sockets.
+#
+# Protocol (stream socket): the client may send one line first, e.g. "rate=200 batch=20 fmt=bin\n"
+#   rate   Hz wanted (25, 50, 100, 200, 400; others round up to the next one; default 100). The sensor runs
+#          at the highest rate any client asks for; a slower client gets every Nth sample.
+#   batch  ms the SLPI may hold samples before waking the AP (default 0 = every sample at once). The
+#          smallest batch any client asks for wins. 20-33 ms suits video EIS, 0 suits games.
+#   fmt    text (default): "t x y z\n"; bin: struct '<dfff' (20 bytes) per sample.
+# t = CLOCK_MONOTONIC seconds of the sample (the clock libcamera stamps frames with), from the SLPI's
+# QTimer stamp (19.2 MHz, the same counter as the AP's arch timer) plus an offset estimated as the smallest
+# receive delay seen in the last few seconds. x y z = rad/s, Android device axes (x right, y up, z out of
+# the screen, counter-clockwise positive), factory calibrated by the SLPI.
+#
+#   phone-gyrod --dump [RATE] [SECONDS]   no daemon: stream to stdout (debug)
+import os, select, socket, struct, sys, time
+
+QRTR_TYPE_NEW_SERVER, QRTR_TYPE_NEW_LOOKUP, QRTR_PORT_CTRL = 4, 10, 0xfffffffe
+SSC_SERVICE = 400
+SUID_LOOKUP = (0xABABABABABABABAB, 0xABABABABABABABAB)
+MSG_SUID_REQ, MSG_SUID_EVT, MSG_DISABLE, MSG_STD_CONFIG, MSG_STD_EVENT = 512, 768, 10, 513, 1025
+RATES = (25, 50, 100, 200, 400)
+TICK = 19.2e6
+IDLE_EXIT = 20.0
+
+
+def varint(n):
+    n &= (1 << 64) - 1; out = bytearray()
+    while True:
+        b = n & 0x7f; n >>= 7; out.append(b | (0x80 if n else 0))
+        if not n: return bytes(out)
+
+def fld(tag, wt, val):
+    k = varint((tag << 3) | wt)
+    if wt == 0: return k + varint(val)
+    if wt == 1: return k + struct.pack('<Q', val)
+    if wt == 5: return k + struct.pack('<f' if isinstance(val, float) else '<I', val)
+    return k + varint(len(val)) + val
+
+def rd_varint(b, i):
+    n = s = 0
+    while True:
+        c = b[i]; i += 1; n |= (c & 0x7f) << s; s += 7
+        if not c & 0x80: return n, i
+
+def decode(buf):
+    out, i = [], 0
+    while i < len(buf):
+        key, i = rd_varint(buf, i); tag, wt = key >> 3, key & 7
+        if wt == 0: v, i = rd_varint(buf, i)
+        elif wt == 1: v = struct.unpack_from('<Q', buf, i)[0]; i += 8
+        elif wt == 5: v = buf[i:i + 4]; i += 4
+        elif wt == 2:
+            n, i = rd_varint(buf, i); v = buf[i:i + n]; i += n
+        else: raise ValueError(wt)
+        out.append((tag, wt, v))
+    return out
+
+def tlvs(b):
+    out, i = {}, 0
+    while i + 3 <= len(b):
+        t, n = b[i], struct.unpack_from('<H', b, i + 1)[0]; out[t] = b[i + 3:i + 3 + n]; i += 3 + n
+    return out
+
+
+class Gyro:
+    """One QMI client of the SSC with one gyro request. fileno() for select()."""
+    def __init__(self):
+        self.s = socket.socket(socket.AF_QIPCRTR, socket.SOCK_DGRAM)
+        self.node, self.port = self._service()
+        self.txn = 1; self.suid = None; self.backlog = []
+        self.suid = self._lookup('gyro')
+        self.off_win = []    # (window start, min offset) pairs
+        self.offset = None
+
+    def fileno(self): return self.s.fileno()
+
+    def _service(self):
+        local = self.s.getsockname()[0]
+        self.s.sendto(struct.pack('<5I', QRTR_TYPE_NEW_LOOKUP, SSC_SERVICE, 0, 0, 0), (local, QRTR_PORT_CTRL))
+        self.s.settimeout(3); found = None
+        while True:
+            d, _ = self.s.recvfrom(4096)
+            cmd, svc, inst, node, port = struct.unpack_from('<5I', d)
+            if cmd != QRTR_TYPE_NEW_SERVER: continue
+            if svc == 0 and node == 0 and port == 0: break
+            if svc == SSC_SERVICE: found = (node, port)
+        if not found: raise SystemExit('SSC service not found (SLPI down?)')
+        return found
+
+    def send(self, uid, msg_id, payload, batch_us=0):
+        req = fld(2, 2, payload)
+        if batch_us: req = fld(1, 2, fld(1, 0, batch_us)) + req
+        body = (fld(1, 2, fld(1, 1, uid[0]) + fld(2, 1, uid[1])) + fld(2, 5, msg_id) +
+                fld(3, 2, fld(1, 0, 1) + fld(2, 0, 1)) + fld(4, 2, req))
+        tlv = b'\x01' + struct.pack('<HH', len(body) + 2, len(body)) + body + b'\x10\x01\x00\x01'
+        txn = self.txn; self.txn += 1
+        self.s.sendto(struct.pack('<BHHH', 0, txn, 0x20, len(tlv)) + tlv, (self.node, self.port))
+        end = time.monotonic() + 3
+        while time.monotonic() < end:
+            self.s.settimeout(max(0.05, end - time.monotonic()))
+            try: d, _ = self.s.recvfrom(65536)
+            except socket.timeout: break
+            typ, rtxn = struct.unpack_from('<BH', d)
+            if typ == 2 and rtxn == txn:
+                return struct.unpack('<H', tlvs(d[7:7 + struct.unpack_from('<H', d, 5)[0]])[2][:2])[0]
+            if typ == 4: self.backlog.append(d)
+        return None
+
+    def _events(self, d):
+        typ, _, mid, ln = struct.unpack_from('<BHHH', d)
+        if typ != 4 or mid not in (0x21, 0x22): return
+        raw = tlvs(d[7:7 + ln]).get(2, b'')
+        if len(raw) < 2: return
+        raw = raw[2:2 + struct.unpack_from('<H', raw)[0]]
+        for tag, _, v in decode(raw):
+            if tag != 2: continue
+            ev = {a: b for a, _, b in decode(v)}
+            mid = ev.get(1); mid = struct.unpack('<I', mid)[0] if isinstance(mid, bytes) else mid
+            yield mid, ev.get(2), ev.get(3, b'')
+
+    def _lookup(self, dt):
+        self.send(SUID_LOOKUP, MSG_SUID_REQ, fld(1, 2, dt.encode()) + fld(2, 0, 0))
+        end = time.monotonic() + 2
+        while time.monotonic() < end:
+            if self.backlog: d = self.backlog.pop(0)
+            else:
+                self.s.settimeout(max(0.05, end - time.monotonic()))
+                try: d, _ = self.s.recvfrom(65536)
+                except socket.timeout: break
+            for mid, ts, pl in self._events(d):
+                if mid != MSG_SUID_EVT: continue
+                for t, _, v in decode(pl):
+                    if t == 2:
+                        g = {a: b for a, _, b in decode(v)}; return (g[1], g[2])
+        raise SystemExit('no gyro in the SSC')
+
+    def start(self, rate, batch_ms):
+        return self.send(self.suid, MSG_STD_CONFIG, fld(1, 5, float(rate)), int(batch_ms * 1000))
+
+    def stop(self):
+        try: self.send(self.suid, MSG_DISABLE, b'')
+        except OSError: pass
+        self.s.close()
+
+    def read(self):
+        """Samples (t_monotonic, x, y, z) from one indication (non-blocking after select)."""
+        if self.backlog: d = self.backlog.pop(0)
+        else:
+            self.s.settimeout(0)
+            try: d, _ = self.s.recvfrom(65536)
+            except (BlockingIOError, socket.timeout): return []
+        now = time.monotonic(); out = []
+        for mid, ts, pl in self._events(d):
+            if mid != MSG_STD_EVENT or ts is None: continue
+            for t, wt, v in decode(pl):
+                if t == 1 and wt == 2 and len(v) >= 12:
+                    out.append([ts / TICK] + list(struct.unpack_from('<3f', v)))
+        if out:   # offset = smallest receive delay, kept over two 4 s windows (follows NTP slew)
+            o = now - out[-1][0]
+            if not self.off_win or now - self.off_win[-1][0] > 4:
+                self.off_win = self.off_win[-1:] + [[now, o]]
+            else: self.off_win[-1][1] = min(self.off_win[-1][1], o)
+            self.offset = min(w[1] for w in self.off_win)
+            for s in out: s[0] += self.offset
+        return out
+
+
+class Client:
+    def __init__(self, sock):
+        self.s = sock; self.s.setblocking(False); self.buf = b''; self.hdr = False
+        self.rate, self.batch, self.fmt = 100, 0.0, 'text'; self.n = 0; self.every = 1; self.out = b''
+
+    def parse(self, line):
+        for kv in line.split():
+            k, _, v = kv.partition('=')
+            try:
+                if k == 'rate': self.rate = next((r for r in RATES if r >= float(v)), RATES[-1])
+                elif k == 'batch': self.batch = max(0.0, min(1000.0, float(v)))
+                elif k == 'fmt' and v in ('text', 'bin'): self.fmt = v
+            except ValueError: pass
+
+
+def serve(lsock):
+    lsock.setblocking(False)
+    clients, gyro, cur = {}, None, None
+    idle_since = time.monotonic()
+    while True:
+        rl = [lsock] + [c.s for c in clients.values()] + ([gyro] if gyro else [])
+        wl = [c.s for c in clients.values() if c.out]
+        tmo = None if (clients or gyro) else max(0.0, IDLE_EXIT - (time.monotonic() - idle_since))
+        r, w, _ = select.select(rl, wl, [], tmo)
+        if not r and not w and not clients:
+            return 0
+        changed = False
+        for s in r:
+            if s is lsock:
+                try: cs, _ = lsock.accept()
+                except BlockingIOError: continue
+                clients[cs.fileno()] = Client(cs); changed = True
+            elif gyro is not None and s is gyro:
+                samples = gyro.read()
+                for c in list(clients.values()):
+                    for t, x, y, z in samples:
+                        c.n += 1
+                        if c.n % c.every: continue
+                        c.out += struct.pack('<dfff', t, x, y, z) if c.fmt == 'bin' else \
+                            ('%.6f %.5f %.5f %.5f\n' % (t, x, y, z)).encode()
+                    if len(c.out) > 1 << 20: c.out = c.out[-(1 << 19):]   # slow reader: drop old samples
+            else:
+                c = clients[s.fileno()]
+                try: d = s.recv(4096)
+                except BlockingIOError: continue
+                except (ConnectionError, OSError): d = b''
+                if not d:
+                    del clients[s.fileno()]; s.close(); changed = True; continue
+                if not c.hdr:
+                    c.buf += d
+                    if b'\n' in c.buf:
+                        c.parse(c.buf.split(b'\n', 1)[0].decode(errors='replace')); c.hdr = True; changed = True
+        for s in w:
+            c = clients.get(s.fileno())
+            if not c: continue
+            try: n = s.send(c.out); c.out = c.out[n:]
+            except BlockingIOError: pass
+            except (ConnectionError, OSError):
+                del clients[s.fileno()]; s.close(); changed = True
+        if changed:
+            want = (max(c.rate for c in clients.values()), min(c.batch for c in clients.values())) if clients else None
+            if want != cur:
+                if want is None:
+                    gyro.stop(); gyro = None; idle_since = time.monotonic()
+                else:
+                    if gyro is None: gyro = Gyro()
+                    rc = gyro.start(*want)
+                    if rc != 0: print('phone-gyrod: config rate %s batch %s ms: QMI result %s' % (want + (rc,)), file=sys.stderr)
+                cur = want
+            for c in clients.values(): c.every = max(1, round(cur[0] / c.rate)) if cur else 1
+
+
+def dump(rate, secs):
+    g = Gyro(); g.start(rate, 0); end = time.monotonic() + secs; n = 0
+    try:
+        while time.monotonic() < end:
+            if select.select([g], [], [], 0.5)[0]:
+                for t, x, y, z in g.read():
+                    n += 1; print('%.6f %.5f %.5f %.5f' % (t, x, y, z))
+    finally:
+        g.stop()
+    print('# %d samples in %.1f s, offset %.6f s' % (n, secs, g.offset or 0), file=sys.stderr)
+
+
+if __name__ == '__main__':
+    a = sys.argv[1:]
+    if a and a[0] == '--dump':
+        sys.exit(dump(float(a[1]) if len(a) > 1 else 100, float(a[2]) if len(a) > 2 else 2))
+    if os.environ.get('LISTEN_FDS') == '1' and os.environ.get('LISTEN_PID') == str(os.getpid()):
+        sys.exit(serve(socket.socket(fileno=3)))
+    path = os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/tmp'), 'phone-gyro.sock')
+    try: os.unlink(path)
+    except FileNotFoundError: pass
+    ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); ls.bind(path); ls.listen(8)
+    sys.exit(serve(ls))

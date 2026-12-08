@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "phone": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "shell/mcp/phone-tools.mjs"
+      ],
+      "env": {
+        "PHONE_AGENT_NAME": "Claude"
+      }
+    }
+  }
+}

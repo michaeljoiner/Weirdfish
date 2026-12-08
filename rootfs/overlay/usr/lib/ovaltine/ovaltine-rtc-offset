@@ -1,0 +1,113 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# ovaltine-rtc-offset: keep the clock right across a power-off with the read-only PMIC RTC (issue #671).
+#
+#   ovaltine-rtc-offset save [REASON]   store offset = wall clock - RTC, only while the clock is NTP-synced
+#   ovaltine-rtc-offset restore         at boot: set the clock to RTC + offset, forward only, within bounds
+#   ovaltine-rtc-offset status          print the RTC, the stored offset and what restore would do; changes nothing
+#
+# rtc-pm8xxx (rtc0) keeps counting while the phone is off, but from an arbitrary start (it read 1970-01-14 on
+# 2026-10-28) and the kernel cannot set it (the PMIC RTC is write-protected, sm8475-oneplus-ovaltine.dts). Stock
+# Android keeps an offset in PMIC SDAM; we keep it in a file. Without it the clock started at the last shutdown
+# time (systemd-timesyncd's clock file) until the first NTP sync, so a phone off for five days stamped its boot
+# five days early (boot of 2026-10-27).
+#
+# Saved by phone-rtc-offset-save.path on each NTP sync (timesyncd touches /run/systemd/timesync/synchronized)
+# and by phone-rtc-offset.service at shutdown; restored by phone-rtc-offset.service early at boot. A silent
+# reset skips the shutdown save, so the sync saves are what keep the offset fresh.
+# Restore refuses when: the clock already synced this boot, the RTC reads less than at the save (it was reset,
+# so the offset is void), more than MAX_GAP seconds passed by the RTC, the result is not later than the clock
+# now (never moves the clock backwards) or is outside 2026 to 2100. NTP corrects any small error later.
+# File format (/var/lib/phone-rtc/offset): offset=S rtc=S wall=S reason=WORD, one per line.
+set -u
+RTC=${OVALTINE_RTC_FILE:-/sys/class/rtc/rtc0/since_epoch}
+STATE=${OVALTINE_RTC_STATE:-/var/lib/phone-rtc/offset}
+SYNCED=${OVALTINE_RTC_SYNCED:-/run/systemd/timesync/synchronized}
+WAIT=${OVALTINE_RTC_WAIT:-20}          # rtc-pm8xxx is a module: rtc0 appears about 9 s into boot
+MAX_GAP=${OVALTINE_RTC_MAX_GAP:-94867200}   # 3 years of 366 days
+MIN_T=1767225600                       # 2026-01-01
+MAX_T=4102444800                       # 2100-01-01
+TAG=ovaltine-rtc-offset
+
+# stdout of a unit already goes to the journal; elsewhere (a shell, sudo) also tell syslog
+say() { echo "$TAG: $*"; [ -n "${OVALTINE_RTC_NOLOG:-}${JOURNAL_STREAM:-}" ] || logger -t "$TAG" -- "$*" 2>/dev/null || true; }
+now() { if [ -n "${OVALTINE_RTC_NOW:-}" ]; then echo "$OVALTINE_RTC_NOW"; else date +%s; fi; }
+isnum() { case "$1" in '' | *[!0-9-]* | -) return 1 ;; esac; }
+rtc() { v=$(cat "$RTC" 2>/dev/null) && isnum "$v" && echo "$v"; }
+field() { sed -n "s/^$1=//p" "$STATE" 2>/dev/null | head -1; }
+setclock() {
+	if [ -n "${OVALTINE_RTC_SET:-}" ]; then echo "$1" > "$OVALTINE_RTC_SET"; else date -s "@$1" >/dev/null; fi
+}
+
+save() {
+	reason=${1:-manual}
+	if [ ! -e "$SYNCED" ]; then
+		say "save ($reason) skipped: the clock has not been NTP-synced this boot"
+		return 0
+	fi
+	r=$(rtc) || { say "save ($reason) skipped: no RTC at $RTC"; return 1; }
+	w=$(now)
+	off=$((w - r))
+	old=$(field offset)
+	oldr=$(field rtc)
+	if isnum "$old" && isnum "$oldr" && [ "$r" -ge "$oldr" ]; then
+		d=$((off - old))
+		if [ "$d" -ge -1 ] && [ "$d" -le 1 ] && [ "$reason" != shutdown ]; then
+			return 0               # unchanged within a second: no write
+		fi
+	fi
+	mkdir -p "$(dirname "$STATE")" || return 1
+	tmp="$STATE.tmp.$$"
+	# a failed write (disk full) must not replace the saved offset with a short file: no mv then
+	if ! printf 'offset=%s\nrtc=%s\nwall=%s\nreason=%s\n' "$off" "$r" "$w" "$reason" > "$tmp"; then
+		rm -f "$tmp"
+		return 1
+	fi
+	sync "$tmp" 2>/dev/null
+	mv -f "$tmp" "$STATE" && sync "$(dirname "$STATE")" 2>/dev/null
+	say "saved offset $off s (rtc $r, $reason${old:+, was $old})"
+}
+
+# restore plan: prints "set T" or "skip WHY" (no change made)
+plan() {
+	[ -e "$SYNCED" ] && { echo "skip the clock is already NTP-synced this boot"; return; }
+	off=$(field offset); sr=$(field rtc); sw=$(field wall)
+	isnum "$off" && isnum "$sr" && isnum "$sw" || { echo "skip no saved offset in $STATE"; return; }
+	r=$(rtc) || { echo "skip no RTC at $RTC"; return; }
+	[ "$r" -ge "$sr" ] || { echo "skip the RTC reads $r, less than $sr at the save: it was reset, the offset is void"; return; }
+	gap=$((r - sr))
+	[ "$gap" -le "$MAX_GAP" ] || { echo "skip $gap s since the save by the RTC, more than $MAX_GAP"; return; }
+	t=$((r + off))
+	{ [ "$t" -ge "$MIN_T" ] && [ "$t" -lt "$MAX_T" ]; } || { echo "skip RTC + offset = $t is outside 2026 to 2100"; return; }
+	n=$(now)
+	[ "$t" -gt $((n + 1)) ] || { echo "skip RTC + offset = $t is not later than the clock ($n): never backwards"; return; }
+	echo "set $t $((t - n)) $gap"
+}
+
+restore() {
+	i=0
+	while ! rtc >/dev/null && [ "$i" -lt $((WAIT * 2)) ]; do sleep 0.5; i=$((i + 1)); done
+	p=$(plan)
+	case "$p" in
+	set\ *)
+		set -- $p
+		setclock "$2" || { say "restore failed to set the clock to $2"; return 1; }
+		say "clock moved forward $3 s to $(date -d "@$2" '+%F %T %Z' 2>/dev/null || echo "$2") (RTC + saved offset; $4 s since the save)"
+		;;
+	*) say "restore: ${p#skip }" ;;
+	esac
+	return 0
+}
+
+status() {
+	echo "rtc: $(rtc || echo missing)  clock: $(now)  synced this boot: $([ -e "$SYNCED" ] && echo yes || echo no)"
+	if [ -r "$STATE" ]; then echo "saved: $(tr '\n' ' ' < "$STATE")"; else echo "saved: none"; fi
+	echo "restore would: $(plan)"
+}
+
+case "${1:-status}" in
+save) save "${2:-manual}" ;;
+restore) restore ;;
+status) status ;;
+*) echo "usage: $TAG save [REASON] | restore | status" >&2; exit 2 ;;
+esac

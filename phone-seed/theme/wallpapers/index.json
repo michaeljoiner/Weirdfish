@@ -1,0 +1,152 @@
+[
+  {
+    "file": "moss-atlas.jpg",
+    "name": "Moss Atlas",
+    "mode": "dark"
+  },
+  {
+    "file": "moss-atlas-light.jpg",
+    "name": "Moss Atlas Light",
+    "mode": "light"
+  },
+  {
+    "file": "dune-hour.jpg",
+    "name": "Dune Hour",
+    "mode": "dark"
+  },
+  {
+    "file": "dune-hour-light.jpg",
+    "name": "Dune Hour Light",
+    "mode": "light"
+  },
+  {
+    "file": "fern-shadow.jpg",
+    "name": "Fern Shadow",
+    "mode": "dark"
+  },
+  {
+    "file": "fern-shadow-light.jpg",
+    "name": "Fern Shadow Light",
+    "mode": "light"
+  },
+  {
+    "file": "tide-glass.jpg",
+    "name": "Tide Glass",
+    "mode": "dark"
+  },
+  {
+    "file": "tide-glass-light.jpg",
+    "name": "Tide Glass Light",
+    "mode": "light"
+  },
+  {
+    "file": "frosted-monolith.jpg",
+    "name": "Frosted Monolith",
+    "mode": "dark"
+  },
+  {
+    "file": "frosted-monolith-light.jpg",
+    "name": "Frosted Monolith Light",
+    "mode": "light"
+  },
+  {
+    "file": "fog-city.jpg",
+    "name": "Fog City",
+    "mode": "dark"
+  },
+  {
+    "file": "fog-city-light.jpg",
+    "name": "Fog City Light",
+    "mode": "light"
+  },
+  {
+    "file": "particle-horizon.jpg",
+    "name": "Particle Horizon",
+    "mode": "dark"
+  },
+  {
+    "file": "particle-horizon-light.jpg",
+    "name": "Particle Horizon Light",
+    "mode": "light"
+  },
+  {
+    "file": "riso-bloom.jpg",
+    "name": "Riso Bloom",
+    "mode": "dark"
+  },
+  {
+    "file": "riso-bloom-light.jpg",
+    "name": "Riso Bloom Light",
+    "mode": "light"
+  },
+  {
+    "file": "ink-mountains.jpg",
+    "name": "Ink Mountains",
+    "mode": "dark"
+  },
+  {
+    "file": "ink-mountains-light.jpg",
+    "name": "Ink Mountains Light",
+    "mode": "light"
+  },
+  {
+    "file": "color-field.jpg",
+    "name": "Color Field",
+    "mode": "dark"
+  },
+  {
+    "file": "color-field-light.jpg",
+    "name": "Color Field Light",
+    "mode": "light"
+  },
+  {
+    "file": "earthset.jpg",
+    "name": "Earthset (Artemis II)",
+    "mode": "dark"
+  },
+  {
+    "file": "earthrise.jpg",
+    "name": "Earthrise (Apollo 8)",
+    "mode": "dark"
+  },
+  {
+    "file": "blue-marble.jpg",
+    "name": "The Blue Marble (Apollo 17)",
+    "mode": "dark"
+  },
+  {
+    "file": "aurora-manitoba.jpg",
+    "name": "Aurora from the ISS",
+    "mode": "dark"
+  },
+  {
+    "file": "saturn-eclipse.jpg",
+    "name": "Saturn in eclipse (Cassini)",
+    "mode": "dark"
+  },
+  {
+    "file": "jupiter-clouds.jpg",
+    "name": "Jupiter's clouds (Juno)",
+    "mode": "dark"
+  },
+  {
+    "file": "mars-dune.jpg",
+    "name": "Mars dune (HiRISE)",
+    "mode": "dark"
+  },
+  {
+    "file": "pillars-of-creation.jpg",
+    "name": "Pillars of Creation (Webb)",
+    "mode": "dark"
+  },
+  {
+    "file": "cosmic-cliffs.jpg",
+    "name": "Cosmic Cliffs (Webb)",
+    "mode": "dark"
+  },
+  {
+    "file": "horsehead.jpg",
+    "name": "Horsehead Nebula (Hubble)",
+    "mode": "dark"
+  }
+]

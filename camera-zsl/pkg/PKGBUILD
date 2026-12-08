@@ -1,0 +1,17 @@
+# phone-camera-zsl: hardware zero shutter lag ring buffer (zslring -> /usr/local/bin/zslring)
+pkgname=phone-camera-zsl
+pkgver=2026.11.18
+pkgrel=2
+pkgdesc="Hardware zero shutter lag raw ring buffer for the phone camera (qcom_camss RDI0)"
+arch=(aarch64)
+license=(MIT)
+depends=(glibc)
+makedepends=(gcc)
+
+build() {
+  gcc -O2 -Wall -o "$startdir/../zslring" "$startdir/../zslring.c"
+}
+
+package() {
+  install -Dm755 "$startdir/../zslring" "$pkgdir/usr/local/bin/zslring"
+}

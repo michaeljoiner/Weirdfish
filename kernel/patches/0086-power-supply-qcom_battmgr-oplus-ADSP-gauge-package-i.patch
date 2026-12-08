@@ -1,0 +1,363 @@
+From 34c97724f18827440bfc9df3db4bf374b2e4149a Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 18:05:06 -0700
+Subject: [PATCH 7/9] power: supply: qcom_battmgr: oplus: ADSP gauge package,
+ init handshake and stock reporting
+
+Stock oplus_chg reads the battery through OEM_OPCODE_READ_BUFFER (0x10000),
+a 14-word package (temperature, current, voltage, soc x 100, remaining and
+full charge per cell, cycles, health and more), writes BATT_ADSP_GAUGE_INIT
+after registering and after an ADSP restart, answers the firmware's charge
+status request (0x59) with BATT_SEND_CHG_STATUS, and reports the capacity,
+charge counter and full charge from that package with the stock DT's
+4800 mAh and two cells.
+
+- oem_gauge (sysfs, read only): the package, on demand;
+- oplus_gauge_handshake (default off): the init write and the 0x59 answer;
+- oplus_oem_gauge (default off): capacity, charge counter, full and design
+  charge, cycles and health from the package (2 s cache), generic
+  properties as the fallback.
+
+Replaces port patches 0064, 0065 and 0066.
+---
+ drivers/power/supply/qcom_battmgr.c | 267 ++++++++++++++++++++++++++++
+ 1 file changed, 267 insertions(+)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 86c5910..7a3a759 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -143,7 +143,10 @@ enum qcom_battmgr_variant {
+ #define OPLUS_NOTIF_TYPEC_STATE_CHANGE	0x55
+ #define OPLUS_NOTIF_PLUGIN_IRQ		0x57
+ #define OPLUS_NOTIF_APSD_DONE		0x58
++#define OPLUS_NOTIF_CHG_STATUS_GET	0x59	/* the firmware asks whether the AP is charging */
+ #define OPLUS_NOTIF_LAST		0x65
++#define OPLUS_BATT_SEND_CHG_STATUS	37	/* value: 1 charging, 0 not */
++#define OPLUS_BATT_ADSP_GAUGE_INIT	38	/* value: 1 */
+ #define OPLUS_USB_TYPE_HVDCP		0x80
+ #define OPLUS_USB_TYPE_HVDCP_3P5	0x82
+ 
+@@ -345,6 +348,11 @@ MODULE_PARM_DESC(oplus_pd_9v, "OnePlus ADSP firmware: request the 9 V fixed PDO
+ struct qcom_battmgr;
+ static struct qcom_battmgr *oplus_battmgr;	/* the one OnePlus instance, for the kick */
+ static void qcom_battmgr_oplus_kick(struct qcom_battmgr *battmgr, unsigned int delay_ms);
++static bool oplus_gauge_handshake;	/* module parameter, below */
++static bool oplus_oem_gauge;		/* module parameter, below */
++static int qcom_battmgr_oplus_gauge_prop(struct qcom_battmgr *battmgr,
++					 enum power_supply_property psp,
++					 union power_supply_propval *val);
+ static int qcom_battmgr_oplus_set_limit(struct qcom_battmgr *battmgr,
+ 					enum power_supply_property psp, int val);
+ static bool oplus_screen_on = true;
+@@ -673,6 +681,13 @@ struct qcom_battmgr {
+ 	int otg_hits;
+ 	unsigned int otg_fails;
+ 
++	struct work_struct oplus_gauge_work;
++	bool oplus_gauge_init;		/* send ADSP_GAUGE_INIT on the next run of the work */
++
++	/* OnePlus gauge package (OEM_OPCODE_READ_BUFFER), filled by qcom_battmgr_oplus_gauge_read() */
++	u32 oplus_gauge[14];
++	size_t oplus_gauge_len;
++	unsigned long oplus_gauge_at;	/* jiffies of the last good read, 0 = none */
+ 
+ 	/* jiffies of the last answer per power_supply property, 0 = none */
+ 	unsigned long bat_prop_at[POWER_SUPPLY_PROP_MODEL_NAME + 1];
+@@ -907,6 +922,9 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 		return 0;
+ 	}
+ 
++	if (battmgr->oplus && READ_ONCE(oplus_oem_gauge) &&
++	    !qcom_battmgr_oplus_gauge_prop(battmgr, psp, val))
++		return 0;
+ 
+ 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+ 	    battmgr->variant == QCOM_BATTMGR_X1E80100)
+@@ -1703,6 +1721,8 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
+ 		 * Type-C and APSD events re-run the input current policy.
+ 		 */
+ 		dev_dbg(battmgr->dev, "oplus notification: %#x\n", notification);
++		if (notification == OPLUS_NOTIF_CHG_STATUS_GET && READ_ONCE(oplus_gauge_handshake))
++			schedule_work(&battmgr->oplus_gauge_work);
+ 		if (notification == OPLUS_NOTIF_TYPEC_STATE_CHANGE ||
+ 		    notification == OPLUS_NOTIF_PLUGIN_IRQ ||
+ 		    notification == OPLUS_NOTIF_APSD_DONE)
+@@ -2085,6 +2105,241 @@ out_complete:
+ 	complete(&battmgr->ack);
+ }
+ 
++/*
++ * AP side of the ADSP gauge, as stock's oplus_chg does it (oplus_battery_sm8450.c):
++ *  - battery_chg_probe() calls oplus_ap_init_adsp_gague() right after it registers
++ *    the pmic_glink client, and oplus_adsp_crash_recover_func() again after an ADSP
++ *    restart: BATTMGR_BAT_PROPERTY_SET, property BATT_ADSP_GAUGE_INIT (38), value 1.
++ *  - when the firmware sends BC_CHG_STATUS_GET (0x59) the AP answers with
++ *    BATT_SEND_CHG_STATUS (37) = charging enabled and not suspended
++ *    (oplus_chg_status_send_adsp_work).
++ * Nothing in the stock driver writes a battery type, capacity or profile. What the
++ * firmware does with these two writes is not documented (UNVERIFIED), so they are off
++ * until asked for: oplus_gauge_handshake=1 at load time (modprobe option) writes
++ * GAUGE_INIT at every service-up and answers 0x59; writing 1 at run time does the
++ * GAUGE_INIT write once now and turns the 0x59 answer on. Writing 0 turns the answer off.
++ */
++static void qcom_battmgr_oplus_gauge_kick(struct qcom_battmgr *battmgr);
++static int qcom_battmgr_oplus_req(struct qcom_battmgr *battmgr, int opcode, int property, u32 value);
++static bool qcom_battmgr_oplus_suspended(struct qcom_battmgr *battmgr);
++static int oplus_gauge_handshake_set(const char *val, const struct kernel_param *kp)
++{
++	bool was = oplus_gauge_handshake;
++	struct qcom_battmgr *bm;
++	int ret = param_set_bool(val, kp);
++
++	bm = READ_ONCE(oplus_battmgr);
++	if (!ret && bm && !was && oplus_gauge_handshake)
++		qcom_battmgr_oplus_gauge_kick(bm);
++	return ret;
++}
++static const struct kernel_param_ops oplus_gauge_handshake_ops = {
++	.set = oplus_gauge_handshake_set,
++	.get = param_get_bool,
++};
++module_param_cb(oplus_gauge_handshake, &oplus_gauge_handshake_ops, &oplus_gauge_handshake, 0644);
++MODULE_PARM_DESC(oplus_gauge_handshake, "OnePlus: write BATT_ADSP_GAUGE_INIT at service-up and answer the firmware's charge status request, as stock (default off)");
++
++/*
++ * OnePlus gauge package. On the 10T stock's oplus_chg does not take the
++ * battery state from the generic battery properties: with
++ * qcom,voocphy_support = <1> (ADSP_VOOCPHY) and qcom,fg_info_package_read_support
++ * it sends OEM_OPCODE_READ_BUFFER (0x10000, oplus_battery_sm8450.h) and reads
++ * temperature, current, voltage, soc, remaining capacity, fcc and so on from the
++ * answer (oplus_battery_sm8450.c, oplus_get_props_from_adsp_by_buffer and
++ * fg_bq27541_get_*). The request is {hdr, u32 data_size = 512}, the answer
++ * {hdr, u32 data_buffer[128], u32 data_size}. Word order from the comment in
++ * handle_oem_read_buffer: 0 temp, 1 current (uA), 2 voltage (uV), 3 soc x 100,
++ * 4 rm (mAh per cell), 5 charger cycles, 6 fcc (mAh per cell), 7 cc, 8 soh,
++ * 9 suspend, 10 UsbCommCapable, 11 pd_svooc, 12 typec mode, 13 voltage min (mV).
++ * Read-only: this only asks, on a read of /sys/.../oem_gauge, and nothing polls.
++ */
++#define OPLUS_OEM_READ_BUFFER	0x10000
++#define OPLUS_OEM_BUF_WORDS	128
++#define OPLUS_GAUGE_WORDS	14
++
++struct qcom_battmgr_oem_request {
++	struct pmic_glink_hdr hdr;
++	__le32 data_size;
++};
++
++struct qcom_battmgr_oem_response {
++	struct pmic_glink_hdr hdr;
++	__le32 data[OPLUS_OEM_BUF_WORDS];
++	__le32 data_size;
++};
++
++static void qcom_battmgr_oplus_gauge_response(struct qcom_battmgr *battmgr,
++					      const struct qcom_battmgr_oem_response *resp,
++					      size_t len)
++{
++	size_t payload = len - sizeof(struct pmic_glink_hdr);
++	unsigned int i, n = min_t(size_t, payload / sizeof(__le32), OPLUS_GAUGE_WORDS);
++
++	memset(battmgr->oplus_gauge, 0, sizeof(battmgr->oplus_gauge));
++	for (i = 0; i < n; i++)
++		battmgr->oplus_gauge[i] = le32_to_cpu(resp->data[i]);
++	battmgr->oplus_gauge_len = len;
++	battmgr->error = n < OPLUS_GAUGE_WORDS ? -ENODATA : 0;
++	if (!battmgr->error)
++		battmgr->oplus_gauge_at = jiffies ? jiffies : 1;
++	complete(&battmgr->ack);
++}
++
++static int qcom_battmgr_oplus_gauge_read(struct qcom_battmgr *battmgr)
++{
++	struct qcom_battmgr_oem_request req = {
++		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
++		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
++		.hdr.opcode = cpu_to_le32(OPLUS_OEM_READ_BUFFER),
++		.data_size = cpu_to_le32(OPLUS_OEM_BUF_WORDS * sizeof(__le32)),
++	};
++	int ret;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
++	mutex_unlock(&battmgr->lock);
++
++	return ret;
++}
++
++/*
++ * Report the battery the way stock does on this platform (oplus_battery_sm8450.c,
++ * fg_bq27541_get_*, oplus_chg.c battery psy): soc = word 3 / 100, charge_counter
++ * = rm x qcom,vbatt_num (2) mAh, charge_full and charge_full_design from the DT
++ * qcom,batt_capacity_mah (4800), cycle count word 5, soh word 8. Off by default:
++ * look at oem_gauge first. Any failed read falls back to the generic properties.
++ */
++#define OPLUS_VBATT_NUM		2
++#define OPLUS_DESIGN_UAH	4800000	/* stock qcom,batt_capacity_mah = <0x12c0> */
++#define OPLUS_GAUGE_MAX_AGE	(2 * HZ)
++
++module_param(oplus_oem_gauge, bool, 0644);
++MODULE_PARM_DESC(oplus_oem_gauge, "OnePlus: report capacity, charge counter, full charge, cycles and health from the ADSP gauge package, as stock (default off)");
++
++static int qcom_battmgr_oplus_gauge_prop(struct qcom_battmgr *battmgr,
++					 enum power_supply_property psp,
++					 union power_supply_propval *val)
++{
++	const u32 *g = battmgr->oplus_gauge;
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CAPACITY:
++	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++	case POWER_SUPPLY_PROP_CYCLE_COUNT:
++	case POWER_SUPPLY_PROP_STATE_OF_HEALTH:
++		break;
++	default:
++		return -ENOSYS;
++	}
++
++	if (!battmgr->oplus_gauge_at ||
++	    time_after(jiffies, battmgr->oplus_gauge_at + OPLUS_GAUGE_MAX_AGE)) {
++		ret = qcom_battmgr_oplus_gauge_read(battmgr);
++		if (ret)
++			return -ENOSYS;
++	}
++	if (!g[6])
++		return -ENOSYS;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CAPACITY:
++		if (g[3] > 10000)
++			return -ENOSYS;
++		val->intval = DIV_ROUND_CLOSEST(g[3], 100);
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
++		val->intval = g[4] * OPLUS_VBATT_NUM * 1000;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++		val->intval = g[6] * OPLUS_VBATT_NUM * 1000;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++		val->intval = OPLUS_DESIGN_UAH;
++		break;
++	case POWER_SUPPLY_PROP_CYCLE_COUNT:
++		val->intval = g[5];
++		break;
++	default:
++		val->intval = g[8];
++		break;
++	}
++
++	return 0;
++}
++
++static ssize_t oem_gauge_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct qcom_battmgr *bm = READ_ONCE(oplus_battmgr);
++	const u32 *g;
++	int ret, i, n;
++
++	if (!bm)
++		return -ENODEV;
++	ret = qcom_battmgr_oplus_gauge_read(bm);
++	if (ret)
++		return ret;
++
++	g = bm->oplus_gauge;
++	n = sysfs_emit(buf,
++		       "len=%zu\ntemp=%d\ncurrent_ua=%d\nvoltage_uv=%u\nsoc_x100=%u\nrm_mah=%u\n"
++		       "charger_cycle=%u\nfcc_mah=%u\ncc=%u\nsoh=%u\nsuspend=%u\nusbcomm=%u\n"
++		       "pd_svooc=%u\ntypec_mode=%u\nvol_min=%u\nraw=",
++		       bm->oplus_gauge_len, (int)g[0], (int)g[1], g[2], g[3], g[4], g[5], g[6],
++		       g[7], g[8], g[9], g[10], g[11], g[12], g[13]);
++	for (i = 0; i < OPLUS_GAUGE_WORDS; i++)
++		n += sysfs_emit_at(buf, n, "%s%#x", i ? " " : "", g[i]);
++	n += sysfs_emit_at(buf, n, "\n");
++
++	return n;
++}
++static DEVICE_ATTR_RO(oem_gauge);
++
++static struct attribute *oplus_gauge_attrs[] = {
++	&dev_attr_oem_gauge.attr,
++	NULL,
++};
++
++static const struct attribute_group oplus_gauge_group = {
++	.attrs = oplus_gauge_attrs,
++};
++
++static void qcom_battmgr_oplus_gauge_worker(struct work_struct *work)
++{
++	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr, oplus_gauge_work);
++	bool charging;
++
++	if (!battmgr->service_up || !READ_ONCE(oplus_gauge_handshake))
++		return;
++
++	if (xchg(&battmgr->oplus_gauge_init, false)) {
++		if (qcom_battmgr_oplus_req(battmgr, BATTMGR_BAT_PROPERTY_SET,
++					   OPLUS_BATT_ADSP_GAUGE_INIT, 1))
++			dev_warn(battmgr->dev, "gauge: ADSP_GAUGE_INIT write failed\n");
++		else
++			dev_info(battmgr->dev, "gauge: ADSP_GAUGE_INIT sent\n");
++	}
++
++	charging = battmgr->oplus_active && !READ_ONCE(battmgr->usbtemp_state) &&
++		   !qcom_battmgr_oplus_suspended(battmgr) && !battmgr->oplus_limit_hold;
++	if (qcom_battmgr_oplus_req(battmgr, BATTMGR_BAT_PROPERTY_SET,
++				   OPLUS_BATT_SEND_CHG_STATUS, charging))
++		dev_warn(battmgr->dev, "gauge: SEND_CHG_STATUS write failed\n");
++	else
++		dev_info(battmgr->dev, "gauge: SEND_CHG_STATUS %d sent\n", charging);
++}
++
++static void qcom_battmgr_oplus_gauge_kick(struct qcom_battmgr *battmgr)
++{
++	WRITE_ONCE(battmgr->oplus_gauge_init, true);
++	schedule_work(&battmgr->oplus_gauge_work);
++}
+ 
+ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
+ {
+@@ -2097,6 +2352,8 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
+ 
+ 	if (opcode == BATTMGR_NOTIFICATION)
+ 		qcom_battmgr_notification(battmgr, data, len);
++	else if (battmgr->oplus && opcode == OPLUS_OEM_READ_BUFFER)
++		qcom_battmgr_oplus_gauge_response(battmgr, data, len);
+ 	else if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+ 		 battmgr->variant == QCOM_BATTMGR_X1E80100)
+ 		qcom_battmgr_sc8280xp_callback(battmgr, data, len);
+@@ -3007,6 +3264,8 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
+ 	/* a charger may already be attached at boot or after an ADSP restart */
+ 	if (battmgr->oplus) {
+ 		qcom_battmgr_oplus_kick(battmgr, 5000);
++		if (READ_ONCE(oplus_gauge_handshake))
++			qcom_battmgr_oplus_gauge_kick(battmgr);
+ 		/* host mode: (re)enable it at boot and after an ADSP restart */
+ 		if (battmgr->otg_vbus) {
+ 			WRITE_ONCE(battmgr->otg_ap_enabled, false);
+@@ -3226,6 +3485,14 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 		if (ret)
+ 			return ret;
+ 
++		ret = devm_device_add_group(dev, &oplus_gauge_group);
++		if (ret)
++			return ret;
++
++		ret = devm_work_autocancel(dev, &battmgr->oplus_gauge_work,
++					   qcom_battmgr_oplus_gauge_worker);
++		if (ret)
++			return ret;
+ 		WRITE_ONCE(oplus_battmgr, battmgr);
+ 	}
+ 
+-- 
+2.50.1 (Apple Git-155)
+

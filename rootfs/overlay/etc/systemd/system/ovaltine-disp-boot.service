@@ -1,0 +1,14 @@
+[Unit]
+Description=Record the display's boot state (display PLLs, GDSCs, panel rails; #178)
+# Read only, once per boot (resets lane). Early, before the compositor's first commit. journalctl -b -u ovaltine-disp-boot
+DefaultDependencies=no
+After=sys-kernel-debug.mount local-fs.target
+Wants=sys-kernel-debug.mount
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/ovaltine/ovaltine-disp-boot
+SyslogIdentifier=disp-boot
+
+[Install]
+WantedBy=sysinit.target

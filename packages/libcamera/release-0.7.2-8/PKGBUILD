@@ -1,0 +1,159 @@
+# Phone build of Arch's libcamera 0.7.2-4 (gitlab.archlinux.org/archlinux/packaging/packages/libcamera)
+# with twenty patches (0.7.2-8 = 0.7.2-7 plus camfocus's 0020: set up media links without trusting cached flags, so PipeWire
+# apps get frames after the Camera app ran (#402, #162); 0.7.2-7 = 0.7.2-6 plus 0019 manual white balance, AwbEnable and ColourGains, camera4 lane;
+# 0.7.2-6 = 0.7.2-5 with 0017 v2 (white balance before black level: smallest pedestal in the BLS, the rest
+# through the CCM offsets, #453) and 0018 (IFE gamma LUT); 0.7.2-5 = the 4.9 set plus isp's 0016 capture_entity / LIBCAMERA_SIMPLE_CAPTURE and 0017
+# hardware ISP 3A on the CAMSS IFE, both off unless a capture_entity is configured; pkgrel 5, not 4.10, because
+# camera.mjs reads the pkgrel as a number; 0012 lux-keyed lens shading, CCM, gamma and black level, 0013 fewer
+# statistics lines on big frames, 0014 CSI-2 packed Bayer caps in GStreamer for zero shutter lag, 0015 no
+# libcamerasrc spin while one stream's buffers are all downstream): 0001 OV08D10 sensor helper (auto exposure in real gain units),
+# 0002 GPU debayer output cache invalidate (harmless; the zero frames are a kernel bug, see
+# port/kernel/drafts/camera/gpu-dmabuf), 0003-0005 S5K3P9, IMX766 and OV02B10 helpers and
+# properties, 0006 lens shading correction in the CPU debayer, 0007 faster auto exposure with
+# ExposureValue, AeEnable and exposure seeding, 0008 lens shading in the GPU debayer, 0009 10 bit MHC demosaic and
+# quad-average downscale in the GPU debayer, 0010 white balance by chromaticity vote, 0011 LIBCAMERA_SKIP_LENS. Docs, Python bindings, qcam and tests are left out
+# (no texlive/sphinx/pybind11 on the phone), and only the pipelines this phone can use are built
+# (simple with the software ISP, uvcvideo for USB webcams); the split packages match Arch's.
+pkgbase=libcamera
+pkgname=(libcamera libcamera-ipa libcamera-tools gst-plugin-libcamera)
+pkgver=0.7.2
+pkgrel=8
+pkgdesc="A complex camera support library for Linux, Android, and ChromeOS"
+arch=(aarch64)
+url="https://libcamera.org/"
+_url=https://gitlab.freedesktop.org/camera/libcamera.git
+makedepends=(cmake git glib2 gst-plugins-base gtest libdrm libevent libgcc libjpeg-turbo libstdc++
+  libtiff libyaml libyuv libpisp meson python-jinja python-ply python-pyyaml sdl2 systemd)
+source=("git+$_url#tag=v$pkgver"
+        0001-ipa-libipa-camera_sensor_helper-Add-OV08D10-helper.patch
+        0002-software_isp-debayer_egl-Invalidate-CPU-caches-of-the-output.patch
+        0003-libcamera-add-s5k3p9-helper-and-properties.patch
+        0004-libcamera-add-imx766-helper-and-properties.patch
+        0005-libcamera-add-ov02b10-helper-and-properties.patch
+        0006-software_isp-Add-lens-shading-correction.patch
+        0007-ipa-simple-Faster-AGC-ExposureValue-AeEnable-seeding.patch
+        0008-software_isp-debayer_egl-Lens-shading-correction.patch
+        0009-software_isp-debayer_egl-10-bit-MHC-quad-box-downscale.patch
+        0010-ipa-simple-Chromaticity-vote-white-balance.patch
+        0011-sensor-LIBCAMERA_SKIP_LENS-keep-the-lens-closed.patch
+        0012-ipa-simple-Lux-keyed-tuning-tables.patch
+        0013-software_isp-swstats-Fewer-lines-on-big-frames.patch
+        0014-gstreamer-CSI-2-packed-10-bit-Bayer-caps.patch
+        0015-gstreamer-Do-not-spin-when-one-pool-is-empty.patch
+        0016-pipeline-simple-Select-the-capture-device-by-entity-name.patch
+        0017-pipeline-simple-Hardware-ISP-3A-for-the-Qualcomm-CAMSS-IFE.patch
+        0018-pipeline-simple-Gamma-on-the-Qualcomm-CAMSS-IFE.patch
+        0019-ipa-simple-Manual-white-balance-AwbEnable-ColourGains.patch
+        0020-camfocus-pipeline-simple-set-up-links-without-cached-flags.patch)
+sha512sums=('SKIP'
+            'a7c57d0b5c96f4240e6289c8dee96f1c137bb80be7d923b11f89bf9f2a56f07db888a3e1acd380dd59a1e890c5befd0a12d05f52b0ebf7c78fd46ad0800bb8eb'
+            '06c1e9980dd86ffffdd3a5a82ebcec359721ea3b9bbfabc828f3d4ecdd7cdd54d62274737f0d9bd3b5ff033383ccd757a29dfd674ab768261140f27671ee8dc6'
+            '688055a2533a3396e33085cf7c23ef7acc5865f4aa49f0b5baf6d0afed5ad007c0a98557affef04e244fae7d064ddd3477868d0e3ad2364ea475ccdd9babc26f'
+            'e1aa25072f3d54157cd896777b50b4700259cbcb65731e973077cf336437e62963a763893bfa94310d8e640844f965ae6760fb775ebe62b0b056708458b3cb4e'
+            '1f8d945902f5b865d14e2b6cff3655c70093250c218b298ec1a163e21fd14c56e5299a1cd76ae6c637df7e792a49291076a07e07a120cf87649f36af3541e9e0'
+            'c24293cab214738eed528fecaf742667bcfe35b17b72e0602c8263f018b06af29b030bd30cbc21c59664c79581366a155002f727e6c0a69cbbfda9aca46d93f5'
+            '15da8194d20a5da2488d4eb539d318b815397ae44e41d006e39083f263c0928b22dd0511bd7a474bc688cf8c60805e17fae20e47be939a772c22022d5e5aa223'
+            'fb16a37e391c6298cdb736c789c46afbdcaa565317e78901047003e91761a4a92d8084426c1b7b1e2e0e3f1d4c5cb84d097ed585bb8559b27a0741687c5929f1'
+            '5b94f8d60b8287db7bcf2f8982d372499cb0104c902a5f8bb239a1a5414f3f3fb65f3c5321bde5b6f63123884267aa5c9d76d9badb879aa39aba30cd6e1811cd'
+            '0656f95ec540fa377476580a52d2b0bcbf943905409c21ded05d182e56e6f3c70392b6f4b72276467e545246b734b43197405ff227e2189b824abb5b6181fa39'
+            '46b48a3f608be864f9a872452e97241e80da265d5c47c82070d8a7fffea4a83e85581149b78f5e0f12846784d6d93a4aaf5907c1cb5333a670fa77f5c81b7cfa'
+            '192d528d1f1baa8e1a424a9dd2da4531a4c7d3cdc833e5695901c188adced741b44a41c72c1fb60ff3eb38b0c83a9462d0b4173377103baa49072676202f1501'
+            '4c6edf7c549e19371b2d1f5216d97a82080dc2b70deb85cb5dcaf0aa66de9fecd70a972c932d9093276b089ac89db275c6f56dbaef83e967fb1a261d855f2543'
+            'aaa6a05e45da7996d9e16a1c403aeebf3bcc9716fef31ddeb67430c149506fb464e0d388f2dc3e5978f5e6e7c90b6532c3105beefd2eceea59f415ad3a770814'
+            'ff6c4341084df08bfc248dbc90c314efaa7d7551fe720fcd8ace1802d5833ed8f36608e774ef320cc302294061f3f60203b42d14e16fdf927ff48e5e9980fe5b'
+            '2faae6c0e8fbe16de833c0befb98cf69207f41036a360d349ed4ab961c05c75ccc91d9c3f0de0dbe9a17ffc7c4fc3dd7d951d9f398823ab781e946c1da0eef6f'
+            '3014469cd6cec6a2ec683245f2c5649873d524a835b16d906039456df3e457423cfc6bfbb7a21839b3047ecb6eadcf1fd3ac9e947171d2b15d3cb7dbd1580252'
+            'af44fef0a8acb0f7fe6d77e832b646fb112bfad9dc74c13f368ea1be7b00e66724ead48f05660930cb43d619e1f27ed301143c2fbb8d4b707b5b354f299082b2'
+            '4de24d2578d54e26c5909a65e8e463783c5860e6d96da995f033a4582d69a1c0b3048c51ac03509f90e897b0fdd10a252a37ac1a69376bae4cea0d3dfa3da49d'
+            '65e812dbb19fe728b7c4e560755855fc0b4f6724b8f154e56e4d63195c76ac692c862b5d698a208097e0e23266d9b27db9c14fd35733c6c607ed172ec7754f76')
+
+_pick() {
+  local p="$1" f d; shift
+  for f; do
+    d="$srcdir/$p/${f#$pkgdir/}"
+    mkdir -p "$(dirname "$d")"
+    mv "$f" "$d"
+    rmdir -p --ignore-fail-on-non-empty "$(dirname "$f")"
+  done
+}
+
+prepare() {
+  cd $pkgbase
+  patch -Np1 < ../0001-ipa-libipa-camera_sensor_helper-Add-OV08D10-helper.patch
+  patch -Np1 < ../0002-software_isp-debayer_egl-Invalidate-CPU-caches-of-the-output.patch
+  patch -Np1 < ../0003-libcamera-add-s5k3p9-helper-and-properties.patch
+  patch -Np1 < ../0004-libcamera-add-imx766-helper-and-properties.patch
+  patch -Np1 < ../0005-libcamera-add-ov02b10-helper-and-properties.patch
+  patch -Np1 < ../0006-software_isp-Add-lens-shading-correction.patch
+  patch -Np1 < ../0007-ipa-simple-Faster-AGC-ExposureValue-AeEnable-seeding.patch
+  patch -Np1 < ../0008-software_isp-debayer_egl-Lens-shading-correction.patch
+  patch -Np1 < ../0009-software_isp-debayer_egl-10-bit-MHC-quad-box-downscale.patch
+  patch -Np1 < ../0010-ipa-simple-Chromaticity-vote-white-balance.patch
+  patch -Np1 < ../0011-sensor-LIBCAMERA_SKIP_LENS-keep-the-lens-closed.patch
+  patch -Np1 < ../0012-ipa-simple-Lux-keyed-tuning-tables.patch
+  patch -Np1 < ../0013-software_isp-swstats-Fewer-lines-on-big-frames.patch
+  patch -Np1 < ../0014-gstreamer-CSI-2-packed-10-bit-Bayer-caps.patch
+  patch -Np1 < ../0015-gstreamer-Do-not-spin-when-one-pool-is-empty.patch
+  patch -Np1 < ../0016-pipeline-simple-Select-the-capture-device-by-entity-name.patch
+  patch -Np1 < ../0017-pipeline-simple-Hardware-ISP-3A-for-the-Qualcomm-CAMSS-IFE.patch
+  patch -Np1 < ../0018-pipeline-simple-Gamma-on-the-Qualcomm-CAMSS-IFE.patch
+  patch -Np1 < ../0019-ipa-simple-Manual-white-balance-AwbEnable-ColourGains.patch
+  patch -Np1 < ../0020-camfocus-pipeline-simple-set-up-links-without-cached-flags.patch
+  printf "%s\n" "$pkgver" > .tarball-version
+}
+
+build() {
+  arch-meson $pkgbase build -D v4l2=enabled -D tracing=disabled -D test=false -D werror=false \
+    -D documentation=disabled -D pycamera=disabled -D qcam=disabled -D lc-compliance=disabled \
+    -D pipelines=simple,uvcvideo -D ipas=simple -D rpi-awb-nn=disabled
+  meson compile -C build -j 4
+}
+
+package_libcamera() {
+  license=(Apache-2.0 CC0-1.0 'GPL-2.0-only WITH Linux-syscall-note' GPL-2.0-or-later LGPL-2.1-or-later
+    'GPL-2.0-or-later WITH Linux-syscall-note OR BSD-3-Clause' 'GPL-2.0-or-later WITH Linux-syscall-note OR MIT')
+  depends=(glibc gnutls libcamera-ipa libelf libgcc libglvnd libpisp libstdc++ libunwind libyaml libyuv sh
+    systemd-libs libudev.so)
+  optdepends=('gst-plugin-libcamera: GStreamer plugin' 'libcamera-tools: for applications')
+  provides=(libcamera.so libcamera-base.so)
+
+  meson install -C build --destdir "$pkgdir"
+  install -vDm 644 $pkgbase/LICENSES/{BSD-3-Clause,Linux-syscall-note,MIT}.txt -t "$pkgdir/usr/share/licenses/$pkgname/"
+  (
+    cd "$pkgdir"
+    rm -rf usr/share/doc
+    _pick $pkgbase-ipa usr/lib/libcamera/
+    _pick $pkgbase-tools usr/bin/{cam,libcamera-bug-report}
+    _pick gst-plugin-$pkgbase usr/lib/gstreamer-*
+  )
+}
+
+package_libcamera-ipa() {
+  pkgdesc+=" - signed IPA"
+  license=(BSD-2-Clause CC-BY-SA-4.0 CC0-1.0 GPL-2.0-or-later LGPL-2.1-or-later)
+  depends=(glibc libcamera libcamera.so libcamera-base.so libgcc libstdc++)
+  options=(!strip)
+  strip $pkgname/usr/lib/libcamera/*{.so,proxy}
+  for _lib in $pkgname/usr/lib/libcamera/*.so; do
+    $pkgbase/src/ipa/ipa-sign.sh "$(find build -type f -iname "*ipa-priv-key.pem")" "$_lib" "$_lib.sign"
+  done
+  mv -v $pkgname/* "$pkgdir"
+  install -vDm 644 $pkgbase/LICENSES/BSD-2-Clause.txt -t "$pkgdir/usr/share/licenses/$pkgname/"
+}
+
+package_libcamera-tools() {
+  pkgdesc+=" - tools"
+  license=(BSD-2-Clause CC0-1.0 GPL-2.0-or-later LGPL-2.1-or-later)
+  depends=(glibc libcamera libcamera.so libcamera-base.so libdrm libevent libgcc libjpeg-turbo libstdc++
+    libtiff libyaml sdl2)
+  mv -v $pkgname/* "$pkgdir"
+  install -vDm 644 $pkgbase/LICENSES/BSD-2-Clause.txt -t "$pkgdir/usr/share/licenses/$pkgname/"
+}
+
+package_gst-plugin-libcamera() {
+  pkgdesc="Multimedia graph framework - libcamera plugin"
+  license=(CC0-1.0 LGPL-2.1-or-later)
+  depends=(glib2 libglib-2.0.so libgobject-2.0.so glibc gst-plugins-base-libs gstreamer libcamera
+    libcamera.so libcamera-base.so libgcc libstdc++)
+  mv -v $pkgname/* "$pkgdir"
+}

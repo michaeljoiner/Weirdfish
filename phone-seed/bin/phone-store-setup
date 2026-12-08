@@ -1,0 +1,68 @@
+#!/bin/bash
+# phone-store-setup: app store for Linux phone apps = Bazaar + Flatpak + user-level Flathub.
+# Run as root (sudo). Idempotent. Images since 2026-11-18 ship all of this (rootfs/build-rootfs.sh, firstboot.sh);
+# this script is for older installs and repairs.
+#   sudo phone-store-setup [--user NAME] [--no-subvol]
+#
+# Steps marked [DOWNLOAD]:
+#   pacman flatpak bazaar + deps             about 10 MB (bazaar uses libadwaita, appstream, webkitgtk-6.0)
+#   Flathub appstream metadata               about 70 MB cache on the store's first refresh
+#   (every app you later install is a download; the org.gnome.Platform runtime is 400 to 800 MB the
+#    first time a GNOME app is installed, and is shared by all of them)
+#
+# Design (details in docs/APP-STORE.md):
+#  - Flathub is added for the USER only (flatpak --user). No polkit agent runs on this phone, so a
+#    system-wide install from the GUI would fail on the password prompt; user installs need none.
+#  - Bazaar lists Flatpak apps only and never touches pacman (no PackageKit; do not install it).
+#  - ~/.local/share/flatpak becomes its own btrfs subvolume inside @home: out of the per-turn
+#    snapshots (an undo does not delete installed apps, snapshots do not carry gigabytes).
+set -u
+PUSER=${PHONE_USER:-${SUDO_USER:-}}; SUBVOL=1
+while [ $# -gt 0 ]; do
+  case "$1" in --user) PUSER=$2; shift ;; --no-subvol) SUBVOL=0 ;; -h|--help) sed -n 2,18p "$0"; exit 0 ;; *) echo "unknown option $1" >&2; exit 2 ;; esac
+  shift
+done
+[ -n "$PUSER" ] || PUSER=$(getent passwd 1000 | cut -d: -f1)
+PHOME=$(getent passwd "$PUSER" | cut -d: -f6)
+[ "$(id -u)" = 0 ] || { echo "run as root: sudo $0" >&2; exit 1; }
+say() { printf '\n== %s\n' "$*"; }
+as_user() { sudo -u "$PUSER" env XDG_RUNTIME_DIR=/run/user/$(id -u "$PUSER") HOME="$PHOME" "$@"; }
+
+say "Packages [DOWNLOAD about 10 MB]"
+pacman -S --needed --noconfirm flatpak bazaar xdg-desktop-portal xdg-desktop-portal-gtk bubblewrap \
+  || { echo "pacman failed" >&2; exit 1; }
+# FUSE: flatpak's revokefs-fuse (used for some installs) needs the module (CONFIG_FUSE_FS=m here).
+install -d /etc/modules-load.d; printf 'fuse\n' > /etc/modules-load.d/phone-fuse.conf; modprobe fuse 2>/dev/null
+
+if [ "$SUBVOL" = 1 ] && [ "$(findmnt -no FSTYPE /home)" = btrfs ]; then
+  say "Flatpak storage subvolume"
+  d="$PHOME/.local/share/flatpak"
+  if [ ! -e "$d" ] || { [ -d "$d" ] && [ -z "$(ls -A "$d")" ] && ! btrfs subvolume show "$d" >/dev/null 2>&1; }; then
+    rmdir "$d" 2>/dev/null
+    as_user mkdir -p "$(dirname "$d")"
+    btrfs subvolume create "$d" >/dev/null && chown "$PUSER": "$d" && echo "  created $d as a subvolume"
+  else echo "  $d exists (subvolume or already in use); left alone"; fi
+fi
+
+say "Flathub (user remote) [DOWNLOAD about 10 MB]"
+as_user flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo \
+  && echo "  flathub added for $PUSER"
+as_user flatpak remote-list --user
+# A second, system-wide Flathub makes GNOME Software load and merge the 97 MB catalog twice (docs/APP-STORE.md,
+# "Speed"). Drop it while nothing is installed from it.
+if flatpak remotes --system --columns=name 2>/dev/null | grep -qx flathub && [ -z "$(flatpak list --system --columns=application 2>/dev/null)" ]; then
+  flatpak remote-delete --system flathub && echo "  removed the empty system-wide flathub"
+fi
+# Bazaar's automatic updates are off by default (io.github.kolunmi.Bazaar auto-update false): nothing downloads
+# unasked. GNOME Software, the store before 2026-11-18, is replaced: one store, one place for updates.
+if pacman -Q gnome-software >/dev/null 2>&1; then pacman -R --noconfirm gnome-software && echo "  removed gnome-software (Bazaar replaces it)"; fi
+
+say "Appstream cache"
+as_user flatpak update --user --appstream 2>&1 | tail -2
+
+say "Done"
+cat <<EOT
+  Bazaar                # open from the Apps grid, or: flatpak --user install flathub org.gnome.Calculator
+  Installed Flatpak apps appear in the Apps grid within 20 s (exports under ~/.local/share/flatpak/exports).
+  Check the arch: flatpak --user list --columns=application,arch
+EOT

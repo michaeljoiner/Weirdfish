@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Fri, 16 Oct 2026 20:50:00 -0700
+Subject: [PATCH] drm/msm/dpu: undo a vblank enable even after the encoder is unlinked
+
+msm runs drm's vblank enable/disable from a worker.
+dpu_crtc_disable() calls drm_crtc_vblank_off(), which queues the
+disable, and then unlinks every encoder from the crtc right away
+(dpu_encoder_assign_crtc(encoder, NULL)). When the worker runs,
+dpu_encoder_toggle_vblank_for_crtc() sees dpu_enc->crtc != crtc and
+returns, so the disable is lost while the matching enable was counted.
+
+On a command mode panel this leaks a reference on the phys encoder's
+vblank_refcount every time the display turns off with vblank in use (seen
+2 to 4 on the OnePlus 10T, where it is 0 or 1 when idle). The TE read
+pointer IRQ then stays registered across the power collapse, loses its
+interrupt enable, and is never registered again because the count never
+returns to zero: every drmWaitVBlank times out (EBUSY) and the
+compositor and WebKit fall back to timers at about 1 frame a second,
+until a reboot.
+
+Remember the crtc an enable was counted for and apply the disable for
+that crtc even when the encoder is no longer linked to it; ignore a
+second enable for the same crtc.
+---
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 1f20695..011fc68 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -192,6 +192,7 @@ struct dpu_encoder_virt {
+ 	bool intfs_swapped;
+ 
+ 	struct drm_crtc *crtc;
++	struct drm_crtc *vblank_crtc;
+ 	struct drm_connector *connector;
+ 
+ 	struct mutex enc_lock;
+@@ -1539,11 +1540,24 @@ void dpu_encoder_toggle_vblank_for_crtc(struct drm_encoder *drm_enc,
+ 
+ 	trace_dpu_enc_vblank_cb(DRMID(drm_enc), enable);
+ 
++	/*
++	 * drm's vblank enable and disable reach this function from msm's
++	 * vblank worker. dpu_crtc_disable() calls drm_crtc_vblank_off() and
++	 * then unlinks the encoder at once, so the disable usually arrives
++	 * after dpu_enc->crtc is NULL. Skipping it leaked the reference the
++	 * enable took: the command encoder's TE (vblank) IRQ then stayed
++	 * registered across the power collapse with its enable bit lost and
++	 * was never registered again, and every vblank wait timed out until a
++	 * reboot. Remember which crtc the enable was counted for, and undo it
++	 * for that crtc even when the encoder is no longer linked to it.
++	 */
+ 	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
+-	if (dpu_enc->crtc != crtc) {
++	if (enable ? (dpu_enc->crtc != crtc || dpu_enc->vblank_crtc == crtc) :
++		     dpu_enc->vblank_crtc != crtc) {
+ 		spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
+ 		return;
+ 	}
++	dpu_enc->vblank_crtc = enable ? crtc : NULL;
+ 	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
+ 
+ 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+-- 
+2.43.0

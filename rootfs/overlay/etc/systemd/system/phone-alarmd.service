@@ -1,0 +1,21 @@
+[Unit]
+Description=Alarms and timers: rings them and wakes the phone from suspend (shell/alarmd.py)
+After=systemd-user-sessions.service
+
+[Service]
+Type=simple
+User=phoneuser
+# CLOCK_REALTIME_ALARM timers need CAP_WAKE_ALARM, which a user unit cannot have.
+AmbientCapabilities=CAP_WAKE_ALARM
+CapabilityBoundingSet=CAP_WAKE_ALARM
+NoNewPrivileges=yes
+RuntimeDirectory=phone-alarmd
+RuntimeDirectoryMode=0700
+Environment=HOME=/home/phoneuser XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /home/phoneuser/phone/shell/alarmd.py
+Restart=always
+RestartSec=3
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

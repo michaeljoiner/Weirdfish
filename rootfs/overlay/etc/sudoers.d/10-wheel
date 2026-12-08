@@ -1,0 +1,2 @@
+# The owner can use sudo with a password. No NOPASSWD ALL anywhere.
+%wheel ALL=(ALL:ALL) ALL

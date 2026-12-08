@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Wed, 28 Oct 2026 12:00:00 -0700
+Subject: [PATCH] tee: qcomtee: take pool buffers above the buddy limit from CMA
+
+Loading a legacy QSEECOM trusted app through IQSEEComCompatAppLoader
+needs the signed image in one memory object. The fingerprint TA
+(uff_jv) is 9,838,200 bytes. The qcomtee shm pool uses
+alloc_pages_exact(), which cannot go past PAGE_SIZE << MAX_PAGE_ORDER
+(4 MiB here), and the inbound message buffer is capped at 4 MiB, so
+neither loadFromBuffer nor loadFromRegion can carry it.
+
+For pool allocations above the buddy limit, take one contiguous range
+from the default CMA area with dma_alloc_from_contiguous(), and hand it
+to the SHM bridge the same way the small buffers are. Free goes back
+with dma_release_from_contiguous(), chosen by size. Smaller buffers
+keep the old path.
+
+Needs CONFIG_DMA_CMA and qcomtee built in, CONFIG_QCOMTEE=y (dma_alloc_from_contiguous is
+not exported). The 10T has 268 MB of CMA.
+
+Draft (fingerprint lane, 2026-10-28), not compiled. `git apply --check`
+passes against drivers/tee/qcomtee/shm.c from torvalds/linux master of
+that day; check again against the build tree.
+---
+--- a/drivers/tee/qcomtee/shm.c
++++ b/drivers/tee/qcomtee/shm.c
+@@ -5,6 +5,7 @@
+ 
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
++#include <linux/dma-map-ops.h>
+ #include <linux/firmware/qcom/qcom_tzmem.h>
+ #include <linux/mm.h>
+ 
+@@ -114,15 +115,92 @@
+ 	return 0;
+ }
+ 
++/*
++ * The buddy allocator tops out at PAGE_SIZE << MAX_PAGE_ORDER (4 MiB with
++ * 4 KiB pages). Legacy QSEECOM apps such as the 9.4 MiB fingerprint TA are
++ * loaded from a memory object bigger than that, so larger pool buffers come
++ * from the CMA area instead. They are still one physically contiguous range,
++ * which is all the SHM bridge needs.
++ */
++#define QCOMTEE_BUDDY_MAX_SIZE	(PAGE_SIZE << MAX_PAGE_ORDER)
++
++static bool qcomtee_shm_is_cma(size_t size)
++{
++	return size > QCOMTEE_BUDDY_MAX_SIZE;
++}
++
++static int qcomtee_shm_alloc_cma(struct tee_shm *shm, size_t size)
++{
++	size_t nr_pages = PAGE_ALIGN(size) >> PAGE_SHIFT;
++	struct page *page, **pages;
++	size_t i;
++	int rc;
++
++	if (!IS_ENABLED(CONFIG_DMA_CMA))
++		return -ENOMEM;
++
++	page = dma_alloc_from_contiguous(NULL, nr_pages, 0, false);
++	if (!page)
++		return -ENOMEM;
++
++	pages = kcalloc(nr_pages, sizeof(*pages), GFP_KERNEL);
++	if (!pages) {
++		rc = -ENOMEM;
++		goto err_release;
++	}
++
++	for (i = 0; i < nr_pages; i++)
++		pages[i] = page + i;
++
++	shm->kaddr = page_address(page);
++	memset(shm->kaddr, 0, nr_pages * PAGE_SIZE);
++	shm->paddr = page_to_phys(page);
++	shm->size = nr_pages * PAGE_SIZE;
++	shm->pages = pages;
++	shm->num_pages = nr_pages;
++
++	rc = qcomtee_shm_register(shm->ctx, shm, pages, nr_pages,
++				  (unsigned long)shm->kaddr);
++	if (rc)
++		goto err_free_pages;
++
++	return 0;
++
++err_free_pages:
++	kfree(pages);
++	shm->pages = NULL;
++	shm->kaddr = NULL;
++err_release:
++	dma_release_from_contiguous(NULL, page, nr_pages);
++
++	return rc;
++}
++
++static void qcomtee_shm_free_cma(struct tee_shm *shm)
++{
++	qcomtee_shm_unregister(shm->ctx, shm);
++	dma_release_from_contiguous(NULL, virt_to_page(shm->kaddr),
++				    shm->num_pages);
++	shm->kaddr = NULL;
++	kfree(shm->pages);
++	shm->pages = NULL;
++}
++
+ static int pool_op_alloc(struct tee_shm_pool *pool, struct tee_shm *shm,
+ 			 size_t size, size_t align)
+ {
++	if (qcomtee_shm_is_cma(PAGE_ALIGN(size)))
++		return qcomtee_shm_alloc_cma(shm, size);
++
+ 	return tee_dyn_shm_alloc_helper(shm, size, align, qcomtee_shm_register);
+ }
+ 
+ static void pool_op_free(struct tee_shm_pool *pool, struct tee_shm *shm)
+ {
+-	tee_dyn_shm_free_helper(shm, qcomtee_shm_unregister);
++	if (qcomtee_shm_is_cma(shm->size))
++		qcomtee_shm_free_cma(shm);
++	else
++		tee_dyn_shm_free_helper(shm, qcomtee_shm_unregister);
+ }
+ 
+ static void pool_op_destroy_pool(struct tee_shm_pool *pool)

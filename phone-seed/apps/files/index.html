@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en" class="pk"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Files</title>
+<link rel="stylesheet" href="/theme/fonts.css">
+<link rel="stylesheet" href="/theme/theme.css">
+<link rel="stylesheet" href="/theme/app-kit.css">
+<link rel="stylesheet" href="style.css">
+</head><body>
+<!-- the reference layout of the phone's apps (docs/APP-DESIGN.md): nav row, large title, search, tab bar -->
+<section id="tab-recents" class="pk-app pk-has-tabs">
+  <header class="pk-header"><div class="pk-nav"><div class="pk-nav-title"></div><button class="pk-tb" id="rc-select">Select</button></div>
+    <h1 class="pk-title">Recents</h1><div id="rc-search"></div></header>
+  <div class="pk-scroll" id="rc-scroll"></div>
+</section>
+<section id="tab-browse" class="pk-app pk-has-tabs" hidden>
+  <header class="pk-header"><div class="pk-nav"><div class="pk-nav-title"></div></div>
+    <h1 class="pk-title">Browse</h1><div id="br-search"></div></header>
+  <div class="pk-scroll" id="br-scroll"></div>
+</section>
+<section id="tab-clean" class="pk-app pk-has-tabs" hidden>
+  <header class="pk-header"><div class="pk-nav"><div class="pk-nav-title"></div></div>
+    <h1 class="pk-title">Clean</h1></header>
+  <div class="pk-scroll" id="cl-scroll"></div>
+</section>
+<nav id="tabs" class="pk-tabbar">
+  <button data-tab="recents"><span>Recents</span></button>
+  <button data-tab="browse"><span>Browse</span></button>
+  <button data-tab="clean"><span>Clean</span></button>
+</nav>
+<div id="screens"></div>
+<div id="selbar" hidden></div>
+<section id="preview" class="media-ui" hidden>
+  <div id="pv-stage"></div>
+  <div id="pv-top" class="chrome top"><button class="vb" id="pv-close" aria-label="Close"></button><div class="vt"><b id="pv-title"></b><span id="pv-sub"></span></div><button class="vb" id="pv-prev" aria-label="Previous"></button><button class="vb" id="pv-next" aria-label="Next"></button></div>
+  <div id="pv-bar" class="chrome bottom"></div>
+</section>
+<div id="toast" class="pk-toast f-act" role="status"></div>
+<script src="/theme/app-kit.js"></script>
+<script src="app.js"></script>
+</body></html>

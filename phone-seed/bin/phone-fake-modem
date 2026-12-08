@@ -1,0 +1,47 @@
+#!/bin/bash
+# phone-fake-modem: a pretend SIM and network for checking the cellular screens on a phone with no SIM
+# (docs/MODEM.md "Fake modem"; shell/fakemodem.mjs). phone-server answers its ModemManager questions from the fake while
+# it is on: Settings > Cellular, the status bars, the Phone app's call screens (lock screen too), Messages. Nothing reaches
+# the real modem or a network. The fake SIM's automatic APN is written to the real "mobile" connection and put back by
+# "off". Off by itself at reboot (the flag file is in $XDG_RUNTIME_DIR). Runs as the phone user; no sudo.
+#
+#   phone-fake-modem on [SCENARIO]     start (default: ready). Scenarios: ready, searching, roaming, weak, denied, pin,
+#                                      puk, missing, error
+#   phone-fake-modem state SCENARIO    switch scenario (ends any call)
+#   phone-fake-modem call [NUMBER]     an incoming call (rings like a real one: screen, ringtone, vibration)
+#   phone-fake-modem answer            the far end answers the call the phone placed
+#   phone-fake-modem end               the far end hangs up
+#   phone-fake-modem sms [FROM] TEXT   a text arrives (Messages stores it and notifies)
+#   phone-fake-modem signal 0..100     signal quality
+#   phone-fake-modem audio loopback    a fake call that goes active switches the REAL ADSP voice path on, in loopback: the
+#                                      mic comes back in the earpiece 1 s later (needs the voice image; off: audio off)
+#   phone-fake-modem status            what the fake holds (calls, texts the phone sent)
+#   phone-fake-modem off               stop; the real modem's state comes back
+#
+# The fake SIM's PIN is 1234 and its PUK 12345678. A text containing "fail" fails to send.
+set -u
+RUN=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+FLAG=$RUN/phone-fake-modem
+API=${PHONE_API:-http://127.0.0.1:7777}
+post() {
+  curl -s -m 30 -H "@$RUN/phone-api-header" -H 'Content-Type: application/json' -X POST --data-binary "$1" "$API/api/cellular/fake"
+  echo
+}
+json() { python3 -c 'import json,sys; a=sys.argv[1:]; print(json.dumps(dict(zip(a[::2], [json.loads(v) if v in ("true","false") or v.lstrip("-").isdigit() else v for v in a[1::2]]))))' "$@"; }
+case "${1:-}" in
+  on)
+    touch "$FLAG"
+    post "$(json on true scenario "${2:-ready}")"
+    echo "fake modem on: SIM PIN 1234, PUK 12345678; 'phone-fake-modem off' to stop" >&2 ;;
+  off) post '{"on":false}'; rm -f "$FLAG" ;;
+  state) post "$(json scenario "${2:?scenario}")" ;;
+  call) post "$(json call in number "${2:-+15550102020}")" ;;
+  answer) post '{"call":"answer"}' ;;
+  end) post '{"call":"end"}' ;;
+  sms)
+    if [ $# -ge 3 ]; then post "$(json sms in from "$2" text "$3")"; else post "$(json sms in text "${2:-Test text from the fake modem}")"; fi ;;
+  signal) post "$(json signal "${2:?0..100}")" ;;
+  audio) post "$(json audio "${2:?loopback or off}")" ;;
+  status) post '{}' ;;
+  *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

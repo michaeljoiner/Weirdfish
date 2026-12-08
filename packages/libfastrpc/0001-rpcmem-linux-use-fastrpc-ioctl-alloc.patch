@@ -1,0 +1,15 @@
+--- a/src/rpcmem_linux.c
++++ b/src/rpcmem_linux.c
+@@ -88,7 +88,11 @@ void rpcmem_init() {
+   pthread_mutex_init(&rpcmt, 0);
+   pthread_mutex_lock(&rpcmt);
+ 
+-  dmafd = open(DMA_HEAP_NAME, O_RDONLY | O_CLOEXEC);
++  if (getenv("FASTRPC_USE_DMA_HEAP")) {
++    dmafd = open(DMA_HEAP_NAME, O_RDONLY | O_CLOEXEC);
++  } else {
++    dmafd = -1;
++  }
+   if (dmafd < 0) {
+     FARF(ALWAYS, "Warning %d: Unable to open %s, falling back to fastrpc ioctl\n", errno, DMA_HEAP_NAME);
+     /*

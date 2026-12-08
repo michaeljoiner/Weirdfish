@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""phone-carrier-profile: pick the modem carrier profile (MCFG software MBN) that fits the SIM.
+
+  phone-carrier-profile table [-o FILE] [FWDIR]   build the MCC/MNC table from the firmware's mcfg_sw folder
+  phone-carrier-profile pick MCC MNC              print the profile the table gives for a network
+  phone-carrier-profile list                      profiles the modem shows (25 at most), with status
+  phone-carrier-profile status                    the active and pending profile
+  phone-carrier-profile info NAME|ID|PATH         ask the modem whether it holds this profile
+  phone-carrier-profile select NAME|ID|PATH       select and activate it (loads the file first if the modem lacks it)
+  phone-carrier-profile deactivate                back to no carrier profile
+  phone-carrier-profile delete NAME|ID|PATH       remove it from the modem's storage
+  phone-carrier-profile load PATH                 load one MBN file
+  phone-carrier-profile apply                     what phone-cellular runs when a SIM is ready
+
+The table is generated on the phone from the owner's own firmware (the MBN files cannot be redistributed):
+every mcfg_sw.mbn ends in a trailer with the carrier name, an MCC/MNC list and an ICCID prefix (IIN) list.
+A profile's ID in the modem is the SHA1 of its file.
+
+Nothing here is written to flash: rmtfs runs with -r, so the modem's storage changes live in RAM and are gone
+after a reboot or an rmtfs restart. `apply` therefore runs again at every boot.
+Never prints or logs the IMSI, ICCID or IMEI. The ICCID is read to compare its first digits and then dropped.
+Needs root for everything that talks to the modem.
+"""
+import hashlib
+import os
+import struct
+import subprocess
+import sys
+import time
+
+FWDIR = "/usr/lib/firmware-modem/modem_pr/mcfg/configs/mcfg_sw"
+TABLE = "/var/lib/phone/carrier-profiles.tsv"
+STATE = "/run/phone-carrier-profile"
+OFF = "/etc/phone/carrier-profile.off"       # touch this file to keep `apply` from changing anything
+
+
+# ---- table --------------------------------------------------------------------------------------------------
+
+def trailer(data):
+    """TLVs of the MCFG trailer: u8 type, u16 length, data. 3 name, 4 IIN list, 6 MCC/MNC list."""
+    i = data.rfind(b"MCFG_TRL")
+    out = {}
+    if i < 0:
+        return out
+    t, o = data[i + 8:], 0
+    while o + 3 <= len(t):
+        ty, ln = struct.unpack_from("<BH", t, o)
+        if ty == 9 or o + 3 + ln > len(t):
+            break
+        out.setdefault(ty, t[o + 3:o + 3 + ln])
+        o += 3 + ln
+    return out
+
+
+def u_list(b, fmt):
+    """List payload: u8 flag, u8 count, then count entries."""
+    if not b or len(b) < 2:
+        return []
+    n, size = b[1], struct.calcsize(fmt)
+    return [struct.unpack_from(fmt, b, 2 + size * i) for i in range(n) if 2 + size * (i + 1) <= len(b)]
+
+
+def build_table(fwdir):
+    stock = {}
+    try:
+        with open(os.path.join(fwdir, "oem_sw.txt"), errors="replace") as f:
+            for n, line in enumerate(x.strip() for x in f):
+                if line:
+                    stock[line] = n
+    except OSError:
+        pass
+    rows = []
+    for dp, _, files in sorted(os.walk(fwdir)):
+        if "mcfg_sw.mbn" not in files:
+            continue
+        path = os.path.join(dp, "mcfg_sw.mbn")
+        with open(path, "rb") as f:
+            data = f.read()
+        t = trailer(data)
+        rel = os.path.relpath(path, os.path.dirname(fwdir))
+        rows.append({
+            "name": t.get(3, b"").decode("latin1").strip("\0 ") or "?",
+            "id": hashlib.sha1(data).hexdigest(),
+            "stock": stock.get(rel, -1),
+            "plmn": u_list(t.get(6), "<HH"),
+            "iin": [x[0] for x in u_list(t.get(4), "<I")],
+            "path": os.path.relpath(path, fwdir),
+        })
+    return rows
+
+
+def write_table(rows, out):
+    lines = ["# name\tid (sha1 of the file)\tline in oem_sw.txt (-1: not in the stock list)\tMCC-MNC list\tIIN list\tpath"]
+    for r in rows:
+        lines.append("\t".join([
+            r["name"], r["id"], str(r["stock"]),
+            ",".join("%03d-%d" % p for p in r["plmn"]) or "-",
+            ",".join(str(i) for i in r["iin"]) or "-", r["path"]]))
+    text = "\n".join(lines) + "\n"
+    if out == "-":
+        sys.stdout.write(text)
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    with open(out + ".tmp", "w") as f:
+        f.write(text)
+    os.replace(out + ".tmp", out)
+
+
+def read_table(path=TABLE):
+    rows = []
+    with open(path) as f:
+        for line in f:
+            if line.startswith("#") or not line.strip():
+                continue
+            name, cid, stock, plmn, iin, rel = line.rstrip("\n").split("\t")
+            rows.append({
+                "name": name, "id": cid, "stock": int(stock), "path": rel,
+                "plmn": [tuple(int(v) for v in p.split("-")) for p in plmn.split(",")] if plmn != "-" else [],
+                "iin": [int(v) for v in iin.split(",")] if iin != "-" else []})
+    return rows
+
+
+def table():
+    """The table, rebuilt when it is missing or older than the firmware's profile list."""
+    try:
+        if os.path.getmtime(TABLE) >= os.path.getmtime(os.path.join(FWDIR, "oem_sw.txt")):
+            return read_table()
+    except OSError:
+        pass
+    rows = build_table(FWDIR)
+    try:
+        write_table(rows, TABLE)
+    except OSError:
+        pass
+    return rows
+
+
+def pick(rows, mcc, mnc, iccid=""):
+    """Best profile for a network. Order: not a lab or test file, ICCID prefix (IIN) match, in the stock
+    list, the longer MCC/MNC plus IIN list (a host network before the MVNOs on it: the files carry no GID1 or
+    SPN, so an MVNO SIM gets its own profile only when its IIN is in no host list), later line in the stock
+    list. Returns (row, other candidates)."""
+    cand = [r for r in rows if (mcc, mnc) in r["plmn"]]
+
+    def score(r):
+        lab = any(w in r["path"] for w in ("/Lab/", "/Test/", "/CBRS/"))
+        iin = bool(iccid) and any(iccid.startswith(str(i)) for i in r["iin"])
+        return (not lab, iin, r["stock"] >= 0, len(r["plmn"]) + len(r["iin"]), r["stock"])
+    cand.sort(key=score, reverse=True)
+    return (cand[0], cand[1:]) if cand else (None, [])
+
+
+def resolve(rows, what):
+    """A profile row from a name, a 40 digit hex ID or a path."""
+    w = what.replace(":", "").lower()
+    for r in rows:
+        if r["id"] == w or r["name"] == what or r["path"] == what or os.path.join(FWDIR, r["path"]) == what:
+            return r
+    if os.path.isfile(what):
+        with open(what, "rb") as f:
+            data = f.read()
+        return {"name": trailer(data).get(3, b"?").decode("latin1"), "id": hashlib.sha1(data).hexdigest(),
+                "path": what, "stock": -1, "plmn": [], "iin": []}
+    if len(w) == 40 and all(c in "0123456789abcdef" for c in w):
+        return {"name": "?", "id": w, "path": "", "stock": -1, "plmn": [], "iin": []}
+    sys.exit("no profile called %s in the table" % what)
+
+
+# ---- modem (QMI PDC over QRTR) ----------------------------------------------------------------------------------
+
+class Pdc:
+    """Blocking wrapper around libqmi's PDC client. Every PDC answer arrives as an indication."""
+
+    def __init__(self):
+        import gi
+        gi.require_version("Qmi", "1.0")
+        gi.require_version("Qrtr", "1.0")
+        from gi.repository import GLib, Qmi, Qrtr
+        self.GLib, self.Qmi = GLib, Qmi
+        self.loop = GLib.MainLoop()
+        self.token = int(time.time()) & 0xffff
+        bus = self._wait(lambda cb: Qrtr.Bus.new(5000, None, cb), Qrtr.Bus.new_finish)
+        node = bus.peek_node(0)
+        if node is None:
+            raise RuntimeError("no QRTR node 0 (is the modem up?)")
+        self.bus = bus
+        self.dev = self._wait(lambda cb: Qmi.Device.new_from_node(node, None, cb), Qmi.Device.new_from_node_finish)
+        flags = Qmi.DeviceOpenFlags.AUTO | Qmi.DeviceOpenFlags.EXPECT_INDICATIONS
+        self._wait(lambda cb: self.dev.open(flags, 15, None, cb), self.dev.open_finish)
+        self.cli = self._wait(lambda cb: self.dev.allocate_client(Qmi.Service.PDC, Qmi.CID_NONE, 10, None, cb),
+                              self.dev.allocate_client_finish)
+        self.SW = Qmi.PdcConfigurationType.SOFTWARE
+
+    def _wait(self, start, finish):
+        box = {}
+
+        def cb(src, res, *_):
+            try:
+                box["v"] = finish(res)
+            except Exception as e:      # GLib.Error
+                box["e"] = e
+            self.loop.quit()
+        start(cb)
+        self.loop.run()
+        if "e" in box:
+            raise RuntimeError(box["e"].message)
+        return box.get("v")
+
+    def close(self):
+        try:
+            self._wait(lambda cb: self.dev.release_client(self.cli, self.Qmi.DeviceReleaseClientFlags.RELEASE_CID,
+                                                          10, None, cb), self.dev.release_client_finish)
+        except Exception:
+            pass
+
+    def _call(self, send, finish, signal, timeout=30):
+        """Send a request, check its response, then wait for the indication `signal`. Returns the indication."""
+        box = {}
+
+        def on_ind(_cli, out):
+            box["ind"] = out
+            self.loop.quit()
+
+        def on_resp(_cli, res):
+            try:
+                finish(res).get_result()
+            except Exception as e:
+                box["e"] = e
+                self.loop.quit()
+
+        def on_timeout():
+            box["e"] = RuntimeError("no answer from the modem in %d s" % timeout)
+            self.loop.quit()
+            return False
+        h = self.cli.connect(signal, on_ind)
+        t = self.GLib.timeout_add_seconds(timeout, on_timeout)
+        send(on_resp)
+        self.loop.run()
+        self.cli.disconnect(h)
+        if "ind" in box or not isinstance(box.get("e"), RuntimeError):
+            self.GLib.source_remove(t)
+        if "ind" not in box:
+            e = box["e"]
+            raise RuntimeError(getattr(e, "message", str(e)))
+        err = box["ind"].get_indication_result()
+        if err:
+            raise RuntimeError("QMI error %d" % err)
+        return box["ind"]
+
+    def _tok(self):
+        self.token = (self.token + 1) & 0xffffffff
+        return self.token
+
+    def selected(self):
+        """(active id, pending id) as hex, or None."""
+        inp = self.Qmi.MessagePdcGetSelectedConfigInput.new()
+        inp.set_config_type(self.SW)
+        inp.set_token(self._tok())
+        try:
+            ind = self._call(lambda cb: self.cli.get_selected_config(inp, 10, None, cb),
+                             self.cli.get_selected_config_finish, "get-selected-config")
+        except RuntimeError as e:
+            if "QMI error" in str(e):       # the modem answers with an error when nothing is selected
+                return None, None
+            raise
+        out = []
+        for get in (ind.get_active_id, ind.get_pending_id):
+            try:
+                out.append(bytes(get()).hex() or None)
+            except Exception:
+                out.append(None)
+        return tuple(out)
+
+    def info(self, cid):
+        """(description, size, version) or None when the modem does not hold this ID."""
+        inp = self.Qmi.MessagePdcGetConfigInfoInput.new()
+        inp.set_type_with_id_v2(self.SW, list(bytes.fromhex(cid)))
+        inp.set_token(self._tok())
+        try:
+            ind = self._call(lambda cb: self.cli.get_config_info(inp, 10, None, cb),
+                             self.cli.get_config_info_finish, "get-config-info")
+        except RuntimeError as e:
+            if "QMI error" in str(e):
+                return None
+            raise
+        return ind.get_description(), ind.get_total_size(), ind.get_version()
+
+    def listed(self):
+        """IDs the modem lists (it shows 25 at most). Through qmicli: the GI binding cannot unpack this array."""
+        out = subprocess.run(["qmicli", "-d", "qrtr://0", "--pdc-list-configs=software"],
+                             capture_output=True, text=True).stdout
+        return [line.split("ID:")[1].strip().replace(":", "").lower() for line in out.splitlines() if "ID:" in line]
+
+    def select(self, cid):
+        inp = self.Qmi.MessagePdcSetSelectedConfigInput.new()
+        inp.set_type_with_id_v2(self.SW, list(bytes.fromhex(cid)))
+        inp.set_token(self._tok())
+        self._call(lambda cb: self.cli.set_selected_config(inp, 10, None, cb),
+                   self.cli.set_selected_config_finish, "set-selected-config")
+
+    def activate(self):
+        inp = self.Qmi.MessagePdcActivateConfigInput.new()
+        inp.set_config_type(self.SW)
+        inp.set_token(self._tok())
+        self._call(lambda cb: self.cli.activate_config(inp, 10, None, cb),
+                   self.cli.activate_config_finish, "activate-config", timeout=60)
+
+    def deactivate(self):
+        inp = self.Qmi.MessagePdcDeactivateConfigInput.new()
+        inp.set_config_type(self.SW)
+        inp.set_token(self._tok())
+        self._call(lambda cb: self.cli.deactivate_config(inp, 10, None, cb),
+                   self.cli.deactivate_config_finish, "deactivate-config", timeout=60)
+
+    def delete(self, cid):
+        inp = self.Qmi.MessagePdcDeleteConfigInput.new()
+        inp.set_config_type(self.SW)
+        inp.set_id(list(bytes.fromhex(cid)))
+        inp.set_token(self._tok())
+        # libqmi has no delete-config indication signal: the response is the answer
+        self._wait(lambda cb: self.cli.delete_config(inp, 10, None, cb), self.cli.delete_config_finish).get_result()
+
+    def load(self, path):
+        """Chunks of 0x400 bytes; the modem asks for the next one with an indication carrying what is left."""
+        with open(path, "rb") as f:
+            data = f.read()
+        cid, off = list(hashlib.sha1(data).digest()), 0
+        while True:
+            inp = self.Qmi.MessagePdcLoadConfigInput.new()
+            inp.set_token(self._tok())
+            inp.set_config_chunk(self.SW, cid, len(data), list(data[off:off + 0x400]))
+            off += 0x400
+            ind = self._call(lambda cb: self.cli.load_config(inp, 10, None, cb),
+                             self.cli.load_config_finish, "load-config")
+            reset = False
+            try:
+                reset = ind.get_frame_reset()
+            except Exception:           # GLib.Error (a RuntimeError): the field is optional
+                pass
+            if reset:
+                raise RuntimeError("the modem asked for a frame reset")
+            if ind.get_remaining_size() == 0:
+                return
+
+
+def ensure_selected(pdc, row, log):
+    """Make `row` the active profile. Returns True when it is active at the end."""
+    active, _ = pdc.selected()
+    if active == row["id"]:
+        log("%s is already active" % row["name"])
+        return True
+    if pdc.info(row["id"]) is None:
+        path = row["path"] if os.path.isabs(row["path"]) else os.path.join(FWDIR, row["path"])
+        log("the modem does not hold %s, loading %s" % (row["name"], row["path"]))
+        pdc.load(path)
+    pdc.select(row["id"])
+    pdc.activate()
+    for _ in range(20):
+        try:
+            active, pending = pdc.selected()
+        except RuntimeError:
+            active = pending = None     # the modem may restart its services while it applies a profile
+        if active == row["id"]:
+            log("%s is now active" % row["name"])
+            return True
+        time.sleep(1)
+    log("%s was selected but the modem does not report it active (pending: %s)"
+        % (row["name"], "yes" if pending == row["id"] else "no"))
+    return False
+
+
+# ---- SIM ------------------------------------------------------------------------------------------------------
+
+def mm(*args):
+    return subprocess.run(["mmcli"] + list(args), capture_output=True, text=True).stdout
+
+
+def kv(text, key):
+    for line in text.splitlines():
+        k, _, v = line.partition(":")
+        if k.strip() == key:
+            return v.strip()
+    return ""
+
+
+def sim_ids(wait):
+    """(mcc, mnc, iccid) of the SIM from ModemManager, or None. The ICCID never leaves this process."""
+    for _ in range(max(wait, 1)):
+        sim = kv(mm("-m", "any", "-K"), "modem.generic.sim")
+        if sim and sim != "--":
+            s = mm("-i", sim, "-K")
+            code = kv(s, "sim.properties.operator-code")
+            if len(code) in (5, 6) and code.isdigit():
+                iccid = kv(s, "sim.properties.iccid")
+                return int(code[:3]), int(code[3:]), iccid if iccid.isdigit() else ""
+        time.sleep(1)
+    return None
+
+
+def apply():
+    def log(msg):
+        print(msg, flush=True)
+    if os.path.exists(OFF):
+        log("%s exists: not touching the carrier profile" % OFF)
+        return 0
+    # one apply at a time: the boot call and a tray event can arrive together; the second waits, then finds
+    # the state file and does nothing
+    import fcntl
+    lock = open(STATE + ".lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    ids = sim_ids(int(os.environ.get("CARRIER_PROFILE_WAIT", "90")))
+    if not ids:
+        log("no SIM operator code from ModemManager: nothing to do")
+        return 0
+    mcc, mnc, iccid = ids
+    row, others = pick(table(), mcc, mnc, iccid)
+    del iccid
+    if not row:
+        log("no carrier profile for MCC %03d MNC %d in the firmware: the modem keeps its own choice" % (mcc, mnc))
+        return 0
+    key = "%03d-%d %s" % (mcc, mnc, row["id"])
+    try:
+        with open(STATE) as f:
+            if f.read().strip() == key:
+                log("%s was already applied for MCC %03d MNC %d since boot" % (row["name"], mcc, mnc))
+                return 0
+    except OSError:
+        pass
+    log("MCC %03d MNC %d: profile %s (%d other candidates)" % (mcc, mnc, row["name"], len(others)))
+    pdc = Pdc()
+    try:
+        ok = ensure_selected(pdc, row, log)
+    finally:
+        pdc.close()
+    if ok:
+        with open(STATE, "w") as f:
+            f.write(key + "\n")
+    return 0 if ok else 1
+
+
+# ---- command line ---------------------------------------------------------------------------------------------
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "status"
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    if cmd == "table":
+        args, out = argv[2:], TABLE
+        if "-o" in args:
+            i = args.index("-o")
+            out = args[i + 1]
+            del args[i:i + 2]
+        rows = build_table(args[0] if args else FWDIR)
+        write_table(rows, out)
+        if out != "-":
+            print("%d profiles, %d MCC/MNC pairs -> %s"
+                  % (len(rows), len({p for r in rows for p in r["plmn"]}), out))
+        return 0
+    if cmd == "pick":
+        row, others = pick(table(), int(argv[2]), int(argv[3]))
+        if not row:
+            print("no profile")
+            return 1
+        print("%s\t%s\t%s" % (row["name"], row["id"], row["path"]))
+        for r in others:
+            print("  also: %s\t%s" % (r["name"], r["path"]))
+        return 0
+    if cmd == "apply":
+        return apply()
+
+    rows = table()
+    names = {r["id"]: r["name"] for r in rows}
+    pdc = Pdc()
+    try:
+        if cmd == "status":
+            active, pending = pdc.selected()
+            print("active:  %s" % (names.get(active, active) if active else "none"))
+            print("pending: %s" % (names.get(pending, pending) if pending else "none"))
+        elif cmd == "list":
+            active, _ = pdc.selected()
+            for cid in pdc.listed():
+                print("%s %s %s" % ("*" if cid == active else " ", cid, names.get(cid, "?")))
+        elif cmd == "info":
+            row = resolve(rows, argv[2])
+            got = pdc.info(row["id"])
+            if not got:
+                print("%s (%s): not in the modem" % (row["name"], row["id"]))
+                return 1
+            print("%s (%s): in the modem as \"%s\", %d bytes, version 0x%X" % (row["name"], row["id"], *got))
+        elif cmd == "select":
+            return 0 if ensure_selected(pdc, resolve(rows, argv[2]), print) else 1
+        elif cmd == "deactivate":
+            pdc.deactivate()
+            print("deactivated")
+        elif cmd == "delete":
+            row = resolve(rows, argv[2])
+            pdc.delete(row["id"])
+            print("deleted %s" % row["name"])
+        elif cmd == "load":
+            pdc.load(argv[2])
+            print("loaded %s" % argv[2])
+        else:
+            print(__doc__)
+            return 2
+    finally:
+        pdc.close()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except RuntimeError as e:
+        print("error: %s" % e, file=sys.stderr)
+        sys.exit(1)

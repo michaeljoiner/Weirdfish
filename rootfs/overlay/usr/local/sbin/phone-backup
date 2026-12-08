@@ -1,0 +1,188 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# phone-backup: encrypted off-phone backup of the owner's home to the owner's Mac (issue #669, board #58, 2026-11-06).
+#
+# The Mac drives it (port/tools/phone-backup/backup): it starts a rest-server bound to its own 127.0.0.1 in append-only
+# mode, opens `ssh -R 127.0.0.1:18765:...` to the phone as root and runs `phone-backup run` here. So nothing listens on
+# the network on either side, and the phone reaches the Mac only through that tunnel, only while the Mac holds it.
+# restic encrypts here (AES-256 + Poly1305; key in /var/lib/phone-backup/key, root 0600, outside /home), so the Mac
+# stores only ciphertext. Append-only on the Mac means code on the phone (root agents included) can add snapshots but
+# not delete or rewrite old ones; pruning runs on the Mac with the owner's copy of the key (the login Keychain).
+#
+# What is backed up: /home/phoneuser from a read-only btrfs snapshot (a consistent point in time; SQLite files are not
+# half written), minus caches and things that download again (/etc/phone/backup-excludes); Wi-Fi connections
+# (/etc/NetworkManager/system-connections) and Bluetooth pairings (/var/lib/bluetooth). Not: the passcode
+# state (/home/.phone-lock, outside /home/phoneuser: it holds the Passwords pepper too), /etc/shadow, fingerprints (they live in the sensor's TrustZone store), the root filesystem
+# (rebuilt by flashing; the package and unit lists go into the meta snapshot so it can be matched).
+# The backup holds the owner's logins (browser cookies, agent logins, Wi-Fi passwords): it is as safe as the key.
+#
+#   phone-backup run [--dry-run]   back up now (RESTIC_REPOSITORY from the environment: the Mac's tunnel)
+#   phone-backup sizes             biggest folders under /home/phoneuser (before excludes), to tune the excludes
+#   phone-backup key-set           read the key from stdin into /var/lib/phone-backup/key (the Mac sends it)
+#   phone-backup restore SNAP      restore a home snapshot into /home/.phone-restore (staging, never over /home/phoneuser)
+#   phone-backup status            the last run (JSON)
+#
+# Test on the Mac without a phone: PHONE_BACKUP_TEST=1 with PHONE_BACKUP_HOME, PHONE_BACKUP_STATE and
+# PHONE_BACKUP_EXCLUDES pointing at a scratch tree (no btrfs snapshot, no mount namespace, no root).
+set -euo pipefail
+STATE=${PHONE_BACKUP_STATE:-/var/lib/phone-backup}
+KEY=$STATE/key
+EXCL=${PHONE_BACKUP_EXCLUDES:-/etc/phone/backup-excludes}
+HOMEDIR=${PHONE_BACKUP_HOME:-/home/phoneuser}
+SNAP=${PHONE_BACKUP_SNAP:-/home/.phone-backup-snap}
+STAGE=${PHONE_BACKUP_STAGE:-/home/.phone-restore}
+TEST=${PHONE_BACKUP_TEST:-0}
+HOSTTAG=${PHONE_BACKUP_HOSTNAME:-10t}
+EXTRA=(/etc/NetworkManager/system-connections /var/lib/bluetooth)
+[ "$TEST" = 1 ] && EXTRA=()
+SAMPLE_N=${PHONE_BACKUP_SAMPLE:-300}
+
+export RESTIC_PASSWORD_FILE=$KEY
+export RESTIC_CACHE_DIR=${RESTIC_CACHE_DIR:-/var/cache/phone-backup}
+[ "$TEST" = 1 ] && export RESTIC_CACHE_DIR=$STATE/cache
+export GOMAXPROCS=${GOMAXPROCS:-4}      # leave the shell its cores
+RESTIC=${RESTIC:-restic}
+
+die() { echo "phone-backup: $*" >&2; exit 1; }
+need_root() { [ "$TEST" = 1 ] || [ "$(id -u)" = 0 ] || die "run as root (the Mac runs it through phone-ssh)"; }
+need_restic() { command -v "$RESTIC" >/dev/null || die "restic is not installed (pacman -S restic)"; }
+need_key() { [ -s "$KEY" ] || die "no key in $KEY (the Mac sends it: port/tools/phone-backup/backup --init)"; }
+need_repo() { [ -n "${RESTIC_REPOSITORY:-}" ] || die "RESTIC_REPOSITORY is not set (the Mac sets it to its tunnel)"; }
+low() { if [ "$TEST" = 1 ]; then "$@"; else nice -n 19 ionice -c3 "$@"; fi; }
+
+meta() {   # the lists that let a restore match the system it came from
+  local m=$STATE/meta
+  rm -rf "$m"; mkdir -p "$m"
+  date -u +%FT%TZ > "$m/time"
+  if [ "$TEST" != 1 ]; then
+    uname -r > "$m/kernel"
+    pacman -Qqen > "$m/packages-native.txt" 2>/dev/null || true
+    pacman -Qqem > "$m/packages-foreign.txt" 2>/dev/null || true
+    systemctl list-unit-files --state=enabled --no-legend 2>/dev/null | awk '{print $1}' > "$m/units-enabled.txt" || true
+    cat /proc/sys/kernel/random/boot_id > "$m/boot_id"
+  fi
+  git -c safe.directory='*' -C "$HOMEDIR/phone" rev-parse HEAD > "$m/phone-git-head" 2>/dev/null || true
+}
+
+# The Mac's per-run rest-server credentials arrive on stdin (two lines) when PHONE_BACKUP_CREDS=stdin (review #68); they
+# never appear on a command line.
+creds() {
+  [ "${PHONE_BACKUP_CREDS:-}" = stdin ] || return 0
+  local u p
+  IFS= read -r u || true; IFS= read -r p || true
+  [ -n "$u" ] && [ -n "$p" ] || die "no rest-server credentials on stdin"
+  export RESTIC_REST_USERNAME=$u RESTIC_REST_PASSWORD=$p
+}
+
+cmd_run() {
+  need_root; need_restic; need_key; need_repo; creds
+  local dry=""
+  [ "${1:-}" = --dry-run ] && dry=--dry-run
+  mkdir -p "$STATE" "$RESTIC_CACHE_DIR"
+  exec 9>"$STATE/lock"
+  flock -n 9 || die "a backup is already running"
+  if [ "$TEST" = 1 ]; then inner "$dry"; return; fi
+  # A read-only snapshot of /home: what restic reads cannot change under it. A stale one (a run that died) goes first.
+  [ -d "$SNAP" ] && btrfs subvolume delete "$SNAP" >/dev/null
+  btrfs subvolume snapshot -r /home "$SNAP" >/dev/null
+  trap 'btrfs subvolume delete "$SNAP" >/dev/null 2>&1 || echo "phone-backup: could not delete $SNAP" >&2' EXIT
+  # In a private mount namespace the snapshot is bind-mounted over /home/phoneuser, so the backup records the real
+  # paths (restore puts files back where they were) and nothing else on the phone sees the mount.
+  unshare -m --propagation private /bin/bash -c 'mount --bind "$1/phoneuser" "$2" && exec "$3" _inner "$4"' _ \
+    "$SNAP" "$HOMEDIR" "$0" "$dry"
+}
+
+inner() {   # inside the namespace (or the Mac test): back up, then the drill's sample, then the meta snapshot
+  local dry=${1:-} t0 out sum snap
+  t0=$(date +%s)
+  meta
+  out=$STATE/run.jsonl
+  local args=(backup --host "$HOSTTAG" --tag home --exclude-file "$EXCL" --exclude-caches --one-file-system --json)
+  [ -n "$dry" ] && args+=(--dry-run)
+  local rc=0
+  low "$RESTIC" "${args[@]}" "$HOMEDIR" ${EXTRA[@]+"${EXTRA[@]}"} > "$out" || rc=$?
+  # 3: the snapshot was made but some files could not be read (they are listed in $out); anything else is a failure.
+  [ "$rc" = 0 ] || [ "$rc" = 3 ] || die "restic backup failed with exit $rc (see $out)"
+  [ "$rc" = 3 ] && echo "phone-backup: some files could not be read: $(grep -c '"message_type":"error"' "$out") (see $out)" >&2
+  sum=$(grep '"message_type":"summary"' "$out" | tail -1)
+  [ -n "$sum" ] || die "restic gave no summary (see $out)"
+  if [ -n "$dry" ]; then echo "$sum"; return; fi
+  snap=$(printf '%s' "$sum" | python3 -c 'import sys,json; print(json.load(sys.stdin)["snapshot_id"])')
+  echo "$snap" > "$STATE/meta/home-snapshot-id"
+  printf '%s\n' "$sum" > "$STATE/meta/summary.json"
+  # The drill's check: sha256 of up to SAMPLE_N random files of this snapshot (20 MB or less), read from the same
+  # read-only tree restic just read. The Mac restores the snapshot and compares.
+  "$RESTIC" ls --json "$snap" | python3 -c '
+import sys, json, random, hashlib, os
+n = int(sys.argv[1]); files = []; total = 0
+for line in sys.stdin:
+    try: e = json.loads(line)
+    except ValueError: continue
+    if e.get("type") == "file" and e.get("path", "").startswith(sys.argv[2] + "/"):
+        total += 1
+        if e.get("size", 0) <= 20 * 1024 * 1024: files.append(e["path"])
+random.shuffle(files)
+out = []
+for p in files[:n]:
+    try:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for b in iter(lambda: f.read(1 << 20), b""): h.update(b)
+        out.append(h.hexdigest() + "  " + p)
+    except OSError: pass
+print("\n".join(out))
+print(total, file=open(os.path.join(sys.argv[3], "meta", "file-count"), "w"))
+' "$SAMPLE_N" "$HOMEDIR" "$STATE" > "$STATE/meta/sample.sha256"
+  low "$RESTIC" backup --host "$HOSTTAG" --tag meta --json "$STATE/meta" | grep '"message_type":"summary"' | tail -1 > "$STATE/meta-summary.json"
+  python3 - "$STATE" "$snap" "$t0" <<'EOF'
+import json, sys, time, os
+st, snap, t0 = sys.argv[1], sys.argv[2], int(sys.argv[3])
+s = json.load(open(os.path.join(st, "meta", "summary.json")))
+m = json.load(open(os.path.join(st, "meta-summary.json")))
+r = {"ok": True, "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "seconds": int(time.time()) - t0,
+     "home_snapshot": snap, "meta_snapshot": m.get("snapshot_id"), "files": s.get("total_files_processed"),
+     "bytes": s.get("total_bytes_processed"), "added_bytes": s.get("data_added"), "files_new": s.get("files_new"),
+     "files_changed": s.get("files_changed")}
+json.dump(r, open(os.path.join(st, "last.json"), "w"))
+print(json.dumps(r))
+EOF
+}
+
+cmd_sizes() {
+  # pipefail: head closing early (SIGPIPE in sort) or du's exit 1 on an unreadable folder must not end the listing
+  { du -x -h -d 3 -t 50M "$HOMEDIR" 2>/dev/null || true; } | sort -rh | head -40 || true
+  echo "(before the excludes in $EXCL)"
+}
+
+cmd_key_set() {
+  need_root
+  umask 077
+  mkdir -p "$STATE"
+  chmod 700 "$STATE"
+  head -c 1024 > "$KEY.tmp"
+  [ "$(tr -d '[:space:]' < "$KEY.tmp" | wc -c)" -ge 32 ] || { rm -f "$KEY.tmp"; die "key too short (want 32 characters or more)"; }
+  mv -f "$KEY.tmp" "$KEY"
+  echo "key stored in $KEY"
+}
+
+cmd_restore() {
+  need_root; need_restic; need_key; need_repo; creds
+  local snap=${1:-}
+  [ -n "$snap" ] || die "usage: phone-backup restore SNAPSHOT_ID (or latest)"
+  [[ "$snap" =~ ^([0-9a-f]{8,64}|latest)$ ]] || die "a snapshot id is 8 to 64 hex characters, or latest"
+  [ "$snap" = latest ] && snap=$("$RESTIC" snapshots --host "$HOSTTAG" --tag home --latest 1 --json | python3 -c 'import sys,json; print(json.load(sys.stdin)[-1]["id"])')
+  [ -e "$STAGE" ] && die "$STAGE exists: move it away first (a restore never writes over anything)"
+  umask 077; mkdir -p "$STAGE"; chmod 700 "$STAGE"         # it receives Wi-Fi passwords and cookies (review #68)
+  low "$RESTIC" restore "$snap" --target "$STAGE"
+  echo "restored $snap into $STAGE (home at $STAGE$HOMEDIR). Swapping it in is a separate, manual step: docs/SYSTEM.md \"Off-phone backup\"."
+}
+
+case "${1:-}" in
+  run) shift; cmd_run "$@" ;;
+  _inner) shift; inner "$@" ;;
+  sizes) cmd_sizes ;;
+  key-set) cmd_key_set ;;
+  restore) shift; cmd_restore "$@" ;;
+  status) cat "$STATE/last.json" 2>/dev/null || echo '{"ok":false,"error":"no backup yet"}' ;;
+  *) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<!-- Notes' home widget (#205): the newest pinned note, or the newest note, more of it on a bigger card (small, medium,
+     large: docs/WIDGETS.md). The shell reads it from the server (source "notes.glance", #206) and posts it with the card's
+     colours and size; this page has no storage and no network. -->
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; font-family: var(--font); color: var(--ink); }
+  body { display: flex; flex-direction: column; justify-content: center; padding: 8px 16px; box-sizing: border-box; -webkit-user-select: none; user-select: none; }
+  .kind { flex: none; line-height: 1.2; font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--accent, var(--ink)); }
+  .title { flex: none; line-height: 1.25; margin-top: 3px; font-size: 16px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .text { flex: none; margin-top: 3px; font-size: 13px; line-height: 1.35; color: var(--ink-dim); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+  body[data-size="small"] .title { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+  body[data-size="small"] .text, body[data-size="medium"] .text { -webkit-line-clamp: 3; }
+  body[data-size="large"] { justify-content: flex-start; padding: 16px; }
+  body[data-size="large"] .title { font-size: 17px; white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+  body[data-size="large"] .text { margin-top: 8px; font-size: 15px; -webkit-line-clamp: 12; }
+</style></head><body data-size="small">
+<div class="kind" id="kind"></div><div class="title" id="title"></div><div class="text" id="text"></div>
+<script>
+  const $ = (id) => document.getElementById(id);
+  function paint(d) {
+    const n = d && d.note;
+    if (!d) { $("kind").textContent = "Notes"; $("title").textContent = ""; $("text").textContent = ""; return; }
+    if (!n) { $("kind").textContent = "Notes"; $("title").textContent = "No notes yet"; $("text").textContent = ""; return; }
+    $("kind").textContent = n.pin ? "Pinned" : "Latest note";
+    $("title").textContent = n.title || "Untitled";
+    $("text").textContent = n.preview || "";
+  }
+  addEventListener("message", (e) => {
+    const m = e.data;
+    if (!m || m.type !== "widget-data") return;
+    window.__last = m;
+    const s = document.documentElement.style, k = m.ink || {};
+    if (k.text) s.setProperty("--ink", k.text);
+    if (k.dim) s.setProperty("--ink-dim", k.dim);
+    if (k.accent) s.setProperty("--accent", k.accent);
+    if (k.font) s.setProperty("--font", k.font);
+    document.body.dataset.size = m.size || (innerWidth > 240 ? "medium" : "small");
+    paint(m.data && m.data.glance);
+  });
+  paint(null);
+  parent.postMessage({ type: "widget-ready" }, "*");
+</script>
+</body></html>

@@ -1,0 +1,88 @@
+From: dsi lane (2026-10-18)
+Subject: [PATCH 2/2] drm/panel: rm692e5: stock porches, RGB101010 and a 1.1 GHz hs_rate
+
+DRAFT (dsi lane; touches the panel lane's driver, see REQUEST FOR MAIN). Needs 0001.
+
+The 120/90/60 Hz modes used a 228 pixel front porch (stock: 9/10/8) so that msm's mode-clock
+based link sizing came out at stock's 1.1 Gbps. Two things were folded into that number:
+
+- the panel claimed MIPI_DSI_FMT_RGB888 while its DSC input is 10 bpc (stock
+  qcom,mdss-dsi-bpp = <30>). msm scales hdisplay by bpp / (3 * bpc) = 10/30 for DSC and then
+  multiplies by the format's 24 bits, so with RGB888 it counts 8 bits per compressed pixel
+  instead of 10 and sizes the link 20% short (705 Mbps at stock porches, 9.2 ms per frame).
+  With RGB101010 and widebus (DSI 2.6 on SM8475, as stock) the count is right: 882 Mbps.
+- stock bursts frames at qcom,mdss-dsi-panel-clockrate = 1.1 GHz, faster than the minimum. A
+  frame measured about 7 ms on the link at 1.1 Gbps (logs/night/refresh-1018.md), so at 882
+  Mbps it would take about 8.7 ms, longer than the 8.0 ms the panel needs to scan 2412 lines at
+  120 Hz: the scan would overtake the write (the tear line seen before the 228 porch). The
+  panel now states that rate as hs_rate (0001).
+
+The DPU never used the porch: its core clock uses vtotal * hdisplay * vrefresh and its line time
+htotal / clock, the same for any front porch. Mode vrefresh stays exactly 120/90/60.
+
+Signed-off-by: (dsi lane draft, not for submission as is)
+---
+--- a/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
++++ b/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
+@@ -398,8 +398,8 @@
+  * the 1.1 Gbps link at every rate: the three stock timings share qcom,mdss-dsi-panel-clockrate and
+  * their on-commands differ in the bd byte only.
+  *
+- * The DRM mode is left as it is and is the ceiling ("refresh_max"): the DSI link, the DPU and the
+- * 228 line porch trick above are set up for it, so a write above it is refused. In command mode the
++ * The DRM mode is left as it is and is the ceiling ("refresh_max"): the DPU and the panel's TE
++ * are set up for it, so a write above it is refused. In command mode the
+  * DPU starts every transfer on the panel's TE, so frames and vblank events simply follow the panel's
+  * rate; a transfer (about 7.5 ms at 1.1 Gbps) fits a 60 Hz scan with room to spare, and the write
+  * stays ahead of the scan, so the tear check needs no change. A still screen sends no frames, but
+@@ -602,16 +602,8 @@
+  * 06 = 90 Hz, 00 = 60 Hz); the stock on-command differs between the three timings in
+  * that one byte only, and prepare() sends it (see pick_refresh()).
+  *
+- * Command mode has no real porches; msm's DSI host sizes the link from the
+- * mode clock and treats the porches as transfer overhead. It also counts
+- * 24 bits per DSC "pixel" while this panel's 10 bpc / 10 bpp DSC sends 30,
+- * so with the stock porches the link runs about 20% slower than a frame
+- * needs (9 ms per 8.3 ms frame) and the panel scan overtakes the write: a
+- * fixed tear line near the top during motion. A 228 front porch at 120 Hz
+- * gives 1.1 Gbps per lane, stock's qcom,mdss-dsi-panel-clockrate. The same
+- * 228 porch is used at 90 and 60 Hz: the link rate follows the clock, so the
+- * share of each frame spent transferring stays what 120 Hz has (stock keeps
+- * 1.1 Gbps at every rate, which would be faster than needed).
++ * Command mode has no real porches: these are the stock values. The link
++ * rate comes from hs_rate (probe), not from the mode clock.
+  */
+ #define OBR_HDISPLAY	1080
+ #define OBR_VDISPLAY	2412
+@@ -638,9 +630,9 @@
+ }
+ 
+ static const struct drm_display_mode oneplus_boe_rm692e5_modes[] = {
+-	OBR_MODE(120, 228),	/* 399300 kHz, bd 05, preferred */
+-	OBR_MODE(90, 228),	/* 299475 kHz, bd 06 */
+-	OBR_MODE(60, 228),	/* 199650 kHz, bd 00 */
++	OBR_MODE(120, 9),	/* 333600 kHz, bd 05, preferred */
++	OBR_MODE(90, 10),	/* 250425 kHz, bd 06 */
++	OBR_MODE(60, 8),	/* 166500 kHz, bd 00 */
+ };
+ 
+ static int oneplus_boe_rm692e5_get_modes(struct drm_panel *panel,
+@@ -776,9 +768,16 @@
+ 	ctx->dsi = dsi;
+ 	mipi_dsi_set_drvdata(dsi, ctx);
+ 
+-	/* qcom,mdss-dsi-lane-{0..3}-state, bpp 0x1e (30) is the DSC input depth */
++	/*
++	 * qcom,mdss-dsi-lane-{0..3}-state; qcom,mdss-dsi-bpp = <30>: the DSC
++	 * encoder takes 10 bpc RGB, so the link format is RGB101010 (the host
++	 * sizes the link for 10 bpp compressed data from it). All three stock
++	 * timings run the lanes at qcom,mdss-dsi-panel-clockrate = 1.1 GHz: a
++	 * frame takes about 7 ms on the link and stays ahead of the scan-out.
++	 */
+ 	dsi->lanes = 4;
+-	dsi->format = MIPI_DSI_FMT_RGB888;
++	dsi->format = MIPI_DSI_FMT_RGB101010;
++	dsi->hs_rate = 1100000000;
+ 	dsi->mode_flags = MIPI_DSI_MODE_NO_EOT_PACKET |
+ 			  MIPI_DSI_CLOCK_NON_CONTINUOUS;
+ 

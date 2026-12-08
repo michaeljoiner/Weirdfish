@@ -1,0 +1,45 @@
+/* name: Ethereal, mode: dark, accent: #7D82D9 */
+:root {
+  --bg: #060B1E;
+  --bg-outer: #030611;
+  --surface: #121729;
+  --surface-2: #212637;
+  --surface-3: #161B2D;
+  --card: #0D1225;
+  --border: #1F2335;
+  --border-2: #292D3E;
+  --track: #1F2335;
+  --dot-off: #3D4150;
+  --text: #FFCEAD;
+  --text-dim: #A4897C;
+  --text-dim-2: #C39F8B;
+  --text-dim-3: #A38C82;
+  --text-dim-4: #A38C82;
+  --text-dim-5: #A38A7F;
+  --text-label: #DAB198;
+  --accent: #7D82D9;
+  --accent-text: #060B1E;
+  --danger: #FAAAA9;
+  --ok: #C4CFC4;
+  --tile-from: #292D3E;
+  --tile-to: #121729;
+  --tile-border: rgba(255, 255, 255, 0.07);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --wallpaper: radial-gradient(120% 55% at 50% 110%, #2A2F56 0%, transparent 60%), linear-gradient(var(--bg), var(--bg));
+}

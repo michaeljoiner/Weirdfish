@@ -1,0 +1,97 @@
+/* Mods (mods2 lane, 2026-11-18). The kit's header, groups, sheets and pushed screens; the mod rows, the safe-mode note,
+   the request quote and the CSS box are this app's own. Raster glyphs (ic/*.png, make-icons.py) as masks. */
+:root { --md-gap: 14px; --md-note: color-mix(in srgb, var(--danger) 14%, var(--pk-raised)); }
+.g { display: block; width: 24px; height: 24px; background: currentColor; -webkit-mask: var(--m) center / contain no-repeat; mask: var(--m) center / contain no-repeat; flex: none; }
+.pk-scroll { padding-bottom: 40px; }
+.md-skel { height: 56px; margin: 14px 0; }
+.pk-row .md-wrap { white-space: normal; overflow: visible; line-height: 1.35; }
+
+/* the list */
+.md-stock { margin-top: 6px; }
+.md-row { padding: 0 14px 0 0; gap: 8px; }
+.md-open { flex: 1; min-width: 0; min-height: var(--pk-list-row); display: flex; flex-direction: column; justify-content: center;
+  padding: 8px 0 8px 14px; text-align: left; }
+.md-open .pk-detail.md-bad, .md-bad { color: var(--danger); }
+.pk-switch.md-dim { opacity: .45; }       /* Stock look is on: the switch keeps its state, nothing applies */
+.md-foot { margin: 10px 4px 0; font-size: var(--pk-t-foot); color: var(--text-dim); line-height: 1.4; }
+.md-warn { margin: 8px 4px; font-size: var(--pk-t-foot); color: var(--danger); }
+.md-note { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; padding: 12px 14px; border-radius: var(--radius-sm);
+  background: var(--md-note); font-size: var(--pk-t-foot); line-height: 1.4; color: var(--text); }
+.md-note b { font-size: var(--pk-t-sub); font-weight: 600; }
+/* v2 (#281): the calm note (update line, absorbed), the state line under a row, the note's buttons */
+.md-note.md-calm { background: var(--pk-raised); }
+.md-note .md-when { color: var(--text-dim); }
+.md-btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.md-btns .pk-btn { flex: 1 1 auto; min-height: 44px; width: auto; padding: 0 14px; font-size: var(--pk-t-sub); }
+.md-open .md-state { font-weight: 500; }
+.md-st-ok { color: var(--accent); }
+.md-st-absorbed { color: var(--text-dim); }
+
+/* empty state */
+.md-empty { padding: 56px 20px 24px; }
+.md-empty > span { display: block; max-width: 34em; margin: 0 auto; }
+.md-empty .g.md-big { width: 52px; height: 52px; margin: 0 auto 12px; opacity: .55; }
+.md-empty .pk-btn { margin-top: 22px; max-width: 100%; }
+.md-empty .pk-btn .g { width: 22px; height: 22px; }
+.md-link { min-height: 44px; padding: 0 16px; margin-top: 6px; font-size: var(--pk-t-sub); }
+
+/* a mod's page */
+.md-screen { position: absolute; inset: 0; }
+.md-title { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+.md-desc { margin: var(--md-gap) 4px 0; font-size: var(--pk-t-body); line-height: 1.45; }
+.md-quote { margin-top: var(--md-gap); padding: 12px 14px; border-radius: var(--radius-sm); background: var(--pk-raised);
+  border-left: 3px solid var(--accent); }
+.md-qh { font-size: var(--pk-t-foot); font-weight: 600; color: var(--text-dim); }
+.md-qt { margin-top: 4px; font-size: var(--pk-t-body); line-height: 1.4; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }
+.md-kv { min-height: 48px; }
+.md-kv .pk-label { flex: none; color: var(--text-dim); font-size: var(--pk-t-sub); }
+.md-v { flex: 1; min-width: 0; text-align: right; font-size: var(--pk-t-sub); overflow-wrap: anywhere; }
+.md-cssbox { padding: 0; }
+.md-css { margin: 0; padding: 12px 14px; max-height: 320px; overflow: auto; overscroll-behavior: contain; touch-action: pan-x pan-y;
+  font: var(--pk-t-foot) / 1.55 var(--font-mono); color: var(--text); white-space: pre; tab-size: 2;
+  -webkit-user-select: text; user-select: text; }
+/* a patch mod's files and diffs, the update history */
+.md-file + .md-file { margin-top: 10px; }
+.md-fh { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--pk-hair); }
+.md-fn { min-width: 0; font-size: var(--pk-t-sub); font-weight: 600; overflow-wrap: anywhere; }
+.md-fs { flex: none; display: flex; gap: 8px; font-size: var(--pk-t-foot); color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.md-diff .md-add, .md-fs .md-add { color: var(--ok, #3ccf6e); }
+.md-diff .md-del, .md-fs .md-del { color: var(--danger); }
+.md-diff .md-hunk { color: var(--text-dim); }
+.md-diff span { display: inline; }
+.md-hist { min-height: 52px; }
+.md-acts { margin-top: 18px; }
+.md-act .md-accent { color: var(--accent); }
+.md-acts + .md-acts { margin-top: 12px; }
+
+/* sheets */
+.md-files { padding-bottom: 8px; min-height: 120px; }
+.md-sheet-p { margin: 8px 4px 16px; color: var(--text-dim); font-size: var(--pk-t-sub); line-height: 1.45; }
+.md-pastebox { display: flex; flex-direction: column; gap: 12px; padding: 4px 0 8px; }
+.md-paste { width: 100%; min-height: 140px; resize: none; border: 1px solid var(--pk-hair); border-radius: var(--radius-sm); background: var(--pk-raised);
+  padding: 10px 12px; font: var(--pk-t-foot) / 1.5 var(--font-mono); color: var(--text); outline: none; }
+.md-paste:focus { border-color: var(--accent); }
+/* 44 px to touch: the kit's switch is 51 x 31; an invisible hit box makes it 59 x 45 (the shell's #523 pattern) */
+.pk-switch::before { content: ""; position: absolute; top: -7px; bottom: -7px; left: -4px; right: -4px; }
+.pk-toast.pk-has-action > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }   /* the kit sizes the toast to its text: one line */
+/* Import preview (#282): one card per mod in the file; a refused one is tinted and says why */
+.md-imod { margin-top: 18px; }
+.md-imod + .md-imod { padding-top: 18px; border-top: 1px solid var(--pk-sep, color-mix(in srgb, var(--text) 10%, transparent)); }
+.md-imod.md-refused .pk-group { opacity: .7; }
+.md-ihead .pk-switch { flex: none; }
+.md-from { margin: 4px 4px 0; color: var(--text-dim); word-break: break-all; }
+.md-go:disabled { opacity: .5; }
+/* Options (#284): one control per option; colours as swatches, a number as a slider */
+.md-opt-col { flex-direction: column; align-items: stretch; gap: 8px; padding-top: 10px; padding-bottom: 12px; }
+.md-opt-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.md-optv { font-variant-numeric: tabular-nums; }
+.md-swatches { display: flex; flex-wrap: wrap; gap: 10px; }
+.md-swatch { position: relative; width: 34px; height: 34px; border-radius: 50%; background: var(--sw); flex: none;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 18%, transparent); }
+.md-swatch::before { content: ""; position: absolute; inset: -5px; }   /* 44 px to touch */
+.md-swatch.pk-on { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--text); }
+.md-range { width: 100%; accent-color: var(--accent); min-height: 32px; }
+.md-seg { margin: 0; }
+.md-optfield { width: 100%; min-height: 40px; border: 1px solid var(--pk-hair); border-radius: var(--radius-sm); background: var(--pk-raised);
+  padding: 8px 12px; font: inherit; color: var(--text); outline: none; }
+.md-optfield:focus { border-color: var(--accent); }

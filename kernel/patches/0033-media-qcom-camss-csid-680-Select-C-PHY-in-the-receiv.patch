@@ -1,0 +1,31 @@
+From c26a71045508056ce44054cc67753f3fde183822 Mon Sep 17 00:00:00 2001
+From: George Neacsu <geocausa@gmail.com>
+Date: Thu, 15 Oct 2026 23:20:38 +0100
+Subject: [PATCH 32/35] media: qcom: camss: csid-680: Select C-PHY in the
+ receiver
+
+CSID 680 has a PHY type select in CSI2_RX_CFG0, next to the PHY number.
+The field is defined but never written, so the receiver always decodes
+D-PHY. Write phy_sel to it, as csid-gen2 does for C-PHY.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: George Neacsu <geocausa@gmail.com>
+Reviewed-by: Loic Poulain <loic.poulain@oss.qualcomm.com>
+Link: https://lore.kernel.org/r/20261015-x1e-cphy-rfc-v1-3-1f3fa9af940a@gmail.com
+---
+ drivers/media/platform/qcom/camss/camss-csid-680.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-csid-680.c b/drivers/media/platform/qcom/camss/camss-csid-680.c
+index baba20a..3c5a6a2 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid-680.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-680.c
+@@ -202,6 +202,8 @@ static void __csid_configure_rx(struct csid_device *csid,
+ 			<< CSI2_RX_CFG0_PHY_NUM_SEL;
+ 	}
+ 
++	val |= phy->phy_sel << CSI2_RX_CFG0_PHY_TYPE_SEL;
++
+ 	writel(val, csid->base + CSID_CSI2_RX_CFG0);
+ 
+ 	val = CSI2_RX_CFG1_PACKET_ECC_CORRECTION_EN;

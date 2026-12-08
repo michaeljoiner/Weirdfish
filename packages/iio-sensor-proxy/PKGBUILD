@@ -1,0 +1,38 @@
+# Local build of the AUR iio-sensor-proxy-git PKGBUILD (Maintainer there: robertfoster), pinned to the commit
+# the phone ran (3.9, 0085ddf) and patched for the OnePlus 10T:
+#   iio-sensor-proxy-ssc-sample-rate.patch  the SSC accelerometer and compass ask libssc for 5 Hz
+#     (needs libssc-git with libssc-sample-rate.patch, port/packages/libssc). Replaces the global
+#     SSC_MAX_SAMPLE_RATE=5 cap that also capped every other libssc client (2026-10-18).
+# Build on the phone: makepkg -f && sudo pacman -U iio-sensor-proxy-git-*.pkg.tar.*
+pkgname=iio-sensor-proxy-git
+pkgver=3.9.r0.0085ddf
+pkgrel=2
+pkgdesc="IIO accelerometer sensor to input device proxy"
+arch=(aarch64)
+url="https://gitlab.freedesktop.org/hadess/iio-sensor-proxy"
+license=('GPL-2.0-or-later')
+provides=('iio-sensor-proxy')
+conflicts=('iio-sensor-proxy')
+depends=('libgudev' 'polkit' 'systemd' 'libssc-git>=0.4.4.r8.g54dd13e-3')
+makedepends=('git' 'meson')
+source=("iio-sensor-proxy::git+${url}#commit=0085ddf"
+        iio-sensor-proxy-ssc-sample-rate.patch)
+sha256sums=(SKIP SKIP)
+
+prepare() {
+  cd iio-sensor-proxy
+  patch -p1 < ../iio-sensor-proxy-ssc-sample-rate.patch
+}
+
+build() {
+  arch-meson iio-sensor-proxy build \
+    -Dssc-support=enabled \
+    -Dsystemdsystemunitdir=/usr/lib/systemd/system \
+    -Dudevrulesdir=/usr/lib/udev/rules.d \
+    -Dsysconfdir=/usr/share
+  meson compile -C build
+}
+
+package() {
+  DESTDIR="$pkgdir" meson install --no-rebuild -C build
+}

@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Mon, 19 Oct 2026 16:00:00 -0700
+Subject: [PATCH] watchdog: gunyah: bark before the bite when the DT gives an interrupt
+
+The driver sets bark = bite and takes no interrupt, so a hang that stops
+systemd's pings ends in a bite that gives Linux no chance to report
+anything (issue #417, #412). Stock DT describes the bark interrupt
+(qcom,gh-watchdog interrupts = <0 0 1>, GIC SPI 0, edge).
+
+With an interrupt in the DT: SET_TIME(bark = 3/4 timeout, bite = timeout).
+On a bark, ping once (a full period back), print an emerg line, trigger
+all-CPU backtraces and panic. panic=10 then restarts through PSCI before
+the bite. The text goes to the USB serial console (console=ttyGS0).
+
+If Gunyah refuses the split times (argument order is an assumption: bark
+first, as the bark = bite call cannot tell), the driver falls back to
+bark = bite and logs it. No interrupt in the DT: no change.
+
+Draft (resets lane, 2026-10-19), not compiled: `git apply --check` against
+gunyah_wdt.c as patched by 0002, 0003, 0005 and 0048 (port/tmp/wdt/b).
+---
+diff --git a/drivers/watchdog/gunyah_wdt.c b/drivers/watchdog/gunyah_wdt.c
+--- a/drivers/watchdog/gunyah_wdt.c
++++ b/drivers/watchdog/gunyah_wdt.c
+@@ -6,9 +6,11 @@
+ #include <linux/arm-smccc.h>
+ #include <linux/delay.h>
+ #include <linux/errno.h>
++#include <linux/interrupt.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mod_devicetable.h>
++#include <linux/nmi.h>
+ #include <linux/platform_device.h>
+ #include <linux/watchdog.h>
+ 
+@@ -38,6 +40,16 @@ enum gunyah_error {
+ 	GUNYAH_ERROR_ARG_INVAL			= 1,
+ };
+ 
++/*
++ * OnePlus 10T: the board resets silently (PMIC hard reset, DDR lost) and the
++ * bite gives Linux no chance to say why. When the DT gives the watchdog its
++ * bark interrupt (stock: qcom,gh-watchdog interrupts = <0 0 1>, GIC SPI 0),
++ * bark at 3/4 of the timeout, print every CPU's backtrace on the console and
++ * panic, so the hang is reported (USB serial console) before the bite.
++ * systemd pets every timeout/2, so a bark at 3/4 means two pings were missed.
++ */
++static bool gunyah_wdt_bark;
++
+ /**
+  * gunyah_error_remap() - Remap Gunyah hypervisor errors into a Linux error code
+  * @gunyah_error: Gunyah hypercall return value
+@@ -78,7 +90,18 @@ static int gunyah_wdt_start(struct watchdog_device *wdd)
+ 		dev_dbg(dev, "%s: disable before start: %d\n", __func__, ret);
+ 
+ 	timeout_ms = wdd->timeout * 1000;
+-	ret = gunyah_wdt_call(GUNYAH_WDT_SET_TIME, timeout_ms, timeout_ms);
++	if (gunyah_wdt_bark) {
++		/* arguments: bark time, then bite time (bark must come first) */
++		ret = gunyah_wdt_call(GUNYAH_WDT_SET_TIME, timeout_ms / 4 * 3,
++				      timeout_ms);
++		if (ret) {
++			dev_warn(dev, "bark before bite refused (%d), bark = bite\n",
++				 ret);
++			gunyah_wdt_bark = false;
++		}
++	}
++	if (!gunyah_wdt_bark)
++		ret = gunyah_wdt_call(GUNYAH_WDT_SET_TIME, timeout_ms, timeout_ms);
+ 	if (ret) {
+ 		dev_err(dev, "%s: Failed to set timeout for gunyah wdt %d\n",
+ 			__func__, ret);
+@@ -136,6 +159,20 @@ static unsigned int gunyah_wdt_get_timeleft(struct watchdog_device *wdd)
+ 	return wdd->timeout - seconds_since_last_ping;
+ }
+ 
++static irqreturn_t gunyah_wdt_bark_irq(int irq, void *data)
++{
++	struct watchdog_device *wdd = data;
++
++	/* A full period back, so the bite does not cut the report short. */
++	gunyah_wdt_ping(wdd);
++	pr_emerg("gunyah-wdt: bark: no ping for %u of %u s, backtraces follow\n",
++		 wdd->timeout / 4 * 3, wdd->timeout);
++	trigger_all_cpu_backtrace();
++	panic("Gunyah watchdog bark");
++
++	return IRQ_HANDLED;
++}
++
+ static int gunyah_wdt_restart(struct watchdog_device *wdd,
+ 			      unsigned long action, void *data)
+ {
+@@ -172,7 +209,7 @@ static int gunyah_wdt_probe(struct platform_device *pdev)
+ {
+ 	struct watchdog_device *wdd;
+ 	struct device *dev = &pdev->dev;
+-	int ret;
++	int irq, ret;
+ 
+ 	ret = gunyah_wdt_call(GUNYAH_WDT_STATUS, 0, 0);
+ 	if (ret == -EOPNOTSUPP)
+@@ -198,6 +235,19 @@ static int gunyah_wdt_probe(struct platform_device *pdev)
+ 	wdd->min_timeout = 1; /* seconds */
+ 	wdd->timeout = wdd->max_timeout;
+ 
++	irq = platform_get_irq_optional(pdev, 0);
++	if (irq > 0) {
++		ret = devm_request_irq(dev, irq, gunyah_wdt_bark_irq, 0,
++				       "gunyah-wdt-bark", wdd);
++		if (ret)
++			dev_warn(dev, "no bark interrupt (%d), bark = bite\n", ret);
++		else
++			gunyah_wdt_bark = true;
++	}
++	dev_info(dev, "bark %s\n", gunyah_wdt_bark ?
++		 "at 3/4 of the timeout (irq), panics with backtraces" :
++		 "= bite (no irq)");
++
+ 	/*
+ 	 * OnePlus 10T bring-up: start the watchdog at probe and let the core
+ 	 * keep it alive until userspace opens it, so a kernel that wedges

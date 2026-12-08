@@ -1,0 +1,11 @@
+# Managed by the phone guardrails. Root-owned, mode 0440.
+#
+# phoneuser may run the two guarded entry points without a password. Plain
+# "sudo <anything else>" still asks for the owner's password (the wheel rule
+# in 10-wheel), and the ticket is never cached.
+Defaults env_reset
+Defaults!/usr/local/bin/phone-sudo !requiretty
+Defaults!/usr/local/bin/phone-snap !requiretty
+Defaults:phoneuser timestamp_timeout=0
+
+phoneuser ALL=(root) NOPASSWD: /usr/local/bin/phone-sudo *, /usr/local/bin/phone-snap *

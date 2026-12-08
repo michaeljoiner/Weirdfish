@@ -1,0 +1,763 @@
+#!/usr/bin/python3
+"""phone-steam-touch: touch acts as a mouse while a game has the screen, and the way out always works.
+
+Why: Proton (Wine) turns touch into WM_POINTER messages, which many Windows games (Unity) never
+turn into clicks, and nested gamescope takes no touch at all. A mouse works everywhere. So while
+a game window is focused this grabs the touchscreen and replays it:
+
+  - a touch that starts near an edge (bottom 48, top, left and right 32 logical px of the turned
+    screen) and moves inward 10 px within 0.25 s is a gesture for the shell: it is replayed as touch
+    through a virtual touchscreen, moved onto the shell's thin strip (the bars are hidden over a
+    game), so the first swipe shows the pill and status bar and a second one goes home, opens the
+    switcher, sends Back or pulls the trays (shell/phone-shell.py, reveal). A tap, hold or sideways
+    drag there goes to the game as a mouse like any other touch;
+  - the way out that needs nothing from the shell, bottom edge only: a long swipe up (40% of the
+    height) goes home and a swipe up that holds still (past 18%, 0.6 s) opens the switcher. The shell
+    does the same; this acts only when the game is still in front a moment later;
+  - every other touch drives a virtual absolute mouse: one finger is the left button (tap = click,
+    drag = drag), a second finger turns it into the right button.
+
+Outside games (home screen, Big Picture, any other app) the touchscreen is left alone, and so it is
+while a gamepad is connected: the pad plays, a palm on the screen clicks nothing, and the shell's
+gestures stay plain touch. PHONE_STEAM_TOUCH_PAD=mouse keeps touch as a mouse with a pad too.
+A game is the focused window when its class is gamescope, steam_app_*, hl_linux or *.exe, or its
+process is in the same cgroup as Steam (PID given with --pid) and its class is not steam.
+While a game is in front (or Steam with a pad) it holds a logind "idle" inhibitor, so the screen
+does not time out (the grabbed touches never reach phone-idled); nothing keeps the phone awake once
+the screen is off or the game is left. The panel is only opened while a Steam window or a game is
+in front, and nothing here runs on a timer: it waits for Hyprland events, touches and Steam's exit.
+While a game is in front it also writes "PID CLASS" of the game window to $XDG_RUNTIME_DIR/phone-game (empty
+otherwise): phone-boostd raises the game's cgroup and the GPU and CPU floors from it (game boost), phone-thermald
+picks its game table from it. A gamepad that connects or goes while Steam is in front is seen at once (inotify
+on /dev/input), not at the next focus change.
+The grab only changes with no finger down. It ends with this process (exit, crash or kill release
+the grab), when the screen goes off (the power key goes home first) and when --pid exits.
+
+  phone-steam-touch [--pid STEAM_PID]   (bin/phone-steam starts it; logs to the journal)
+  phone-steam-touch --send tap X Y | swipe X1 Y1 X2 Y2 [MS [HOLD_MS]]
+      test input for agents: panel pixels (portrait, 1080x2412, like phone-touch), replayed as if
+      from the panel, so it goes through game mode (phone-touch's own device does not).
+  PHONE_STEAM_TOUCH=0 in the environment of bin/phone-steam turns it off.
+"""
+import array
+import ctypes
+import fcntl
+import heapq
+import itertools
+import json
+import os
+import re
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+import evdev
+from evdev import AbsInfo, UInput, ecodes as e
+
+TOUCH_NAME = "Synaptics TouchComm Touchscreen"
+# Edge gestures over a game, logical px of the turned screen. A touch that starts this close to an edge and
+# moves inward DECIDE_PX within DECIDE_S is the shell's; it starts INTO px from the edge on the shell's strip
+# (over a game its strips are thin: bottom 24 px, top and sides 14 px). Else it is the game's (a mouse).
+EDGE = {"top": 32, "bottom": 48, "left": 32, "right": 0}     # no right strip since 2026-10-19 (back is the left edge only)
+INTO = {"top": 5, "bottom": 5, "left": 4, "right": 4}
+DECIDE_PX = 10
+DECIDE_S = 0.25
+# The way out that needs nothing from the shell (bottom edge), as fractions of the screen height.
+ESC_HOME = 0.40         # a swipe up this long goes home
+ESC_HOLD = 0.18         # a swipe up past this that holds still ESC_HOLD_S opens the switcher
+ESC_HOLD_S = 0.6
+ESC_STILL_PX = 8
+ESC_CHECK_S = 0.35      # after the lift: did the shell go home? if not, this does
+GAME_CLASS = re.compile(r"^(gamescope.*|steam_app_\d+|hl_linux|.*\.exe)$", re.I)
+NOT_GAME = re.compile(r"^(steam|steamwebhelper|phone\.shell)?$", re.I)
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+SCREEN = os.path.join(RUNTIME, "phone-screen")
+API = os.environ.get("PHONE_API", "http://127.0.0.1:7777")
+
+
+def api_header_args():
+    # curl arguments for phone-server's per-boot token (docs/API.md "Token"): the header file, so the token is not in
+    # the command line. Nothing when the file is missing (the server answers as before in its log mode).
+    f = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid(), "phone-api-header")
+    return ["-H", "@" + f] if os.access(f, os.R_OK) else []
+AMAX = 65535
+TEST_SOCK = os.path.join(RUNTIME, "phone-steam-touch.sock")
+PAD_MOUSE = os.environ.get("PHONE_STEAM_TOUCH_PAD") == "mouse"
+# phone-idled's screen timeout reads the panel, which is grabbed in a game: each touch there (at most every
+# POKE_S) and leaving the game write SYN_CONFIG + SYN_REPORT into gpio-keys, a device idled already reads
+# (activity for it; no key, so nothing for libinput). A lone SYN_REPORT never reaches readers (the input core
+# passes frames of two values or more). Without this the screen dimmed every minute in a touch game.
+ACTIVITY_DEV = "gpio-keys"
+POKE_S = 5
+GAME_HINT = os.path.join(RUNTIME, "phone-game")   # "PID CLASS" while a game is in front (phone-boostd, phone-thermald)
+IN_CREATE, IN_DELETE, IN_ATTRIB = 0x100, 0x200, 0x4
+
+
+class Ev:
+    def __init__(self, type_, code, value):
+        self.type, self.code, self.value = type_, code, value
+
+
+def log(*a):
+    print("phone-steam-touch:", *a, file=sys.stderr, flush=True)
+
+
+def hypr_dir():
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    base = os.path.join(RUNTIME, "hypr")
+    if not sig:
+        sig = max(os.listdir(base), key=lambda d: os.path.getmtime(os.path.join(base, d)))
+    return os.path.join(base, sig)
+
+
+def hypr_raw(req):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1)
+    try:
+        s.connect(os.path.join(hypr_dir(), ".socket.sock"))
+        s.sendall(req.encode())
+        out = b""
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            out += b
+        return out
+    except OSError:
+        return b""
+    finally:
+        s.close()
+
+
+def hypr(req):
+    try:
+        return json.loads(hypr_raw(req) or b"null")
+    except ValueError:
+        return None
+
+
+def go_home():
+    hypr_raw("eval hl.dispatch(hl.dsp.focus({ workspace = 1 }))")
+
+
+def cgroup(pid):
+    try:
+        with open("/proc/%d/cgroup" % pid) as f:
+            return f.read().strip().split("::")[-1]
+    except (OSError, ValueError):
+        return None
+
+
+def pad_buttons(keyhex):
+    """The KEY bitmask (64-bit words, most significant first) has a joystick or gamepad button (0x120 to 0x13e)."""
+    bits = 0
+    for w in keyhex.split():
+        bits = (bits << 64) | int(w, 16)
+    return bool(bits >> 0x120 & ((1 << 0x1f) - 1))
+
+
+def pad_connected():
+    """A joystick with gamepad or joystick buttons: not our own mouse, not the accelerometer (joydev gives both a js
+    node; the accelerometer's made every game count as played with a pad, so touch never became a mouse)."""
+    try:
+        with open("/proc/bus/input/devices") as f:
+            blocks = f.read().split("\n\n")
+    except OSError:
+        return False
+    for b in blocks:
+        name = re.search(r'^N: Name="(.*)"', b, re.M)
+        handlers = re.search(r"^H: Handlers=(.*)$", b, re.M)
+        key = re.search(r"^B: KEY=(.*)$", b, re.M)
+        if (name and handlers and re.search(r"\bjs\d+", handlers.group(1)) and name.group(1) != "phone-steam-mouse"
+                and key and pad_buttons(key.group(1))):
+            return True
+    return False
+
+
+def screen_on():
+    try:
+        with open(SCREEN) as f:
+            return f.read().strip() in ("", "on")
+    except OSError:
+        return True
+
+
+def panel_path():
+    for p in evdev.list_devices():
+        d = evdev.InputDevice(p)
+        try:
+            if d.name == TOUCH_NAME:
+                return p
+        finally:
+            d.close()
+    raise SystemExit("no touchscreen named " + TOUCH_NAME)
+
+
+def input_node(name):
+    for n in sorted(os.listdir("/sys/class/input")):
+        try:
+            with open("/sys/class/input/%s/device/name" % n) as f:
+                if n.startswith("event") and f.read().strip() == name:
+                    return "/dev/input/" + n
+        except OSError:
+            pass
+    return None
+
+
+def mt_tracking_ids(fd, n):
+    """EVIOCGMTSLOTS for ABS_MT_TRACKING_ID: which slots have a finger down right now."""
+    buf = array.array("i", [e.ABS_MT_TRACKING_ID] + [-1] * n)
+    req = (2 << 30) | ((4 * (n + 1)) << 16) | (ord("E") << 8) | 0x0a
+    try:
+        fcntl.ioctl(fd, req, buf, True)
+    except OSError:
+        return []
+    return list(buf[1:])
+
+
+class Bridge:
+    def __init__(self, steam_pid):
+        self.steam_pid = steam_pid
+        self.steam_cg = cgroup(steam_pid) if steam_pid else None
+        self.path = panel_path()
+        dev = evdev.InputDevice(self.path)
+        caps = dev.capabilities(absinfo=True)
+        ax = {c: i for c, i in caps[e.EV_ABS]}
+        self.xmax = ax[e.ABS_MT_POSITION_X].max
+        self.ymax = ax[e.ABS_MT_POSITION_Y].max
+        self.nslots = ax[e.ABS_MT_SLOT].max + 1
+        self.amax = {c: i.max for c, i in ax.items()}
+        # A copy of the panel for the edge gestures (same axes, so Hyprland's touch transform fits). The
+        # input properties are copied by hand: UInput.from_device drops them (no INPUT_PROP_DIRECT).
+        events = {t: c for t, c in caps.items() if t not in (e.EV_SYN, e.EV_FF)}
+        self.vtouch = UInput(events, name="phone-steam-touch", input_props=dev.input_props() or [e.INPUT_PROP_DIRECT])
+        dev.close()
+        self.mouse = UInput({
+            e.EV_KEY: [e.BTN_LEFT, e.BTN_RIGHT, e.BTN_MIDDLE],
+            e.EV_ABS: [(e.ABS_X, AbsInfo(0, 0, AMAX, 0, 0, 0)), (e.ABS_Y, AbsInfo(0, 0, AMAX, 0, 0, 0))],
+        }, name="phone-steam-mouse")
+        self.dev = None          # the panel, open only while a Steam window or a game is in front
+        self.grabbed = False
+        self.want = False
+        self.steam_front = False
+        self.game_ws = None
+        self.pad = None
+        self.slot = 0
+        self.frame_slot = 0      # the panel's current slot when this frame started
+        self.slots = {}          # slot -> [tracking id, x, y]
+        self.frame = []          # raw events of the current frame
+        self.mode = None         # None (no finger), "edge?", "pass" or "mouse" for the running sequence
+        self.seq = 0             # sequence number, so a timer of an old touch does nothing
+        self.buttons = set()
+        self.inhibitor = None
+        self.hint = None         # what phone-game holds now
+        self.write_hint("")
+        self.activity = input_node(ACTIVITY_DEV)
+        self.poked = 0.0
+        self.timers = []         # heap of (deadline, n, fn)
+        self.tick = itertools.count()
+        self.mon = (2412 / 2.4, 1080 / 2.4, 0)   # logical w, h, transform; refreshed per sequence
+
+    # --- timers (only while something is pending: a decision, a hold, test input) ---------
+    def later(self, delay, fn):
+        heapq.heappush(self.timers, (time.monotonic() + delay, next(self.tick), fn))
+
+    def run_timers(self):
+        now = time.monotonic()
+        while self.timers and self.timers[0][0] <= now:
+            _, _, fn = heapq.heappop(self.timers)
+            fn()
+
+    # --- focus -------------------------------------------------------------------------------
+    def is_game(self, w):
+        cls = w.get("class") or ""
+        if GAME_CLASS.match(cls):
+            return True
+        if NOT_GAME.match(cls) or not self.steam_cg:
+            return False
+        pid = w.get("pid") or 0
+        return pid > 0 and cgroup(pid) == self.steam_cg
+
+    def refresh(self):
+        w = hypr("j/activewindow") or {}
+        on = screen_on()
+        game = on and self.is_game(w)
+        self.steam_front = on and (game or (w.get("class") or "").lower() == "steam")
+        self.game_ws = (w.get("workspace") or {}).get("id") if game else None
+        if self.steam_front:
+            self.open_panel()
+        self.check_pad()
+        self.want = game and not self.pad
+        self.set_inhibit(game or (self.steam_front and self.pad))
+        self.write_hint("%d %s" % (w.get("pid") or 0, w.get("class") or "?") if game and (w.get("pid") or 0) > 0 else "")
+        self.apply()
+
+    def write_hint(self, text):
+        """phone-game for phone-boostd and phone-thermald; written only when it changes (they wake on each write)."""
+        if text == self.hint:
+            return
+        try:
+            with open(GAME_HINT, "w") as f:
+                f.write(text + ("\n" if text else ""))
+            self.hint = text
+            log("game hint", text or "none")
+        except OSError as err:
+            log("game hint:", err)
+
+    def check_pad(self):
+        pad = bool(self.steam_front and not PAD_MOUSE and pad_connected())
+        if pad != self.pad:
+            if pad or self.pad is not None:
+                log("gamepad", "connected: touch stays touch" if pad else "gone")
+            self.pad = pad
+            return True
+        return False
+
+    def set_inhibit(self, on):
+        # The screen timeout (phone-idled) never sees grabbed touches or a pad: an "idle" inhibitor while a
+        # game is in front. No "sleep" inhibitor: with the screen off the phone sleeps as usual.
+        if on and self.inhibitor is None:
+            try:
+                self.inhibitor = subprocess.Popen(
+                    ["systemd-inhibit", "--what=idle", "--who=Steam", "--why=A game is on screen", "--mode=block", "cat"],
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError as err:
+                log("inhibit:", err)
+        elif not on and self.inhibitor is not None:
+            try:
+                self.inhibitor.stdin.close()       # cat ends, systemd-inhibit ends, the lock goes
+            except OSError:
+                pass
+            self.inhibitor = None
+            if screen_on():
+                self.poke(force=True)              # the timeout starts now, not at the last touch idled saw
+
+    def poke(self, force=False):
+        now = time.monotonic()
+        if not self.activity or (not force and now - self.poked < POKE_S):
+            return
+        self.poked = now
+        try:
+            fd = os.open(self.activity, os.O_WRONLY | os.O_NONBLOCK)
+            try:
+                os.write(fd, struct.pack("llHHi", 0, 0, e.EV_SYN, e.SYN_CONFIG, 0) +
+                         struct.pack("llHHi", 0, 0, e.EV_SYN, e.SYN_REPORT, 0))
+            finally:
+                os.close(fd)
+        except OSError as err:
+            log("activity:", err)
+            self.activity = None
+
+    def open_panel(self):
+        if self.dev is not None:
+            return
+        self.dev = evdev.InputDevice(self.path)
+        # Fingers already down when it opens: the grab waits until they lift.
+        self.slots = {i: [t, 0, 0] for i, t in enumerate(mt_tracking_ids(self.dev.fd, self.nslots)) if t >= 0}
+        try:
+            self.slot = self.frame_slot = self.dev.absinfo(e.ABS_MT_SLOT).value
+        except OSError:
+            self.slot = self.frame_slot = 0
+        self.frame = []
+
+    def apply(self):
+        if self.mode is not None or self.fingers() or self.dev is None:
+            return
+        if self.want != self.grabbed:
+            try:
+                if self.want:
+                    self.dev.grab()
+                else:
+                    self.dev.ungrab()
+                self.grabbed = self.want
+                log("game mode", "on" if self.grabbed else "off")
+                if self.grabbed:
+                    self.poke(force=True)          # the screen timeout counts from when the game took the screen
+            except OSError as err:
+                log("grab:", err)
+                return
+        if not self.grabbed and not self.steam_front:
+            self.dev.close()        # nothing of Steam in front: no reading touches meant for other apps
+            self.dev = None
+            self.slots = {}
+
+    # --- geometry ----------------------------------------------------------------------------
+    def monitor(self):
+        for m in hypr("j/monitors") or []:
+            t = m.get("transform", 0)
+            w, h = m["width"] / m["scale"], m["height"] / m["scale"]
+            if t % 2:
+                w, h = h, w
+            self.mon = (w, h, t)
+            return
+
+    def norm(self, x, y):
+        """Panel axes -> 0..1 in the rotated logical output (Hyprland's touch transform)."""
+        px, py = x / self.xmax, y / self.ymax
+        t = self.mon[2]
+        if t == 1:
+            return 1 - py, px
+        if t == 3:
+            return py, 1 - px
+        if t == 2:
+            return 1 - px, 1 - py
+        return px, py
+
+    def panel_delta(self, dnx, dny):
+        """0..1 deltas in the rotated output -> panel axis deltas (the inverse of norm)."""
+        t = self.mon[2]
+        if t == 1:
+            return dny * self.xmax, -dnx * self.ymax
+        if t == 3:
+            return -dny * self.xmax, dnx * self.ymax
+        if t == 2:
+            return -dnx * self.xmax, -dny * self.ymax
+        return dnx * self.xmax, dny * self.ymax
+
+    def logical(self, x, y):
+        nx, ny = self.norm(x, y)
+        return nx * self.mon[0], ny * self.mon[1]
+
+    def edge_of(self, lx, ly):
+        """(edge, distance) of the edge zone this point is in, else (None, distance to the bottom edge)."""
+        w, h, _ = self.mon
+        d = {"top": ly, "bottom": h - ly, "left": lx, "right": w - lx}
+        inside = [k for k in d if d[k] < EDGE[k]]
+        if inside:
+            k = min(inside, key=lambda k: d[k] / EDGE[k])
+            return k, d[k]
+        return None, d["bottom"]
+
+    def inward(self, edge, lx, ly):
+        """(travel into the screen from the start, travel along the edge) in logical px."""
+        x0, y0 = self.start[:2]
+        dx, dy = lx - x0, ly - y0
+        return {"bottom": (-dy, dx), "top": (dy, dx), "left": (dx, dy), "right": (-dx, dy)}[edge]
+
+    # --- events ------------------------------------------------------------------------------
+    def event(self, ev):
+        # Slots are tracked even while not grabbed, so the grab only starts with no finger down.
+        if self.grabbed:
+            self.frame.append(ev)
+        if ev.type == e.EV_ABS:
+            if ev.code == e.ABS_MT_SLOT:
+                self.slot = ev.value
+                return
+            s = self.slots.setdefault(self.slot, [-1, 0, 0])
+            if ev.code == e.ABS_MT_TRACKING_ID:
+                s[0] = ev.value
+            elif ev.code == e.ABS_MT_POSITION_X:
+                s[1] = ev.value
+            elif ev.code == e.ABS_MT_POSITION_Y:
+                s[2] = ev.value
+        elif ev.type == e.EV_SYN and ev.code == e.SYN_REPORT:
+            self.on_frame()
+
+    def fingers(self):
+        return sorted(k for k, s in self.slots.items() if s[0] >= 0)
+
+    def on_frame(self):
+        frame, self.frame = self.frame, []
+        frame_slot, self.frame_slot = self.frame_slot, self.slot
+        down = self.fingers()
+        if not self.grabbed:
+            if not down:
+                self.apply()
+            return
+        if self.mode is None and down:
+            self.start_sequence(down)
+        if self.mode == "edge?":
+            self.pending.append((frame_slot, frame))
+            self.decide(down)
+        elif self.mode == "pass":
+            self.pass_frame(frame_slot, frame)
+            self.track_escape(down)
+        elif self.mode == "mouse":
+            self.mouse_frame(down)
+        if not down:
+            if self.mode == "pass":
+                self.end_escape()
+            self.mode = None
+            if self.check_pad():
+                self.refresh()
+            else:
+                self.apply()
+
+    def start_sequence(self, down):
+        self.seq += 1
+        self.poke()
+        self.monitor()
+        self.primary = down[0]
+        first = self.slots[down[0]]
+        lx, ly = self.logical(first[1], first[2])
+        edge, dist = self.edge_of(lx, ly)
+        self.mode = "mouse"
+        if edge:
+            # Maybe the shell's: wait for the finger to say (inward = gesture; tap, hold or sideways = game).
+            self.mode = "edge?"
+            self.edge, self.dist = edge, dist
+            self.start = (lx, ly, time.monotonic())
+            self.pending = []
+            seq = self.seq
+            self.later(DECIDE_S, lambda: self.seq == seq and self.mode == "edge?" and self.to_mouse("hold"))
+        elif dist < 2 * EDGE["bottom"]:
+            log("touch %.0f px above the bottom edge: game" % dist)     # where fingers land, for tuning EDGE
+
+    def decide(self, down):
+        if not down:
+            self.to_mouse("tap")
+            return
+        if len(down) > 1:
+            self.to_mouse("two fingers")
+            return
+        p = self.slots[self.primary]
+        into, along = self.inward(self.edge, *self.logical(p[1], p[2]))
+        if into >= DECIDE_PX and into >= abs(along):
+            self.to_shell()
+        elif abs(along) >= DECIDE_PX or into <= -DECIDE_PX:
+            self.to_mouse("sideways")
+
+    def to_shell(self):
+        log("edge %s, %.0f px in: shell" % (self.edge, self.dist))
+        w, h, _ = self.mon
+        x0, y0 = self.start[:2]
+        tx = INTO["left"] if self.edge == "left" else w - INTO["right"] if self.edge == "right" else x0
+        ty = INTO["top"] if self.edge == "top" else h - INTO["bottom"] if self.edge == "bottom" else y0
+        self.shift = self.panel_delta((tx - x0) / w, (ty - y0) / h)
+        self.mode = "pass"
+        self.esc = {"up": 0.0, "along": 0.0, "anchor": None, "fired": False}
+        for frame_slot, frame in self.pending:
+            self.pass_frame(frame_slot, frame)
+        self.pending = []
+        self.track_escape(self.fingers())
+
+    def to_mouse(self, why):
+        log("edge %s, %.0f px in: game (%s)" % (self.edge, self.dist, why))
+        self.pending = []
+        self.mode = "mouse"
+        down = self.fingers()
+        if down:
+            self.mouse_frame(down)
+            return
+        # A tap: press and release where the finger was.
+        p = self.slots.get(self.primary) or [0, 0, 0]
+        nx, ny = self.norm(p[1], p[2])
+        self.mouse.write(e.EV_ABS, e.ABS_X, round(min(max(nx, 0), 1) * AMAX))
+        self.mouse.write(e.EV_ABS, e.ABS_Y, round(min(max(ny, 0), 1) * AMAX))
+        self.mouse.write(e.EV_KEY, e.BTN_LEFT, 1)
+        self.mouse.syn()
+        self.mouse.write(e.EV_KEY, e.BTN_LEFT, 0)
+        self.mouse.syn()
+        self.mode = None
+
+    def pass_frame(self, frame_slot, frame):
+        # The copy only sees these sequences, so its current slot can differ from the panel's.
+        self.vtouch.write(e.EV_ABS, e.ABS_MT_SLOT, frame_slot)
+        dx, dy = self.shift
+        for ev in frame:
+            v = ev.value
+            if ev.type == e.EV_ABS and ev.code in (e.ABS_MT_POSITION_X, e.ABS_X):
+                v = int(min(max(v + dx, 0), self.amax.get(ev.code, self.xmax)))
+            elif ev.type == e.EV_ABS and ev.code in (e.ABS_MT_POSITION_Y, e.ABS_Y):
+                v = int(min(max(v + dy, 0), self.amax.get(ev.code, self.ymax)))
+            self.vtouch.write(ev.type, ev.code, v)
+
+    # --- the way out that needs nothing from the shell (bottom edge) -----------------------
+    def track_escape(self, down):
+        if self.edge != "bottom" or not down or self.esc["fired"]:
+            return
+        p = self.slots.get(self.primary)
+        if not p or p[0] < 0:
+            return
+        lx, ly = self.logical(p[1], p[2])
+        self.esc["up"], self.esc["along"] = self.inward("bottom", lx, ly)
+        a = self.esc["anchor"]
+        if a is None or abs(lx - a[0]) + abs(ly - a[1]) > ESC_STILL_PX:
+            self.esc["anchor"] = a = (lx, ly)
+            seq = self.seq
+            self.later(ESC_HOLD_S, lambda: self.hold_check(seq, a))
+
+    def hold_check(self, seq, anchor):
+        if seq != self.seq or self.mode != "pass" or self.esc["anchor"] is not anchor or self.esc["fired"]:
+            return
+        if self.esc["up"] >= ESC_HOLD * self.mon[1]:
+            self.esc["fired"] = True
+            self.escape("switcher")
+
+    def end_escape(self):
+        x = getattr(self, "esc", None)
+        if self.edge == "bottom" and x and not x["fired"] and x["up"] >= ESC_HOME * self.mon[1] and x["up"] > abs(x["along"]):
+            x["fired"] = True
+            self.later(ESC_CHECK_S, lambda: self.escape("home"))
+
+    def escape(self, what):
+        ws = (hypr("j/activeworkspace") or {}).get("id")
+        if ws is None or ws != self.game_ws:
+            return            # the shell went home or opened the switcher already
+        log("escape: %s (the shell did not act)" % what)
+        go_home()
+        if what == "switcher":
+            subprocess.Popen(["curl", *api_header_args(), "-s", "-m", "2", "-X", "POST", API + "/api/switcher"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def mouse_frame(self, down):
+        p = self.slots.get(self.primary)
+        if not (p and p[0] >= 0) and down:
+            self.primary = down[0]
+            p = self.slots[down[0]]
+        if down:
+            nx, ny = self.norm(p[1], p[2])
+            self.mouse.write(e.EV_ABS, e.ABS_X, round(min(max(nx, 0), 1) * AMAX))
+            self.mouse.write(e.EV_ABS, e.ABS_Y, round(min(max(ny, 0), 1) * AMAX))
+            self.mouse.syn()
+        if not down:
+            want = set()
+        elif e.BTN_RIGHT in self.buttons or len(down) > 1:
+            want = {e.BTN_RIGHT}       # a second finger: right button until every finger is up
+        else:
+            want = {e.BTN_LEFT}
+        for b in self.buttons - want:
+            self.mouse.write(e.EV_KEY, b, 0)
+        for b in want - self.buttons:
+            self.mouse.write(e.EV_KEY, b, 1)
+        if want != self.buttons:
+            self.mouse.syn()
+        self.buttons = want
+
+    # --- main loop ---------------------------------------------------------------------------
+    def input_watch(self):
+        """inotify on /dev/input: a pad's js node appears or goes (and udev's chmod), so check_pad runs then."""
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if fd < 0 or libc.inotify_add_watch(fd, b"/dev/input", IN_CREATE | IN_DELETE | IN_ATTRIB) < 0:
+            return None
+        return fd
+
+    def input_changed(self, fd):
+        try:
+            buf = os.read(fd, 4096)
+        except OSError:
+            return False
+        i, hit = 0, False
+        while i + 16 <= len(buf):
+            _wd, _mask, _cookie, ln = struct.unpack_from("iIII", buf, i)
+            name = buf[i + 16:i + 16 + ln].rstrip(b"\0")
+            i += 16 + ln
+            hit = hit or name.startswith(b"js")
+        return hit
+
+    def events_socket(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(os.path.join(hypr_dir(), ".socket2.sock"))
+        return s
+
+    def synth(self, cmd):
+        """Test input: a tap or swipe in panel pixels, fed through the same path as the panel, one step
+        per timer so the decision and hold timers run in between as they do for a finger."""
+        a = cmd.split()
+        if not self.grabbed or not a or a[0] not in ("tap", "swipe"):
+            log("test input ignored:", cmd, "(not in game mode)" if not self.grabbed else "")
+            return
+        n = [float(v) for v in a[1:]]
+        sx, sy = (self.xmax + 1) / 1080, (self.ymax + 1) / 2412
+        pts = [(n[0], n[1])] * 3 if a[0] == "tap" else \
+            [(n[0] + (n[2] - n[0]) * i / 20, n[1] + (n[3] - n[1]) * i / 20) for i in range(21)]
+        step = 1 / 120 if a[0] == "tap" else (n[4] if len(n) > 4 else 250) / 1000 / 20
+        hold = n[5] / 1000 if a[0] == "swipe" and len(n) > 5 else 0
+        slot = max(self.slots, default=-1) + 1 if any(s[0] >= 0 for s in self.slots.values()) else 0
+
+        def feed(evs):
+            for ev in evs:
+                self.event(ev)
+        for i, (x, y) in enumerate(pts):
+            evs = [Ev(e.EV_ABS, e.ABS_MT_SLOT, slot)]
+            if i == 0:
+                evs.append(Ev(e.EV_ABS, e.ABS_MT_TRACKING_ID, 60000 + slot))
+            evs += [Ev(e.EV_ABS, e.ABS_MT_POSITION_X, int(x * sx)), Ev(e.EV_ABS, e.ABS_MT_POSITION_Y, int(y * sy)),
+                    Ev(e.EV_SYN, e.SYN_REPORT, 0)]
+            self.later(i * step, lambda evs=evs: feed(evs))
+        self.later(len(pts) * step + hold, lambda: feed(
+            [Ev(e.EV_ABS, e.ABS_MT_SLOT, slot), Ev(e.EV_ABS, e.ABS_MT_TRACKING_ID, -1), Ev(e.EV_SYN, e.SYN_REPORT, 0)]))
+
+    def run(self):
+        try:
+            os.unlink(TEST_SOCK)
+        except OSError:
+            pass
+        test = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        test.bind(TEST_SOCK)
+        sock = self.events_socket()
+        steam = None
+        if self.steam_pid:
+            try:
+                steam = os.pidfd_open(self.steam_pid)      # readable when Steam exits: no polling
+            except OSError:
+                raise SystemExit("steam exited")
+        buf = b""
+        time.sleep(0.5)                  # let Hyprland pick up the new devices
+        inw = self.input_watch()
+        self.refresh()
+        while True:
+            fds = [sock, test] + ([steam] if steam is not None else []) + ([self.dev.fd] if self.dev else []) + \
+                ([inw] if inw is not None else [])
+            wait = max(0.0, self.timers[0][0] - time.monotonic()) if self.timers else None
+            r, _, _ = select.select(fds, [], [], wait)
+            if steam is not None and steam in r:
+                raise SystemExit("steam exited")
+            if test in r:
+                self.synth(test.recv(512).decode(errors="replace"))
+            if inw is not None and inw in r and self.input_changed(inw) and self.steam_front:
+                time.sleep(0.2)          # udev names the new node and joydev registers it
+                self.refresh()
+            if self.dev is not None and self.dev.fd in r:
+                try:
+                    for ev in self.dev.read():
+                        self.event(ev)
+                except BlockingIOError:
+                    pass
+            if sock in r:
+                b = sock.recv(65536)
+                if not b:
+                    raise SystemExit("hyprland socket closed")
+                buf += b
+                lines, buf = buf.rsplit(b"\n", 1) if b"\n" in buf else (b"", buf)
+                if any(ln.split(b">>")[0] in (b"activewindowv2", b"workspacev2", b"fullscreen", b"closewindow")
+                       for ln in lines.split(b"\n")):
+                    self.refresh()
+            self.run_timers()
+
+
+def main(argv):
+    if argv[:1] == ["--send"]:
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        c.sendto(" ".join(argv[1:]).encode(), TEST_SOCK)
+        return 0
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)     # curl and systemd-inhibit children: no zombies
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    pid = 0
+    if "--pid" in argv:
+        pid = int(argv[argv.index("--pid") + 1])
+    b = Bridge(pid)
+    try:
+        b.run()
+    finally:
+        try:
+            if b.dev is not None:
+                b.dev.ungrab()
+        except OSError:
+            pass
+        b.set_inhibit(False)
+        b.write_hint("")
+        for f in ("phone-game-hz", "phone-game-gpu"):   # bin/phone-steam-run's; a killed Steam leaves them
+            try:
+                os.unlink(os.path.join(RUNTIME, f))
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

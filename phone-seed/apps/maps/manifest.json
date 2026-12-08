@@ -1,0 +1,1 @@
+{"api": ["location", "maps", "share"], "name": "Maps", "icon": "icon.png", "iconMono": "icon-mono.png", "color": "#2f9e63", "description": "OpenStreetMap with your GPS position. The GPS runs only while the app follows you."}

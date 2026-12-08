@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Notes</title>
+<link rel="stylesheet" href="/theme/fonts.css">
+<link rel="stylesheet" href="/theme/theme.css">
+<link rel="stylesheet" href="/theme/app-kit.css">
+<link rel="stylesheet" href="style.css">
+</head><body>
+
+<!-- Folders: All Notes, folders, tags, Recently Deleted -->
+<section id="s-folders" class="scr" hidden>
+  <header class="pk-header" id="f-hdr">
+    <div class="pk-nav"><button class="pk-back" id="f-back">Notes</button><span class="pk-nav-title">Folders</span><button class="pk-ib pk-accent" id="f-new" aria-label="New folder"></button></div>
+    <h1 class="pk-title">Folders</h1>
+  </header>
+  <div class="pk-scroll pk-flush" id="f-scroll"></div>
+</section>
+
+<!-- Note list: search, groups, swipe rows -->
+<section id="s-list" class="scr">
+  <header class="pk-header" id="l-hdr">
+    <div class="pk-nav"><button class="pk-back" id="l-back">Folders</button><span class="pk-nav-title" id="l-navtitle"></span><button class="pk-ib pk-accent" id="l-more" aria-label="More"></button><button class="pk-ib pk-accent" id="l-new" aria-label="New note"></button></div>
+    <h1 class="pk-title" id="l-title">Notes</h1>
+    <div class="pk-subtitle" id="l-count"></div>
+    <div class="pk-search"><input id="q" type="search" placeholder="Search" autocomplete="off" autocorrect="off" enterkeyhint="search"><button id="q-x" aria-label="Clear search" hidden></button></div>
+  </header>
+  <div class="pk-scroll pk-flush" id="l-scroll"></div>
+</section>
+
+<!-- One note: rendered view, or the Markdown editor with its toolbar -->
+<section id="s-note" class="scr" hidden>
+  <header class="pk-header nh">
+    <div class="pk-nav">
+      <button class="pk-back" id="n-back">Notes</button><span class="pk-grow"></span>
+      <button class="pk-ib pk-accent" id="n-undo" aria-label="Undo"></button><button class="pk-ib pk-accent" id="n-redo" aria-label="Redo"></button>
+      <button class="pk-ib pk-accent" id="n-share" aria-label="Share"></button><button class="pk-ib pk-accent" id="n-more" aria-label="More"></button>
+      <button class="pk-tb pk-on" id="n-done">Done</button>
+    </div>
+    <div class="meta" id="n-meta"></div>
+  </header>
+  <div id="atts" hidden></div>
+  <div id="view" class="md"></div>
+  <textarea id="ed" spellcheck="false" autocapitalize="sentences" placeholder="Start writing"></textarea>
+  <div id="tools" hidden></div>
+</section>
+
+<div id="toast" hidden></div>
+<script src="/theme/app-kit.js"></script>
+<script src="md.js"></script>
+<script src="app.js"></script>
+</body></html>

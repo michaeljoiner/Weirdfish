@@ -1,0 +1,822 @@
+#!/usr/bin/python3
+# phone-boostd: touch boost, as Android does it (issue #193, #572, #580, #589). Root, system unit.
+#
+# What a gesture's first frames wait on (input-boost lane, 2026-10-22, tools/perf/ibprobe.sh and ibtrace.py): after the
+# shell has drawn nothing for a while, WebKit's GL driver thread allocates a fresh full-screen buffer (about 3100 zeroed
+# pages) and its compositor thread frees about 27 MB of stale ones in the first frames. Both are kernel work that EAS
+# puts on an A510 because the threads were idle (util near 0): 30 to 44 ms in one slice, so the unlock drag after a wake
+# showed 43 to 67 ms frames. Raising every CPU floor to the maximum and the GPU floor too only got that to 39 to 47 ms
+# (the GPU jobs take 0.1 to 2.4 ms even at 220 MHz). A uclamp.min of 60 percent on phone-shell's cgroup moves those
+# threads to the A710 and X2 cores and cut the slice to 7 to 11 ms and the worst frame to 25 to 31 ms.
+#
+# So while a finger is on the screen and HOLD_S after the last touch event (the release spring), and for WAKE_S after
+# the screen comes on (the lock screen's first drag):
+#   * phone-shell.service's cpu.uclamp.min is UCLAMP percent (a cgroup's value is capped by its parents', so the
+#     parents are opened to max; that alone changes nothing, their other children keep their own 0)
+#   * the little and mid clusters get a raised scaling_min_freq (FLOOR, the #193 numbers; prime untouched)
+# then exactly the old values come back. Nothing boosts while the screen is off or in AOD, or from thermal gear
+# HOT_GEAR (phone-thermald, $XDG_RUNTIME_DIR/phone-thermal-gear). Thermal caps win anyway: floors are capped by
+# scaling_max_freq, and uclamp only asks schedutil for a clock the cap still limits. Since 2026-11-01 the GPU gets a
+# floor too (GPU_FLOOR below), capped by its max_freq.
+#
+# Since 2026-10-22 evening (motion2 lane, issue #580) two more things get it:
+#   * the focused app, during a touch: the cgroup of the focused window's process (Hyprland's activewindow, asked at the
+#     first touch event and then once per TICK_S while boosted, so a launch that brings an app in front during the
+#     hold gets it too) and the sibling scopes of the same app (a Chromium web app's renderers and GPU process live in
+#     app-chrome-<id>-<PID>.scope next to the browser's app-org.chromium.Chromium-<PID>.scope, as phone-memd's
+#     companions() finds them). Only the focused app: background apps are never raised, and phone-memd's
+#     cpu.uclamp.max on them would cap it anyway. Apps outside app.slice (Waydroid) are left alone.
+#   * motions that start without a finger: the shell's hints, $XDG_RUNTIME_DIR/phone-refresh-busy (banners, tray
+#     springs from POST /api/tray, the assistant, live wallpaper moments; phone-shell.py refresh_busy) and
+#     $XDG_RUNTIME_DIR/phone-boost-hint (each app open or close on the motion layer, shell/motion.py) boost the shell
+#     for HINT_S, the first frames, where the clocks and the placement have not caught up yet.
+# And since 2026-10-22 night (compositor lane, issue #589 #586) the compositor, whenever the shell is boosted:
+# Hyprland's cgroup (its login session's scope, Xwayland with it). Its main thread ran on an A510 at touch-down and its
+# heavy turns (a screencopy read back for motiond's icon, buffers of a layer that maps) took 40 to 70 ms there. A/B on an
+# icon open with that copy (tools/perf/compprobe.sh open COLD=1, 4 rounds each): the tap to the first panel commit 32 to
+# 68 ms (median 49) without, 12 to 18 (median 14) with; the longest commit gap 50 to 76 ms against 27 to 32.
+#
+# Game boost (Steam lane, 2026-11-03, board task #28): while a Steam game is the focused window with the screen on,
+# bin/phone-steam-touch writes "PID CLASS" to $XDG_RUNTIME_DIR/phone-game (empty when no game is in front). Then the
+# game's cgroup (Steam's app scope: the game, gamescope, FEX) gets cpu.uclamp.min GAME_UCLAMP and the GPU and the A710
+# cluster get the floors in GAME_FLOOR, so a frame after an idle gap does not start at the bottom clocks (the 50 ms
+# devfreq poll and schedutil's ramp). Released at once when the game leaves the front, the screen goes off, the game
+# process exits (pidfd, no polling) or thermald reaches HOT_GEAR (the gear file is watched). A touch boost running when
+# the game state changes is ended first, so each boost restores exactly the values it found.
+# Launch boost (board task #181, 2026-11-15, the idea from Android's LAUNCH power hint, which holds its boost for seconds
+# where ours ended HOLD_S after the tap): a new app scope under app.slice (app-*.scope; an inotify watch on the cgroup
+# directory, so no polling and no change in the shell) with the screen on starts a boost of at most LAUNCH_S, and the new
+# scope gets cpu.uclamp.min LAUNCH_UCLAMP. It ends LAUNCH_SETTLE_S after the new app's window has the focus (looked at
+# once per TICK_S), else at LAUNCH_S. Same gates as the touch boost (screen on, below HOT_GEAR, no game in front), same
+# restore. One journal line per launch. Rollback: LAUNCH_S = 0. UNTESTED until the A/B on #181 is noted there.
+# Event driven: it blocks in select() on the touchscreen, any "phone-touch" test device and one inotify fd (new input
+# devices, the screen state file, the two hint files); while boosted the touch devices are drained every TICK_S instead
+# of waking on each event, so a gesture costs a few wakeups. A value someone else changed while boosted (a perf probe's
+# CPUMIN=max) is left alone. What to restore is kept in STATE while boosted: `phone-boostd reset` (the unit's
+# ExecStopPost, also run at start) puts it back after a crash or kill.
+import ctypes
+import glob
+import json
+import os
+import pwd
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+
+FLOOR = {"policy0": 1440000, "policy4": 1766400}   # kHz, about 70% and 65% of max; prime untouched
+UCLAMP = 60          # percent: above an A510's capacity (277 of 1024), so the boosted threads start on A710 or X2
+# GPU floor while boosted (2026-11-01, kernel lane): the GPU's simple_ondemand governor polls every 50 ms from 220 MHz, so
+# a gesture's first frames ran at the bottom clock. A/B with shell's trayflip.sh (pull-down gestures at 120 Hz, N=8 per
+# arm, interleaved, #170): frame gaps over 12 ms 193 -> 117, over 18 ms 25 -> 11 (dismiss 40 -> 2, collapse 62 -> 39,
+# expand 52 -> 30); CPU clocks unchanged. Cost held, screen on, still: about +40 mW (inside the noise of 60). uclamp 100%
+# and an X2 floor did not help (u100 worse, prime neutral). Rollback: GPU_FLOOR = 0. logs/day/kernel-1101.md 12:4x.
+GPU_FLOOR = 515000000   # Hz; 0 = off
+GPU_DEVFREQ = "/sys/class/devfreq/3d00000.gpu"
+# Memory bandwidth floor while boosted (#155 item 1, 2026-11-09): bwmon votes DDR and LLCC by traffic volume, so
+# latency-bound work (JS heaps, DOM, GC, app launch) runs at the lowest DDR vote. 64 MB pointer chase on the prime core:
+# 310 ns per load at the 2086000 kBps vote, 213 ns at 5931000. Needs the kernel's bwmon floor_kbps (staged patch
+# kernel/patches-staged/0001-soc-qcom-icc-bwmon-writable-bandwidth-floor.patch); without it the files are absent and
+# nothing is written. Restored like the CPU floors. Rollback: MEM_FLOOR = {}.
+MEM_FLOOR = {"/sys/bus/platform/devices/19091000.pmu/floor_kbps": 5931000,    # LLCC -> DDR (bwmon-ddr)
+             "/sys/bus/platform/devices/190b6400.pmu/floor_kbps": 7110000}    # CPU -> LLCC (bwmon-llcc)
+HOLD_S = 0.5         # after the last touch event
+WAKE_S = 1.0         # after the screen comes on
+HINT_S = 0.6         # after a hint from the shell (a motion without a finger), at most its own length
+LAUNCH_S = 3.0       # a new app scope: boost at most this long (0 = no launch boost)
+LAUNCH_SETTLE_S = 0.5   # and this long after the new app's window has the focus
+LAUNCH_UCLAMP = 75   # percent, cpu.uclamp.min of the new app's scope during its launch
+TICK_S = 0.25        # while boosted, how often the touch devices are looked at
+APPS_RETRY_S = 5.0   # while app.slice is missing (no app since the login), how often to look for it again
+# Game boost (see above). Values picked by A/B on the phone, logs/day/steam-1103.md. 0 = that part off.
+GAME_UCLAMP = 40                                   # percent, cpu.uclamp.min of the game's cgroup
+GAME_FLOOR = {"policy4": 1209600}                  # kHz, CPU floors while a game is in front (prime and A510 untouched)
+GAME_GPU_FLOOR = 439000000                         # Hz, GPU floor while a game is in front (an OPP on #171)
+# A game can ask for a lower GPU floor (gpufloor=MHZ in ~/.config/phone-steam/games.conf, 0 = none): bin/phone-steam-run
+# writes it to GAME_GPU before the game starts. Lower only, never above GAME_GPU_FLOOR, so the user's file cannot raise a
+# clock. For light games: Clicker Heroes held the 439 MHz floor at 11% busy (issue #891). No file: as before.
+# msm's simple_ondemand upthreshold while a game is in front (issue #905): at the default 50 the GPU jumps to its top
+# clock whenever it is more than half busy, so a 60 fps game sat at 900 MHz at 48% busy. HL2 at 60 fps, 2026-11-04
+# (logs/day/steam-1104.md): 50 = 5.93 W at 899 MHz, 80 = 5.09 W at 521 MHz, same 59.9 fps, p99 21.4 -> 18.3 ms.
+# Written to msm's module parameter when the kernel has it (kernel draft 0017), else to debugfs; neither = skipped.
+# Restored like the floors. 0 = off.
+GAME_UPTHRESHOLD = 80
+# The GPU stays powered while a game is in front (power/control "on", back to "auto" after): a game pause longer than
+# msm's 66 ms autosuspend let the GPU runtime-suspend, and on that resume the GMU did not ack hw_init, the CP faulted
+# and the recovery deadlocked; the watchdog reset the phone 3 min later (Portal, 2026-11-04 15:10, kernel lane; kernel
+# fixes gpu2/0018 and 0019 drafted). Costs only while a game is in front with the screen on (the boost ends at screen
+# off, game exit and HOT_GEAR). Restored like the floors, a crashed instance included (GAME_STATE). False = off.
+GAME_GPU_AWAKE = True
+GPU_PM = "/sys/bus/platform/devices/3d00000.gpu/power/control"
+GAME_STATE = "/run/phone-boostd-game.json"
+NO_GAME = "/run/phone-boostd-nogame"                # exists: no game boost (A/B tests); read at each game change
+HOT_GEAR = 10        # thermal gear from which there is no boost (refreshgov.py caps the refresh from the same gear)
+NAMES = ("Synaptics TouchComm Touchscreen", "phone-touch")
+USER = "phoneuser"
+CPUFREQ = "/sys/devices/system/cpu/cpufreq"
+CG = "/sys/fs/cgroup"
+STATE = "/run/phone-boostd.json"
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+IN_ATTRIB, IN_CLOSE_WRITE, IN_MOVED_TO, IN_CREATE = 0x4, 0x8, 0x80, 0x100
+IN_DELETE_SELF, IN_MOVE_SELF, IN_IGNORED = 0x400, 0x800, 0x8000
+EV_SIZE = struct.calcsize("llHHi")
+
+try:
+    UID = pwd.getpwnam(USER).pw_uid
+except KeyError:
+    UID = 1000
+RUN = "/run/user/%d" % UID
+SCREEN = RUN + "/phone-screen"
+GEAR = RUN + "/phone-thermal-gear"
+HINTS = (RUN + "/phone-refresh-busy", RUN + "/phone-boost-hint")   # seconds a motion without a finger runs
+GAME = RUN + "/phone-game"           # "PID CLASS" while a Steam game is in front (bin/phone-steam-touch), else empty
+GAME_GPU = RUN + "/phone-game-gpu"   # MHz: the running game's own GPU floor (bin/phone-steam-run), absent = GAME_GPU_FLOOR
+UPATH = "user.slice/user-%d.slice/user@%d.service" % (UID, UID)
+APPS = UPATH + "/app.slice"
+PARENTS = ("user.slice", "user.slice/user-%d.slice" % UID, UPATH, APPS)
+SHELL = APPS + "/phone-shell.service"
+TARGETS = (SHELL,)
+
+
+def rd(p):
+    with open(p) as f:
+        return f.read().strip()
+
+
+def wr(p, v):
+    try:
+        with open(p, "w") as f:
+            f.write(str(v))
+        return True
+    except OSError:
+        return False
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+class GpuFloor:
+    """The GPU's user floor (devfreq min_freq), shared by the touch boost and the game boost: the highest floor asked
+    for, else the lowest OPP. Kept here, not read back: min_freq reads the aggregate of every minimum request, and msm's
+    own wake boost (a kernel min-frequency request to the top clock for 50 ms after an idle GPU wakes) made the read
+    900 MHz right when a boost ended, so the old compare-and-restore skipped the restore and left the 515 MHz touch
+    floor set for good, screen off included (seen 2026-11-03, steam lane). Nothing else on the phone writes min_freq."""
+
+    def __init__(self):
+        self.want = {}
+        self.written = None
+
+    def base(self):
+        try:
+            return min(int(f) for f in rd(GPU_DEVFREQ + "/available_frequencies").split())
+        except (OSError, ValueError):
+            return 0
+
+    def set(self, who, hz):
+        if hz:
+            self.want[who] = hz
+        else:
+            self.want.pop(who, None)
+        self.apply()
+
+    def apply(self, force=False):
+        v = max(self.want.values()) if self.want else self.base()
+        if v and (force or v != self.written) and wr(GPU_DEVFREQ + "/min_freq", v):
+            self.written = v
+
+
+GPU = GpuFloor()
+
+
+class Boost:
+    def __init__(self):
+        self.saved = {}          # sysfs or cgroupfs path -> [value before, value we wrote (as read back)]
+        self.live = False        # between on() and off(), also when there was nothing to raise (hot, floors higher)
+        self.hot = False
+        self.until = 0.0
+        self.other_until = 0.0   # the end the touches, the wake and the hints ask for
+        self.launch_until = 0.0  # the end a launch asks for (shortened once the new app has the focus)
+        self.launch_cgs = set()  # scopes of the apps being launched during this boost
+        self.launch_t0 = 0.0
+        self.app_pid = None      # the focused window's process at the last look
+        self.app_cgs = set()     # app cgroups raised during this boost
+
+    def active(self):
+        return self.live
+
+    def on(self, secs, app=False, launch=None):
+        """Boost for secs from now (a running boost is extended). app: a touch, so the focused app gets it too.
+        launch: the new app scope of a launch, raised to LAUNCH_UCLAMP."""
+        if launch:
+            self.launch_until = max(self.launch_until, time.monotonic() + secs)
+        else:
+            self.other_until = max(self.other_until, time.monotonic() + secs)
+        self.until = max(self.other_until, self.launch_until)
+        if not self.live:
+            self.live = True
+            try:
+                self.hot = int(rd(GEAR) or 0) >= HOT_GEAR
+            except (OSError, ValueError):
+                self.hot = False
+            if not self.hot:
+                self.start()
+        if app and not self.hot:
+            self.follow()
+        if launch and not self.hot:
+            if not self.launch_cgs:
+                self.launch_t0 = time.monotonic()
+            self.launch_cgs.add(launch)
+            if self.raise_cg(launch, LAUNCH_UCLAMP):
+                self.save()
+
+    def launch_look(self):
+        """During a launch: once the focused window belongs to a scope being launched, the launch part of the boost
+        ends LAUNCH_SETTLE_S later; at its end, one journal line."""
+        if not self.launch_cgs:
+            return
+        now = time.monotonic()
+        why = None
+        if now >= self.launch_until:
+            why = "time"
+        else:
+            pid = focused_pid()
+            if pid is not None and set(app_cgroups(pid)) & self.launch_cgs and self.launch_until > now + LAUNCH_SETTLE_S:
+                self.launch_until = now + LAUNCH_SETTLE_S
+                self.until = max(self.other_until, self.launch_until)
+                why = "focus"
+        if why:
+            log("launch boost: %s, %.2f s (%s)" % (" ".join(sorted(c.rsplit("/", 1)[-1] for c in self.launch_cgs)),
+                                                 (self.launch_until if why == "focus" else now) - self.launch_t0, why))
+            self.launch_cgs = set()
+
+    def start(self):
+        for pol, want in FLOOR.items():
+            d = "%s/%s" % (CPUFREQ, pol)
+            try:
+                cur, mx = int(rd(d + "/scaling_min_freq")), int(rd(d + "/scaling_max_freq"))
+            except (OSError, ValueError):
+                continue
+            val = min(want, mx)            # battery saver and thermald cap the max
+            if val > cur and wr(d + "/scaling_min_freq", val):
+                self.saved[d + "/scaling_min_freq"] = [str(cur), str(val)]
+        if GPU_FLOOR:
+            GPU.set("touch", GPU_FLOOR)     # devfreq keeps the effective floor under max_freq (thermal caps win)
+        for f, want in MEM_FLOOR.items():
+            try:
+                cur = rd(f)
+                if int(cur) < want and wr(f, want):
+                    self.saved[f] = [cur, rd(f)]
+            except (OSError, ValueError):
+                pass                        # a kernel without floor_kbps
+        for p in PARENTS:
+            open_parent(p)
+        for t in TARGETS:
+            self.raise_cg(t)
+        comp = compositor_cg()
+        if comp:
+            self.raise_cg(comp)
+        self.save()
+
+    def raise_cg(self, cg, pct=UCLAMP):
+        f = "%s/%s/cpu.uclamp.min" % (CG, cg)
+        if f in self.saved:
+            return False
+        try:
+            cur = rd(f)
+            if float(cur) < pct and wr(f, pct):
+                self.saved[f] = [cur, rd(f)]
+                return True
+        except (OSError, ValueError):
+            pass
+        return False
+
+    def follow(self):
+        """The focused app gets the shell's uclamp.min (its cgroups stay raised until off(), also when the focus moves
+        on during the boost: a few hundred ms at most)."""
+        pid = focused_pid()
+        if pid is None or pid == self.app_pid:
+            return
+        self.app_pid = pid
+        raised = False
+        for cg in app_cgroups(pid):
+            if cg in self.app_cgs:
+                continue
+            self.app_cgs.add(cg)
+            # cgroups between app.slice and the app's scope (a D-Bus started app's slice) cap it as PARENTS do
+            mid = APPS
+            for part in cg[len(APPS) + 1:].split("/")[:-1]:
+                mid += "/" + part
+                open_parent(mid)
+            raised = self.raise_cg(cg) or raised
+        if raised:
+            self.save()
+
+    def save(self):
+        if self.saved:
+            try:
+                with open(STATE + ".tmp", "w") as f:
+                    json.dump(self.saved, f)
+                os.replace(STATE + ".tmp", STATE)
+            except OSError:
+                pass
+
+    def off(self):
+        if not self.live:
+            return
+        GPU.set("touch", 0)
+        restore(self.saved)
+        if self.saved:
+            try:
+                os.unlink(STATE)
+            except OSError:
+                pass
+        self.saved = {}
+        self.live = False
+        self.until = self.other_until = self.launch_until = 0.0
+        self.launch_cgs = set()
+        self.app_pid = None
+        self.app_cgs = set()
+
+
+class Game:
+    """The game boost: uclamp.min on the game's cgroup and floors on the A710 cluster and the GPU while a game is in
+    front. on(pid) and off() restore exactly what they found (a value someone else changed meanwhile is left)."""
+
+    def __init__(self):
+        self.pid = None
+        self.pidfd = None
+        self.saved = {}
+
+    def on(self, pid):
+        if pid == self.pid:
+            return
+        self.off()
+        try:
+            self.pidfd = os.pidfd_open(pid)
+        except OSError:
+            return                         # gone already
+        self.pid = pid
+        try:
+            cg = next((l[3:].strip("/") for l in rd("/proc/%d/cgroup" % pid).splitlines() if l.startswith("0::")), "")
+        except OSError:
+            cg = ""
+        if GAME_UCLAMP and cg.startswith(APPS + "/"):
+            for p in PARENTS:
+                open_parent(p)
+            mid = APPS
+            for part in cg[len(APPS) + 1:].split("/")[:-1]:
+                mid += "/" + part
+                open_parent(mid)
+            f = "%s/%s/cpu.uclamp.min" % (CG, cg)
+            try:
+                cur = rd(f)
+                if float(cur) < GAME_UCLAMP and wr(f, GAME_UCLAMP):
+                    self.saved[f] = [cur, rd(f)]
+            except (OSError, ValueError):
+                pass
+        for pol, want in GAME_FLOOR.items():
+            d = "%s/%s" % (CPUFREQ, pol)
+            try:
+                cur, mx = int(rd(d + "/scaling_min_freq")), int(rd(d + "/scaling_max_freq"))
+            except (OSError, ValueError):
+                continue
+            val = min(want, mx)
+            if val > cur and wr(d + "/scaling_min_freq", val):
+                self.saved[d + "/scaling_min_freq"] = [str(cur), str(val)]
+        floor = game_gpu_floor()
+        if floor:
+            GPU.set("game", floor)
+        up = upthreshold_path() if GAME_UPTHRESHOLD else None
+        if up:
+            try:
+                cur = rd(up)
+                if int(cur) < GAME_UPTHRESHOLD and wr(up, GAME_UPTHRESHOLD):
+                    self.saved[up] = [cur, rd(up)]
+            except (OSError, ValueError):
+                pass
+        if GAME_GPU_AWAKE:
+            try:
+                cur = rd(GPU_PM)
+                if cur == "auto" and wr(GPU_PM, "on"):
+                    self.saved[GPU_PM] = [cur, rd(GPU_PM)]
+            except OSError:
+                pass
+        try:
+            with open(GAME_STATE + ".tmp", "w") as f:
+                json.dump(self.saved, f)
+            os.replace(GAME_STATE + ".tmp", GAME_STATE)
+        except OSError:
+            pass
+        log("game boost on: pid %d %s; gpu floor %d MHz; %s" % (pid, cg.rsplit("/", 1)[-1], floor // 1000000,
+                                               " ".join("%s=%s" % (k, v[1]) for k, v in self.saved.items()) or "nothing raised"))
+
+    def off(self):
+        if self.pid is None:
+            return
+        GPU.set("game", 0)
+        restore(self.saved)
+        self.saved = {}
+        try:
+            os.unlink(GAME_STATE)
+        except OSError:
+            pass
+        if self.pidfd is not None:
+            os.close(self.pidfd)
+        self.pid = self.pidfd = None
+        log("game boost off")
+
+
+def upthreshold_path():
+    """msm's GPU devfreq upthreshold: the module parameter (kernel draft 0017) first, else a debugfs dri/N whose name
+    says msm (the index varies; on the 10T dri/1, dri/128 and dri/ae01000.display-controller are the same device), else
+    None. restore() puts back the value read only while the 80 written is still there."""
+    p = "/sys/module/msm/parameters/gpu_upthreshold"
+    if os.access(p, os.W_OK):
+        return p
+    # TODO(#176): remove this debugfs bridge once kernel #176 (with 0017's module params) is the running kernel; the
+    # kernel lane allows it only until then (debugfs is not ABI).
+    for d in sorted(glob.glob("/sys/kernel/debug/dri/*")):
+        try:
+            if "msm" in rd(d + "/name") and os.path.exists(d + "/devfreq/upthreshold"):
+                return d + "/devfreq/upthreshold"
+        except OSError:
+            pass
+    return None
+
+
+def game_gpu_floor():
+    """The game boost's GPU floor in Hz: the running game's own from GAME_GPU when it is lower, else GAME_GPU_FLOOR."""
+    try:
+        return min(max(0, int(rd(GAME_GPU))) * 1000000, GAME_GPU_FLOOR)
+    except (OSError, ValueError):
+        return GAME_GPU_FLOOR
+
+
+def game_hint():
+    """PID of the game in front from the hint file, or None."""
+    try:
+        return int((rd(GAME).split() or ["0"])[0]) or None
+    except (OSError, ValueError):
+        return None
+
+
+def thermal_gear():
+    try:
+        return int(rd(GEAR) or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def open_parent(cg):
+    """A cgroup's uclamp.min is capped by its parents': they are opened to max (their other children keep their own 0,
+    so that alone changes nothing) and left so."""
+    f = "%s/%s/cpu.uclamp.min" % (CG, cg)
+    try:
+        if rd(f) != "max":
+            wr(f, "max")
+    except OSError:
+        pass
+
+
+def hypr_socket():
+    base = RUN + "/hypr"
+    try:
+        sigs = sorted(os.listdir(base), key=lambda d: os.path.getmtime(os.path.join(base, d)))
+    except OSError:
+        return None
+    return os.path.join(base, sigs[-1], ".socket.sock") if sigs else None
+
+
+def compositor_cg():
+    """Hyprland's cgroup (its login session's scope, user-UID.slice/session-N.scope, with Xwayland), from the pid in
+    the newest instance's hyprland.lock; None when it is not under the user's slice."""
+    path = hypr_socket()
+    if not path:
+        return None
+    try:
+        with open(os.path.join(os.path.dirname(path), "hyprland.lock")) as f:
+            pid = int(f.readline())
+        cg = next((l[3:].strip("/") for l in rd("/proc/%d/cgroup" % pid).splitlines() if l.startswith("0::")), "")
+    except (OSError, ValueError):
+        return None
+    return cg if cg.startswith(PARENTS[1] + "/") and cg.endswith(".scope") else None
+
+
+def focused_pid():
+    """PID of the focused window, from Hyprland's request socket (about 1 ms); None without one."""
+    path = hypr_socket()
+    if not path:
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.3)
+            s.connect(path)
+            s.sendall(b"j/activewindow")
+            chunks = []
+            while True:
+                b = s.recv(65536)
+                if not b:
+                    break
+                chunks.append(b)
+        w = json.loads(b"".join(chunks) or b"null") or {}
+        return int(w.get("pid") or 0) or None
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
+def app_cgroups(pid):
+    """The cgroup of the focused window's process when it is an app under app.slice (not the shell, which is boosted
+    anyway), and the sibling scopes with the same "-<PID>.scope" suffix (Chromium's children, see phone-memd)."""
+    try:
+        cg = next((l[3:].strip("/") for l in rd("/proc/%d/cgroup" % pid).splitlines() if l.startswith("0::")), "")
+    except OSError:
+        return []
+    if not cg.startswith(APPS + "/") or cg == SHELL:
+        return []
+    out = [cg]
+    parent, _, leaf = cg.rpartition("/")
+    _head, dash, tail = leaf.rpartition("-")
+    if dash and tail.endswith(".scope") and tail[:-6].isdigit():
+        try:
+            out += [parent + "/" + n for n in os.listdir("%s/%s" % (CG, parent)) if n != leaf and n.endswith(dash + tail)]
+        except OSError:
+            pass
+    return out
+
+
+def restore(saved):
+    for path, (before, ours) in saved.items():
+        try:
+            cur = rd(path)
+            if cur == ours or clamped_floor(path, cur, ours):
+                wr(path, before)
+        except OSError:
+            pass
+
+
+def clamped_floor(path, cur, ours):
+    """A cpufreq floor we raised still holds our request when it reads as the policy's max: Battery saver or thermald
+    lowered scaling_max_freq below it, and the kernel reports min clamped to max while keeping the request (#142)."""
+    if not path.endswith("/scaling_min_freq"):
+        return False
+    try:
+        mx = rd(path[:-len("scaling_min_freq")] + "scaling_max_freq")
+        return cur == mx and int(cur) < int(ours)
+    except (OSError, ValueError):
+        return False
+
+
+def reset():
+    """Put back what a killed instance left raised (STATE, GAME_STATE) and the GPU floor to the lowest OPP, then forget
+    it."""
+    GPU.apply(force=True)
+    for st in (STATE, GAME_STATE):
+        try:
+            with open(st) as f:
+                restore(json.load(f))
+        except (OSError, ValueError):
+            pass
+        try:
+            os.unlink(st)
+        except OSError:
+            pass
+
+
+def screen_state():
+    try:
+        return rd(SCREEN) or "on"
+    except OSError:
+        return "on"                        # no file counts as on, as phone-idled reads it
+
+
+class Watch:
+    """One inotify fd: /dev/input (new devices; udev's chmod is IN_ATTRIB), the screen state file and the hint files.
+    While a file is missing it watches its directory for it to appear (and /run/user for the directory), then the file
+    only: bin/power-key, bin/aod and the shell rewrite them in place, so only real changes wake us."""
+
+    FILES = (("screen", SCREEN), ("game", GAME), ("gear", GEAR)) + tuple(("hint", h) for h in HINTS)
+
+    def __init__(self):
+        self.fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        self.wd = {}                       # watch descriptor -> (what, path)
+        # At boot /run/user/UID is a plain directory first and logind mounts its tmpfs over it later; a watch on the
+        # covered directory never fires again (2026-11-03: no screen, game or hint events for a whole boot). The
+        # mount table signals a change as an exceptional condition (POLLPRI) on this fd, then we watch afresh.
+        self.mfd = os.open("/proc/self/mountinfo", os.O_RDONLY | os.O_CLOEXEC)
+        self.apps_ok = False               # app.slice's cgroup directory is watched (it appears with the first app)
+        self.apps_next = 0.0               # monotonic time of the next look for a missing app.slice
+        self.add(b"/dev/input", IN_CREATE | IN_ATTRIB, ("input", None))
+        self.files_watch()
+
+    def remount(self):
+        """The mount table changed: read it (re-arms POLLPRI), watch the files again and report them all changed."""
+        os.lseek(self.mfd, 0, os.SEEK_SET)
+        while os.read(self.mfd, 65536):
+            pass
+        self.files_watch()
+        return [("screen", SCREEN), ("game", GAME), ("gear", GEAR)]
+
+    def add(self, path, mask, what):
+        wd = libc.inotify_add_watch(self.fd, path, mask)
+        if wd >= 0:
+            self.wd[wd] = what
+        return wd >= 0
+
+    def files_watch(self):
+        for wd, (what, _p) in list(self.wd.items()):
+            if what != "input":
+                libc.inotify_rm_watch(self.fd, wd)
+                del self.wd[wd]
+        missing = False
+        for what, path in self.FILES:
+            if not self.add(path.encode(), IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF, (what, path)):
+                missing = True
+        if missing and not self.add(RUN.encode(), IN_CREATE | IN_MOVED_TO, ("rundir", None)):
+            self.add(b"/run/user", IN_CREATE, ("runuser", None))
+        # new app scopes (the launch boost): systemd's mkdir in app.slice's cgroup directory
+        self.apps_ok = bool(LAUNCH_S) and self.add(("%s/%s" % (CG, APPS)).encode(), IN_CREATE | IN_DELETE_SELF | IN_MOVE_SELF,
+                                                   ("apps", None))
+        self.apps_next = time.monotonic() + APPS_RETRY_S
+
+    def read(self):
+        """List of (what, path) that changed: ("input", None), ("screen", SCREEN), ("game", GAME), ("gear", GEAR),
+        ("hint", file), ("launch", cgroup of a new app scope), ("rewatch", None)."""
+        out = []
+        try:
+            buf = os.read(self.fd, 4096)
+        except OSError:
+            return out
+        i = 0
+        names = {os.path.basename(p): (w, p) for w, p in self.FILES}
+        while i + 16 <= len(buf):
+            wd, mask, _cookie, ln = struct.unpack_from("iIII", buf, i)
+            name = buf[i + 16:i + 16 + ln].rstrip(b"\0").decode("utf-8", "replace")
+            i += 16 + ln
+            what, path = self.wd.get(wd, (None, None))
+            if what == "input":
+                out.append(("input", None))
+            elif what in ("screen", "hint", "game", "gear"):
+                out.append((what, path))
+                if mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED):
+                    self.wd.pop(wd, None)
+                    out.append(("rewatch", None))
+            elif what == "apps":
+                if mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED):
+                    self.wd.pop(wd, None)
+                    self.apps_ok = False
+                elif mask & IN_CREATE and name.startswith("app-") and name.endswith(".scope"):
+                    out.append(("launch", APPS + "/" + name))
+            elif what == "rundir" and name in names:
+                out += [names[name], ("rewatch", None)]
+            elif what == "runuser" and name == str(UID):
+                out.append(("rewatch", None))
+        return out
+
+
+def open_devices(fds):
+    for n in os.listdir("/dev/input"):
+        if not n.startswith("event"):
+            continue
+        path = "/dev/input/" + n
+        if path in fds.values():
+            continue
+        try:
+            name = rd("/sys/class/input/%s/device/name" % n)
+        except OSError:
+            continue
+        if name in NAMES:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue
+            fds[fd] = path
+
+
+def main():
+    reset()                                # a crash or SIGKILL before this start left values raised
+    watch = Watch()
+    fds = {}
+    open_devices(fds)
+    boost = Boost()
+    game = Game()
+    screen = screen_state()
+
+    def game_check():
+        """Game boost on or off from the hint, the screen and the thermal gear; a running touch boost ends first."""
+        pid = game_hint() if screen == "on" and thermal_gear() < HOT_GEAR and not os.path.exists(NO_GAME) else None
+        if pid != game.pid:
+            boost.off()
+            if pid:
+                game.on(pid)
+            else:
+                game.off()
+    game_check()
+
+    def stop(*_):
+        boost.off()                        # never leave a raised floor behind
+        game.off()
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    log("started; screen %s, uclamp %d%% on %s, the compositor and the focused app, floors %s, hints %s, launch %s" % (
+        screen, UCLAMP, ", ".join(t.rsplit("/", 1)[1] for t in TARGETS), " ".join("%s %d" % kv for kv in FLOOR.items()),
+        " ".join(os.path.basename(h) for h in HINTS),
+        "%g s at %d%% (app.slice %s)" % (LAUNCH_S, LAUNCH_UCLAMP, "watched" if watch.apps_ok else "not there yet")
+        if LAUNCH_S else "off"))
+    def drain(fd):
+        """True if the device had events; a device that is gone is dropped."""
+        got = False
+        while True:
+            try:
+                data = os.read(fd, EV_SIZE * 64)
+            except BlockingIOError:
+                return got
+            except OSError:
+                data = b""
+            if not data:                   # device gone (a test device closed)
+                os.close(fd)
+                del fds[fd]
+                return got
+            got = True
+
+    while True:
+        # Idle: wait for the first touch event. Boosted: the devices are left out of select() and drained every TICK_S,
+        # so a gesture costs a few wakeups instead of one per event (120 a second); the boost ends HOLD_S to
+        # HOLD_S + TICK_S after the last event.
+        now = time.monotonic()
+        if boost.active():
+            gfd = [game.pidfd] if game.pidfd is not None else []
+            r, _, x = select.select([watch.fd] + gfd, [], [watch.mfd], max(0.0, min(boost.until, now + TICK_S) - now))
+            r = r + x
+            if game.pidfd is not None and game.pidfd in r:
+                boost.off()
+                game.off()                 # the game exited (a crash leaves the hint file behind)
+                r = [x for x in r if x != game.pidfd]
+            if not r:
+                boost.launch_look()
+                if any([drain(fd) for fd in list(fds)]) and screen == "on":
+                    boost.on(HOLD_S, app=True)
+                elif time.monotonic() >= boost.until:
+                    boost.off()
+                continue
+        else:
+            gfd = [game.pidfd] if game.pidfd is not None else []
+            # Without app.slice yet, wake every APPS_RETRY_S to look for it (the event path below waits as long).
+            wait = None if watch.apps_ok or not LAUNCH_S else max(0.0, watch.apps_next - now)
+            r, _, x = select.select(list(fds) + [watch.fd] + gfd, [], [watch.mfd], wait)
+            r = r + x
+            if not r:
+                if LAUNCH_S and not watch.apps_ok and time.monotonic() >= watch.apps_next:
+                    watch.files_watch()
+                continue
+        if game.pidfd is not None and game.pidfd in r:
+            boost.off()
+            game.off()
+            r = [x for x in r if x != game.pidfd]
+        for fd in r:
+            if fd in (watch.fd, watch.mfd):
+                changed = watch.read() if fd == watch.fd else watch.remount()
+                what = {w for w, _p in changed}
+                if "rewatch" in what:
+                    watch.files_watch()
+                if "input" in what:
+                    open_devices(fds)
+                # app.slice was not there yet (before the login, or no app since it) or went away: look again, but at
+                # most every APPS_RETRY_S. files_watch() removes and re-adds the watches, and each removal queues an
+                # IN_IGNORED event that wakes this select() at once: retried on every event, that spun one core at 100%
+                # from boot until the first app (2026-11-23, #245: the prime core near 90 C on a fresh release phone
+                # at Welcome, then silent resets about 25 s into the session).
+                if LAUNCH_S and not watch.apps_ok and "rewatch" not in what and time.monotonic() >= watch.apps_next:
+                    watch.files_watch()
+                if "screen" in what:
+                    new = screen_state()
+                    if new != screen:
+                        if new == "on":
+                            boost.on(WAKE_S)
+                        else:
+                            boost.off()
+                    screen = new
+                if what & {"screen", "game", "gear"}:
+                    game_check()
+                for path in {p for w, p in changed if w == "hint"}:
+                    try:
+                        secs = float(rd(path) or 0)
+                    except (OSError, ValueError):
+                        continue
+                    if secs > 0.05 and screen == "on":
+                        boost.on(min(secs, HINT_S))
+                if LAUNCH_S and screen == "on" and game.pid is None:
+                    for cg in sorted({p for w, p in changed if w == "launch"}):
+                        boost.on(LAUNCH_S, launch=cg)
+            elif fd in fds and drain(fd) and screen == "on":
+                boost.on(HOLD_S, app=True)
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["reset"]:
+        reset()
+    else:
+        main()

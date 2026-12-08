@@ -1,0 +1,246 @@
+From: isp lane <isp@ovaltine.local>
+Subject: [PATCH 2/3] media: qcom: camss: csid-680: add the IPP path
+
+Port 3 of a full Titan 680 CSID becomes its pixel path (IPP), which feeds the
+IFE pixel pipeline. On this generation the IFE's CAMIF frame configuration
+(Bayer pattern, crop) is part of the CSID IPP, and the IFE bus completion
+groups are reported in the CSID BUF_DONE status (bit n = group n), so the IPP
+buffer completes on the group of the pixel output.
+
+Offsets from Qualcomm's GPL camera-kernel (cam_ife_csid680.h); the CAMIF
+pattern field from Linaro's VFE-680 bring-up. Overflow recovery stays off:
+with it on, the first overflow makes the CSID drop every later frame.
+
+Tested on the OnePlus 10T (SM8475): s5k3p9 2304x1728 RAW10 into IFE0, 30 fps.
+
+---
+--- a/drivers/media/platform/qcom/camss/camss-csid-680.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-680.c
+@@ -4,6 +4,7 @@
+  *
+  * Copyright (C) 2020-2025 Linaro Ltd.
+  */
++#include <linux/bitfield.h>
+ #include <linux/completion.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+@@ -165,8 +166,59 @@
+ #define CSID_RDI_LINE_DROP_PATTERN(rdi)				(0x560 + 0x100 * (rdi))
+ #define CSID_RDI_LINE_DROP_PERIOD(rdi)				(0x564 + 0x100 * (rdi))
+ 
++/*
++ * Pixel path (IPP) of a full CSID, used as port 3. It feeds the IFE pixel
++ * pipeline; on Titan 680 the CAMIF frame configuration (Bayer pattern, crop)
++ * of that pipeline lives here. CFG0 and CTRL have the RDI layout.
++ */
++#define CSID_PORT_IPP						3
++#define csid_port_is_ipp(csid, port)		(!csid_is_lite(csid) && (port) == CSID_PORT_IPP)
++
++#define CSID_IPP_IRQ_STATUS					0xac
++#define CSID_IPP_IRQ_MASK					0xb0
++#define CSID_IPP_IRQ_CLEAR					0xb4
++#define CSID_IPP_CFG0						0x300
++#define CSID_IPP_CTRL						0x304
++#define CSID_IPP_CFG1						0x310
++#define		IPP_CFG1_TIMESTAMP_STB_SEL(n)			(n)
++#define		IPP_CFG1_MIN_HBI(n)				((n) << 4)
++#define		IPP_CFG1_TIMESTAMP_EN				BIT(9)
++#define		IPP_CFG1_CROP_H_EN				BIT(12)
++#define		IPP_CFG1_CROP_V_EN				BIT(13)
++#define		IPP_CFG1_PIX_STORE_EN				BIT(14)
++#define		IPP_CFG1_EARLY_EOF_EN				BIT(16)
++#define CSID_IPP_ERR_RECOVERY_CFG0				0x318
++#define CSID_IPP_CAMIF_FRAME_CFG				0x330
++#define		IPP_CAMIF_PIXEL_PATTERN				GENMASK(26, 24)
++#define			IPP_PATTERN_RGGB			0
++#define			IPP_PATTERN_GRBG			1
++#define			IPP_PATTERN_BGGR			2
++#define			IPP_PATTERN_GBRG			3
++#define CSID_IPP_HCROP						0x35c
++#define CSID_IPP_VCROP						0x360
++#define CSID_IPP_PIX_DROP_PATTERN				0x364
++#define CSID_IPP_PIX_DROP_PERIOD				0x368
++#define CSID_IPP_LINE_DROP_PATTERN				0x36c
++#define CSID_IPP_LINE_DROP_PERIOD				0x370
++#define CSID_IPP_FRM_DROP_PATTERN				0x374
++#define CSID_IPP_FRM_DROP_PERIOD				0x378
++#define CSID_IPP_IRQ_SUBSAMPLE_PATTERN				0x37c
++#define CSID_IPP_IRQ_SUBSAMPLE_PERIOD				0x380
++
++#define CSID_CFG0(csid, port)	(csid_port_is_ipp(csid, port) ? CSID_IPP_CFG0 : CSID_RDI_CFG0(port))
++#define CSID_CTRL(csid, port)	(csid_port_is_ipp(csid, port) ? CSID_IPP_CTRL : CSID_RDI_CTRL(port))
++#define CSID_PORT_IRQ_STATUS(csid, port)	(csid_port_is_ipp(csid, port) ? \
++						 CSID_IPP_IRQ_STATUS : CSID_CSI2_RDIN_IRQ_STATUS(port))
++#define CSID_PORT_IRQ_MASK(csid, port)		(csid_port_is_ipp(csid, port) ? \
++						 CSID_IPP_IRQ_MASK : CSID_CSI2_RDIN_IRQ_MASK(port))
++#define CSID_PORT_IRQ_CLEAR(csid, port)		(csid_port_is_ipp(csid, port) ? \
++						 CSID_IPP_IRQ_CLEAR : CSID_CSI2_RDIN_IRQ_CLEAR(port))
++
+ static inline int reg_update_rdi(struct csid_device *csid, int n)
+ {
++	if (csid_port_is_ipp(csid, n))
++		return BIT(0) + BIT(16);
++
+ 	return BIT(4 + n) + BIT(20 + n);
+ }
+ 
+@@ -221,7 +273,7 @@
+ 	else
+ 		val = CSID_RDI_CTRL_HALT_CMD_HALT_AT_FRAME_BOUNDARY;
+ 
+-	writel(val, csid->base + CSID_RDI_CTRL(rdi));
++	writel(val, csid->base + CSID_CTRL(csid, rdi));
+ }
+ 
+ static void __csid_configure_top(struct csid_device *csid)
+@@ -298,6 +350,67 @@
+ 	writel(val, csid->base + CSID_RDI_CFG0(port));
+ }
+ 
++static void __csid_configure_ipp_stream(struct csid_device *csid, u8 enable, u8 port, u8 vc)
++{
++	struct v4l2_mbus_framefmt *input_format = &csid->fmt[MSM_CSID_PAD_FIRST_SRC + port];
++	const struct csid_format_info *format = csid_get_fmt_entry(csid->res->formats->formats,
++								   csid->res->formats->nformats,
++								   input_format->code);
++	u32 pattern, val;
++
++	/* the pixel path decodes the payload: RAW10 is decode format 2 */
++	val = format->decode_format << RDI_CFG0_DECODE_FORMAT;
++	val |= format->data_type << RDI_CFG0_DATA_TYPE;
++	val |= vc << RDI_CFG0_VIRTUAL_CHANNEL;
++	val |= (port & 0x03) << RDI_CFG0_DT_ID;
++	writel(val, csid->base + CSID_IPP_CFG0);
++
++	switch (input_format->code) {
++	case MEDIA_BUS_FMT_SGRBG10_1X10:
++		pattern = IPP_PATTERN_GRBG;
++		break;
++	case MEDIA_BUS_FMT_SBGGR10_1X10:
++		pattern = IPP_PATTERN_BGGR;
++		break;
++	case MEDIA_BUS_FMT_SGBRG10_1X10:
++		pattern = IPP_PATTERN_GBRG;
++		break;
++	default:
++		pattern = IPP_PATTERN_RGGB;
++		break;
++	}
++	writel(FIELD_PREP(IPP_CAMIF_PIXEL_PATTERN, pattern), csid->base + CSID_IPP_CAMIF_FRAME_CFG);
++	writel((input_format->width - 1) << 16, csid->base + CSID_IPP_HCROP);
++	writel((input_format->height - 1) << 16, csid->base + CSID_IPP_VCROP);
++
++	writel(IPP_CFG1_TIMESTAMP_STB_SEL(2) | IPP_CFG1_MIN_HBI(4) | IPP_CFG1_TIMESTAMP_EN |
++	       IPP_CFG1_CROP_H_EN | IPP_CFG1_CROP_V_EN | IPP_CFG1_PIX_STORE_EN |
++	       IPP_CFG1_EARLY_EOF_EN, csid->base + CSID_IPP_CFG1);
++
++	writel(0, csid->base + CSID_IPP_PIX_DROP_PATTERN);
++	writel(1, csid->base + CSID_IPP_PIX_DROP_PERIOD);
++	writel(0, csid->base + CSID_IPP_LINE_DROP_PATTERN);
++	writel(1, csid->base + CSID_IPP_LINE_DROP_PERIOD);
++	writel(0, csid->base + CSID_IPP_FRM_DROP_PATTERN);
++	writel(1, csid->base + CSID_IPP_FRM_DROP_PERIOD);
++	writel(0, csid->base + CSID_IPP_IRQ_SUBSAMPLE_PERIOD);
++	writel(1, csid->base + CSID_IPP_IRQ_SUBSAMPLE_PATTERN);
++	/*
++	 * No overflow recovery: with it on, the first overflow makes the CSID
++	 * drop every later frame.
++	 */
++	writel(0, csid->base + CSID_IPP_ERR_RECOVERY_CFG0);
++
++	writel(0, csid->base + CSID_IPP_CTRL);
++
++	val = readl(csid->base + CSID_IPP_CFG0);
++	if (enable)
++		val |= RDI_CFG0_ENABLE;
++	else
++		val &= ~RDI_CFG0_ENABLE;
++	writel(val, csid->base + CSID_IPP_CFG0);
++}
++
+ static void csid_configure_stream(struct csid_device *csid, u8 enable)
+ {
+ 	int i;
+@@ -307,7 +420,10 @@
+ 	/* Loop through all enabled ports and configure a stream for each */
+ 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++) {
+ 		if (csid->phy.en_vc & BIT(i)) {
+-			__csid_configure_rdi_stream(csid, enable, i, 0);
++			if (csid_port_is_ipp(csid, i))
++				__csid_configure_ipp_stream(csid, enable, i, 0);
++			else
++				__csid_configure_rdi_stream(csid, enable, i, 0);
+ 			__csid_configure_rx(csid, &csid->phy, 0);
+ 			__csid_ctrl_rdi(csid, enable, i);
+ 		}
+@@ -318,17 +434,17 @@
+ void csid_680_halt_rdi(struct csid_device *csid, u8 rdi)
+ {
+ 	writel(CSID_RDI_CTRL_HALT_CMD_HALT_AT_FRAME_BOUNDARY,
+-	       csid->base + CSID_RDI_CTRL(rdi));
++	       csid->base + CSID_CTRL(csid, rdi));
+ 	/* read back so the halt has reached the block before we sleep */
+-	(void)readl(csid->base + CSID_RDI_CTRL(rdi));
++	(void)readl(csid->base + CSID_CTRL(csid, rdi));
+ }
+ 
+ void csid_680_disable_rdi(struct csid_device *csid, u8 rdi)
+ {
+-	u32 val = readl(csid->base + CSID_RDI_CFG0(rdi));
++	u32 val = readl(csid->base + CSID_CFG0(csid, rdi));
+ 
+-	writel(val & ~RDI_CFG0_ENABLE, csid->base + CSID_RDI_CFG0(rdi));
+-	(void)readl(csid->base + CSID_RDI_CFG0(rdi));
++	writel(val & ~RDI_CFG0_ENABLE, csid->base + CSID_CFG0(csid, rdi));
++	(void)readl(csid->base + CSID_CFG0(csid, rdi));
+ }
+ 
+ /*
+@@ -363,7 +479,7 @@
+ 
+ 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++) {
+ 		/* Enable RUP done for the client port */
+-		writel(CSID_CSI2_RDIN_RUP_DONE, csid->base + CSID_CSI2_RDIN_IRQ_MASK(i));
++		writel(CSID_CSI2_RDIN_RUP_DONE, csid->base + CSID_PORT_IRQ_MASK(csid, i));
+ 	}
+ 
+ 	/* Clear RDI status */
+@@ -410,14 +526,17 @@
+ 
+ 	/* Process state for each RDI channel */
+ 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++) {
+-		val = readl(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(i));
++		u32 done = csid_port_is_ipp(csid, i) ? BIT(VFE_680_PIX_COMP_GROUP) :
++			   BIT(BUF_DONE_IRQ_STATUS_RDI_OFFSET + i);
++
++		val = readl(csid->base + CSID_PORT_IRQ_STATUS(csid, i));
+ 		if (val)
+-			writel(val, csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(i));
++			writel(val, csid->base + CSID_PORT_IRQ_CLEAR(csid, i));
+ 
+ 		if (val & CSID_CSI2_RDIN_RUP_DONE)
+ 			csid_rup_complete(csid, i);
+ 
+-		if (buf_done_val & BIT(BUF_DONE_IRQ_STATUS_RDI_OFFSET + i))
++		if (buf_done_val & done)
+ 			camss_buf_done(csid->camss, csid->id, i);
+ 	}
+ 
+--- a/drivers/media/platform/qcom/camss/camss-vfe.h
++++ b/drivers/media/platform/qcom/camss/camss-vfe.h
+@@ -241,6 +241,13 @@
+ extern const struct camss_formats vfe_formats_rdi_845;
+ extern const struct camss_formats vfe_formats_pix_845;
+ 
++/*
++ * Titan 680: IFE bus completion group of the pixel path output (the DISP_FULL Y
++ * and CbCr write masters). The CSID reports the IFE bus completion groups in its
++ * BUF_DONE status, bit n for group n.
++ */
++#define VFE_680_PIX_COMP_GROUP		1
++
+ extern const struct vfe_hw_ops vfe_ops_4_1;
+ extern const struct vfe_hw_ops vfe_ops_4_7;
+ extern const struct vfe_hw_ops vfe_ops_4_8;
+-- 
+2.47.0

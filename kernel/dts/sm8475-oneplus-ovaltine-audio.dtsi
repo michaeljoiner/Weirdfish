@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * OnePlus 10T (ovaltine): audio. Speakers (2x TFA9874, tertiary MI2S SD1)
+ * and the WCD9385 analog microphones.
+ *
+ * Include from sm8475-oneplus-ovaltine.dts after the board nodes:
+ *     #include "sm8475-oneplus-ovaltine-audio.dtsi"
+ * Needs: vreg_s10b_1p8 and vreg_bob (board dts), &remoteproc_adsp enabled
+ * with the gpr/q6apm nodes from sm8450.dtsi (battery dtsi does that).
+ * drafts/board/other.dtsi also declares spk_amp_l/spk_amp_r on &i2c13:
+ * drop those two nodes there, labels must be unique.
+ *
+ * Topology recovered from the stock tree (/sys/firmware/fdt, A.09):
+ *  - Speakers: 2x TFA98xx (stock "nxp,tfa98xx", TFA9874 per the driver
+ *    log) at 0x34/0x35 on stock qupv3_se13_i2c (a94000) = mainline &i2c13.
+ *    Stock oplus,audio-drv: speaker-i2s-id = 2 = TERTIARY MI2S, so DAI
+ *    TERTIARY_MI2S_RX. Pins gpio121 sck, gpio122 sd0, gpio123 ws,
+ *    gpio124 sd1 (function mi2s2_*, main TLMM, drive 8 mA). Reset gpios
+ *    tlmm 50 / 51, supply pm8350 s10 (1.8 V).
+ *  - Microphones: WCD9385 analog mics AMIC1/2/4/5 over TX SoundWire (swr2,
+ *    slave 0x0d 0x1170223). Stock VA-macro dmic_swr nodes and cdc_dmic*
+ *    pinctrl are all disabled: no digital mics.
+ *  - WSA macros and wsa883x: stock status disabled (wsa2 marked disabled
+ *    too). Left disabled here (swr0, swr4, wsamacro, wsa2macro).
+ *  - Earpiece: no wcd EAR path in the stock routing; the earpiece is the
+ *    upper TFA98xx (verified on senna by measurement, UNVERIFIED on 10T).
+ *  - Headset: no 3.5 mm jack. USB-C analog headset goes FSA4480 (stock
+ *    fsa4480_new@42 on se14 i2c a98000 = &i2c14) to WCD HPHL/HPHR.
+ *    qcom,msm-mbhc-usbc-audio-supported = 1 in stock.
+ * Everything modelled on sm8475-realme-senna-b.dts (same board family).
+ */
+
+#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+
+/*
+ * Sound card driver is sc8280xp.c (CONFIG_SND_SOC_SC8280XP): its
+ * "qcom,sm8450-sndcard" entry sets up the MI2S bit clock. The ADSP loads
+ * the AudioReach topology qcom/sm8450/SM8475-ovaltine-tplg.bin (built from
+ * linux-msm/audioreach-topology plus a tertiary MI2S speaker graph, see
+ * kernel/drafts/audio/). The amps run without the stock speaker
+ * protection (no I/V sense), so keep playback volume moderate.
+ */
+&sound {
+	compatible = "qcom,sm8450-sndcard";
+	model = "SM8475-ovaltine";
+
+	/* stock qcom,audio-routing: AMIC1/MIC BIAS1, AMIC2/2, AMIC4/4, AMIC5/3.
+	 * AMIC4 is kept to match stock but no mic is fitted on the 10T (#171). */
+	audio-routing = "AMIC1", "MIC BIAS1",
+			"AMIC2", "MIC BIAS2",
+			"AMIC4", "MIC BIAS4",
+			"AMIC5", "MIC BIAS3",
+			"TX SWR_INPUT0", "ADC1_OUTPUT",
+			"TX SWR_INPUT1", "ADC2_OUTPUT",
+			"TX SWR_INPUT0", "ADC3_OUTPUT",
+			"TX SWR_INPUT1", "ADC4_OUTPUT"
+			/* STAGE C (USB-C analog headset), UNVERIFIED:
+			 * , "IN1_HPHL", "HPHL_OUT", "IN2_HPHR", "HPHR_OUT" */;
+
+	pinctrl-0 = <&tert_mi2s_active>;
+	pinctrl-names = "default";
+
+	mic-dai-link {
+		link-name = "WCD Capture";
+
+		cpu {
+			sound-dai = <&q6apmbedai TX_CODEC_DMA_TX_3>;
+		};
+
+		codec {
+			sound-dai = <&wcd938x 1>, <&swr2 0>, <&txmacro 0>;
+		};
+
+		platform {
+			sound-dai = <&q6apm>;
+		};
+	};
+
+	/*
+	 * Both amps share one link: SD1 (gpio124, stock rx-lines 0x2) carries
+	 * the stereo pair, slot 0 = left (0x34), slot 1 = right (0x35).
+	 */
+	speaker-dai-link {
+		link-name = "Speaker Playback";
+
+		cpu {
+			sound-dai = <&q6apmbedai TERTIARY_MI2S_RX>;
+		};
+
+		codec {
+			sound-dai = <&spk_amp_l>, <&spk_amp_r>;
+		};
+
+		platform {
+			sound-dai = <&q6apm>;
+		};
+	};
+
+	/*
+	 * STAGE C, UNVERIFIED: analog headset playback through WCD HPH.
+	 *
+	 * wcd-playback-dai-link {
+	 *	link-name = "WCD Playback";
+	 *
+	 *	cpu {
+	 *		sound-dai = <&q6apmbedai RX_CODEC_DMA_RX_0>;
+	 *	};
+	 *
+	 *	codec {
+	 *		sound-dai = <&wcd938x 0>, <&swr1 0>, <&rxmacro 0>;
+	 *	};
+	 *
+	 *	platform {
+	 *		sound-dai = <&q6apm>;
+	 *	};
+	 * };
+	 */
+};
+
+/* Stock wcd938x-codec node; supplies are s10b (1.8 V) and bob for mic bias. */
+/ {
+	wcd938x: audio-codec {
+		compatible = "qcom,wcd9385-codec";
+
+		pinctrl-0 = <&wcd_default>;
+		pinctrl-names = "default";
+
+		/* stock micbias1-3 = 2700 mV (0xa8c), micbias4 = 1800 mV (0x708) */
+		qcom,micbias1-microvolt = <2700000>;
+		qcom,micbias2-microvolt = <2700000>;
+		qcom,micbias3-microvolt = <2700000>;
+		qcom,micbias4-microvolt = <1800000>;
+
+		/*
+		 * Stock mbhc thresholds: hs-mic min 75 mV, max 2600 mV (0xa28).
+		 * No jack, so HDK values just satisfy the parser. UNVERIFIED for
+		 * a USB-C analog adapter.
+		 */
+		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
+		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
+		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
+
+		qcom,rx-device = <&wcd_rx>;
+		qcom,tx-device = <&wcd_tx>;
+
+		/* stock wcd938x_reset_active: gpio43, output-high = out of reset */
+		reset-gpios = <&tlmm 43 GPIO_ACTIVE_LOW>;
+
+		vdd-buck-supply = <&vreg_s10b_1p8>;
+		vdd-rxtx-supply = <&vreg_s10b_1p8>;
+		vdd-io-supply = <&vreg_s10b_1p8>;
+		vdd-mic-bias-supply = <&vreg_bob>;
+
+		#sound-dai-cells = <1>;
+	};
+};
+
+/* WCD slaves; same layout as sm8450-hdk and stock (rx 0x0d 0x1170224, tx 0x0d 0x1170223). */
+&swr1 {
+	status = "okay";
+
+	wcd_rx: codec@0,4 {
+		compatible = "sdw20217010d00";
+		reg = <0 4>;
+		qcom,rx-port-mapping = <1 2 3 4 5>;
+	};
+};
+
+&swr2 {
+	status = "okay";
+
+	/*
+	 * Master port 2 on data lane 1 at offset 1 (sm8450.dtsi: lane 2, offset 0).
+	 * Kernel #157 showed lane 2 carries nothing from the WCD on this phone
+	 * (SWR_MIC5 exact zeros, ADC3+ADC4 no data), while lane 1 works. Ports 1
+	 * and 2 both run a sample interval of 2 (si 1), so offsets 0 and 1 share
+	 * lane 1 bit by bit: one ADC on each (AMIC1 on port 1, AMIC5 on port 2).
+	 * Two ADCs on one port (AMIC1 + AMIC2 headset, or AMIC4 + AMIC5) would
+	 * overrun into the other port's slot: the UCM never enables those pairs
+	 * together with an ADC on the other port.
+	 */
+	qcom,ports-offset1 =		/bits/ 8 <0x00 0x01 0x01 0x01>;
+	qcom,ports-lane-control =	/bits/ 8 <0x01 0x01 0x00 0x00>;
+
+	/*
+	 * WCD slave TX port 1 carries ADC1/ADC2 (AMIC1, AMIC2), port 2 ADC3/ADC4
+	 * (AMIC4, AMIC5), port 3 DMIC0-3/MBHC, port 4 DMIC4-7. The HDK's <1 1 2 3>
+	 * sends ports 1 and 2 to master port 1 with the same transport params, so
+	 * AMIC1 and AMIC5 cannot run together (two slave ports on one master port).
+	 * Give each slave port its own master port. Expected TX SMIC MUX inputs:
+	 * AMIC1 SWR_MIC0, AMIC4 SWR_MIC4, AMIC5 SWR_MIC5 (UNVERIFIED).
+	 */
+	wcd_tx: codec@0,3 {
+		compatible = "sdw20217010d00";
+		reg = <0 3>;
+		qcom,tx-port-mapping = <1 2 3 4>;
+	};
+};
+
+/*
+ * VA macro is only here for the fsgen clock the rx/tx macros take
+ * (stock has it with qcom,is-used-swr-gpio = 1 and no dmics).
+ */
+&vamacro {
+	vdd-micb-supply = <&vreg_s10b_1p8>;
+	qcom,dmic-sample-rate = <600000>;
+
+	status = "okay";
+};
+
+/* Tertiary MI2S bit clock from the ADSP (q6prm). */
+&q6apmbedai {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	dai@TERTIARY_MI2S_RX {
+		reg = <TERTIARY_MI2S_RX>;
+		clocks = <&q6prmcc LPASS_CLK_ID_TER_MI2S_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+		clock-names = "bclk";
+	};
+};
+
+/*
+ * OnePlus 10T (ovaltine): two NXP TFA9874 speaker amps on &i2c13.
+ * Values decoded from stock odm/firmware/tfa98xx.cnt (PM3_01, customer ONEPLUS,
+ * type 9874) with drafts/audio/tfa_cnt_parse.py; see cnt-dump.txt.
+ *
+ * Container targets TFA9874 N1C (rev reg 0x0c74): its device lists contain
+ * exactly the N1C factory values that tfa9874_init() writes (0x83=0x0799,
+ * 0x75 hysteresis, 0x74 DCHOLD 8, ...). Driver covers it (tfa9874_n1c_init).
+ *
+ * Left out on purpose: all TDM fields (TDMNBCK, TDMSLLN, TDMSSIZE, TDMCSE,
+ * TDMVSE, TDMCSS, TDMVSS, TDMSRC*, TDMSPKS, TDMDCS, TDMDCE, TDMDCG,
+ * REFCKEXT) because the driver sets its own 16 bit 1 slot TDM with no
+ * current/voltage sense. Stock used 32 bit slots, 24 bit samples with
+ * sense slots; the driver does not do that (see notes in the report).
+ *
+ * Which amp is the earpiece: the container does not say. The "receiver"
+ * profile is referenced by BOTH device lists. 0x34 gets it here by the
+ * senna convention (slot 0 = top); UNVERIFIED on the 10T.
+ */
+
+&i2c13 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	spk_amp_l: amplifier@34 {
+		compatible = "nxp,tfa9874";
+		reg = <0x34>;
+		reset-gpios = <&tlmm 50 GPIO_ACTIVE_HIGH>;
+		vdd-supply = <&vreg_s10b_1p8>;
+		nxp,tdm-slot = <0>;	/* container: TDMSPKS 0 */
+		sound-name-prefix = "Speaker Left";
+		#sound-dai-cells = <0>;
+		/* ENCURCOMP, DCTRIP, DCTRIPT, DCVOF, DCVOS, DCMCC, HPFBYP,
+		 * reg 0x58 field (unnamed in the 9874 table) */
+		nxp,init-bitfields = <0x6f50 0x1>, <0x7444 0xa>, <0x7584 0x10>,
+				     <0x7635 0x1e>, <0x7695 0x26>, <0x7033 0xb>,
+				     <0x5150 0x0>, <0x5844 0x1>;
+		/*
+		 * Equal to the N1C factory value the driver already writes,
+		 * so not repeated (container value in brackets):
+		 *   FRACTDEL 0x0255 (0x16), AMPGAIN 0x5257 (0xbe),
+		 *   0x5350 (1), 0x5690 (0), DELCURCOMP 0x6f02 (5),
+		 *   LVLCLPPWM 0x6f72 (1), DCCV 0x7071 (3), DCTRACK 0x7430 (1),
+		 *   DCHOLD 0x7494 (8), DCTRIPHYSTE 0x75f0 (1), 0x74f0 (0),
+		 *   DCTRIP2 0x7534 (5), reg 0x80/0x83/0x84 fields.
+		 * Trim style fields, only seen in the container, not written
+		 * (N1A/N1B init touches 0x85/0x88/0xc4, N1C init does not;
+		 * UNSURE, leave out unless audio is wrong):
+		 *   0x8510 (1), 0x8530 (0), 0x8540 (0), 0x8801 (2),
+		 *   0xc4d0 (0), 0xb050 (0).
+		 */
+		/* DCA, LNMODE, INPLEV, TDMSPKG (amp specific), LPM1MODE */
+		nxp,speaker-bitfields = <0x0040 0x1>, <0x62e1 0x0>, <0x0240 0x0>,
+					<0x6163 0x7>, <0x64e1 0x2>;
+		/* receiver (earpiece, UNVERIFIED which amp): no boost, low
+		 * noise mode 3, attenuated input, TDMSPKG 7 (the container
+		 * sets 0xd then 0x7 in that profile, last wins), LPM1MODE 0 */
+		nxp,receiver-bitfields = <0x0040 0x0>, <0x62e1 0x3>, <0x0240 0x1>,
+					 <0x6163 0x7>, <0x64e1 0x0>;
+	};
+
+	spk_amp_r: amplifier@35 {
+		compatible = "nxp,tfa9874";
+		reg = <0x35>;
+		reset-gpios = <&tlmm 51 GPIO_ACTIVE_HIGH>;
+		vdd-supply = <&vreg_s10b_1p8>;
+		nxp,tdm-slot = <1>;	/* container: TDMSPKS 1 */
+		sound-name-prefix = "Speaker Right";
+		#sound-dai-cells = <0>;
+		/* same as @34 except DCVOS 0x37 and DCMCC 0xa */
+		nxp,init-bitfields = <0x6f50 0x1>, <0x7444 0xa>, <0x7584 0x10>,
+				     <0x7635 0x1e>, <0x7695 0x37>, <0x7033 0xa>,
+				     <0x5150 0x0>, <0x5844 0x1>;
+		/* TDMSPKG 5 for this amp (device list value) */
+		nxp,speaker-bitfields = <0x0040 0x1>, <0x62e1 0x0>, <0x0240 0x0>,
+					<0x6163 0x5>, <0x64e1 0x2>;
+		/*
+		 * This amp drives the earpiece (audio lane 2026-10-30, #372): alone it
+		 * is 30x louder than 0x34 on AMIC1 (the mic stock uses with the earpiece
+		 * for ultrasound proximity) and has little output at 400 Hz (a small
+		 * driver; stock F0 minimum 630 Hz on the "right" speaker against 250).
+		 * The container's receiver profile is shared by both amps: no boost,
+		 * low noise mode 3, attenuated input, TDMSPKG 0xd, LPM1MODE 0. Gives
+		 * the "Speaker Right Profile" control the UCM Earpiece device uses.
+		 */
+		nxp,receiver-bitfields = <0x0040 0x0>, <0x62e1 0x3>, <0x0240 0x1>,
+					 <0x6163 0xd>, <0x64e1 0x0>;
+	};
+};
+
+/*
+ * USB-C audio/SBU switch. Stock fsa4480_new@42 on se14 = &i2c14 (the
+ * bus that already carries the eUSB2 repeater). Disabled: it only
+ * matters with the pmic_glink connector graph (SBU endpoint, as in
+ * sm8550-mtp.dts) and the altmode audio-accessory path. vcc supply is
+ * not named in stock; the 8550 MTP uses bob. UNVERIFIED.
+ */
+&i2c14 {
+	typec_mux: typec-mux@42 {
+		compatible = "fcs,fsa4480";
+		reg = <0x42>;
+
+		vcc-supply = <&vreg_bob>;
+
+		mode-switch;
+		orientation-switch;
+
+		status = "disabled";
+
+		/* port {
+		 *	fsa4480_sbu_mux: endpoint {
+		 *		remote-endpoint = <&pmic_glink_sbu>;
+		 *	};
+		 * };
+		 */
+	};
+};
+
+&tlmm {
+	/* stock wcd938x_reset_active/sleep: gpio43, drive 16 */
+	wcd_default: wcd-reset-n-active-state {
+		pins = "gpio43";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+		output-low;
+	};
+
+	/* stock tert_mi2s_{sck,sd0,ws,sd1}_active (live.dts ~2140-2260) */
+	tert_mi2s_active: tert-mi2s-active-state {
+		sck-pins {
+			pins = "gpio121";
+			function = "mi2s2_sck";
+			drive-strength = <8>;
+			bias-disable;
+		};
+
+		data0-pins {
+			pins = "gpio122";
+			function = "mi2s2_data0";
+			drive-strength = <8>;
+			bias-disable;
+		};
+
+		ws-pins {
+			pins = "gpio123";
+			function = "mi2s2_ws";
+			drive-strength = <8>;
+			bias-disable;
+		};
+
+		data1-pins {
+			pins = "gpio124";
+			function = "mi2s2_data1";
+			drive-strength = <8>;
+			bias-pull-down;
+		};
+	};
+};

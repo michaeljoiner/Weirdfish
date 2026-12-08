@@ -1,0 +1,163 @@
+From: agent30 <agent30@ovaltine>
+Subject: [PATCH] drm/msm/a6xx: run the preempt watchdog as a kthread work under gpu->lock
+
+The preemption watchdog read CP and RBBM registers, printed a multi-line dump and, with the
+lost-interrupt rescue, completed the preemption and started the next one, all from the timer
+(softirq). Stock kgsl keeps its timer trivial and does the check in a worker under the device
+mutex (_gen7_preemption_worker). Do the same: the timer queues a kthread work on the GPU worker,
+and the work runs under gpu->lock, so it is serialized with submits and recovery.
+
+A stale work must not judge a newer preemption: the interrupt can complete the late one after
+the timer queued the work, and the retrigger may already have a new preemption TRIGGERED. The
+deadline is stored at trigger time and the work acts only past it.
+
+Suspend keeps the timer_delete_sync from 0172 and does not cancel the work: a queued work finds
+the GPU not active (pm_runtime_get_if_active) and returns, and a running one holds a usage
+reference, so suspend cannot overlap its register reads. Cancelling there could also deadlock
+against a suspend that runs under gpu->lock.
+
+Draft for the build after #179 (board #106). Applies on top of 0172.
+---
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+index 6e381f9..7d33105 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -2255,7 +2255,7 @@ static int a6xx_gmu_pm_suspend(struct msm_gpu *gpu)
+ 
+ 	trace_msm_gpu_suspend(0);
+ 
+-	/* no preempt watchdog may run against a GPU that is going down (see a6xx_preempt_timer) */
++	/* no preempt watchdog may run against a GPU that is going down (see a6xx_preempt_worker) */
+ 	if (gpu->nr_rings > 1)
+ 		timer_delete_sync(&a6xx_gpu->preempt_timer);
+ 
+@@ -2287,7 +2287,7 @@ static int a6xx_pm_suspend(struct msm_gpu *gpu)
+ 
+ 	trace_msm_gpu_suspend(0);
+ 
+-	/* no preempt watchdog may run against a GPU that is going down (see a6xx_preempt_timer) */
++	/* no preempt watchdog may run against a GPU that is going down (see a6xx_preempt_worker) */
+ 	if (gpu->nr_rings > 1)
+ 		timer_delete_sync(&a6xx_gpu->preempt_timer);
+ 
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.h b/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+index b50c57f..a6d7ccf 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+@@ -80,6 +80,8 @@ struct a6xx_gpu {
+ 	atomic_t preempt_state;
+ 	spinlock_t eval_lock;
+ 	struct timer_list preempt_timer;
++	struct kthread_work preempt_work;
++	unsigned long preempt_deadline;
+ 
+ 	unsigned int preempt_level;
+ 	bool uses_gmem;
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_preempt.c b/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
+index c53a609..3fe0e4f 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
+@@ -113,28 +113,42 @@ static void a6xx_preempt_dump(struct a6xx_gpu *a6xx_gpu, u32 cntl)
+ 	}
+ }
+ 
+-static void a6xx_preempt_timer(struct timer_list *t)
++/*
++ * The watchdog work. Stock kgsl does it the same way (_gen7_preemption_timer only queues
++ * _gen7_preemption_worker, which runs under the device mutex): the timer itself does no register
++ * access. Here the work runs on the GPU's kthread worker under gpu->lock, so it is serialized with
++ * submits (which also trigger preemptions under gpu->lock) and with recovery, and its register reads
++ * and log lines are no longer in softirq context.
++ */
++static void a6xx_preempt_worker(struct kthread_work *work)
+ {
+-	struct a6xx_gpu *a6xx_gpu = timer_container_of(a6xx_gpu, t,
+-						       preempt_timer);
++	struct a6xx_gpu *a6xx_gpu = container_of(work, struct a6xx_gpu, preempt_work);
+ 	struct msm_gpu *gpu = &a6xx_gpu->base.base;
+ 	struct drm_device *dev = gpu->dev;
+ 	u32 cntl;
+ 
+-	if (atomic_read(&a6xx_gpu->preempt_state) != PREEMPT_TRIGGERED)
+-		return;
++	mutex_lock(&gpu->lock);
++
++	/*
++	 * The interrupt may have come after the timer queued us, and the retrigger at its end may have
++	 * started another preemption that is TRIGGERED again but not late. Only a preemption past its own
++	 * deadline is ours.
++	 */
++	if (atomic_read(&a6xx_gpu->preempt_state) != PREEMPT_TRIGGERED ||
++	    time_before(jiffies, READ_ONCE(a6xx_gpu->preempt_deadline)))
++		goto unlock;
+ 
+ 	/*
+ 	 * Touch the GPU only while it is powered. The keepalive vote taken at trigger time keeps GX out of IFPC, not
+ 	 * the device out of runtime suspend: a preemption whose interrupt was lost leaves the state TRIGGERED, the GPU
+-	 * can then look idle and suspend, and this timer fired later read CP and RBBM registers of a powered-down GPU.
+-	 * An MMIO access there stalls the bus with the CPU stuck in it, so nothing can report it. Resume re-initialises
+-	 * the preemption state (a6xx_preempt_hw_init), so a suspended GPU needs nothing from us.
++	 * can then look idle and suspend, and a watchdog run later would read CP and RBBM registers of a powered-down
++	 * GPU. An MMIO access there stalls the bus with the CPU stuck in it, so nothing can report it. Resume
++	 * re-initialises the preemption state (a6xx_preempt_hw_init), so a suspended GPU needs nothing from us.
+ 	 */
+ 	if (pm_runtime_get_if_active(&gpu->pdev->dev) <= 0) {
+ 		dev_warn_ratelimited(dev->dev, "%s: preempt watchdog fired with the GPU not active, left to resume\n",
+ 				     gpu->name);
+-		return;
++		goto unlock;
+ 	}
+ 
+ 	cntl = gpu_read(gpu, REG_A6XX_CP_CONTEXT_SWITCH_CNTL);
+@@ -144,16 +158,28 @@ static void a6xx_preempt_timer(struct timer_list *t)
+ 		dev_err(dev->dev, "%s: CP finished the preemption but the interrupt never came, completing it by hand\n",
+ 			gpu->name);
+ 		a6xx_preempt_irq(gpu);
+-		goto out;
++		goto put;
+ 	}
+ 
+ 	if (!try_preempt_state(a6xx_gpu, PREEMPT_TRIGGERED, PREEMPT_FAULTED))
+-		goto out;
++		goto put;
+ 
+ 	dev_err(dev->dev, "%s: preemption timed out\n", gpu->name);
+ 	kthread_queue_work(gpu->worker, &gpu->recover_work);
+-out:
++put:
+ 	pm_runtime_put_autosuspend(&gpu->pdev->dev);
++unlock:
++	mutex_unlock(&gpu->lock);
++}
++
++static void a6xx_preempt_timer(struct timer_list *t)
++{
++	struct a6xx_gpu *a6xx_gpu = timer_container_of(a6xx_gpu, t,
++						       preempt_timer);
++	struct msm_gpu *gpu = &a6xx_gpu->base.base;
++
++	if (atomic_read(&a6xx_gpu->preempt_state) == PREEMPT_TRIGGERED)
++		kthread_queue_work(gpu->worker, &a6xx_gpu->preempt_work);
+ }
+ 
+ static void preempt_prepare_postamble(struct a6xx_gpu *a6xx_gpu)
+@@ -393,8 +419,9 @@ void a6xx_preempt_trigger(struct msm_gpu *gpu)
+ 
+ 	a6xx_gpu->next_ring = ring;
+ 
+-	/* Start a timer to catch a stuck preemption */
+-	mod_timer(&a6xx_gpu->preempt_timer, jiffies + msecs_to_jiffies(READ_ONCE(preempt_timeout_ms)));
++	/* Start a timer to catch a stuck preemption; the watchdog work checks the deadline */
++	WRITE_ONCE(a6xx_gpu->preempt_deadline, jiffies + msecs_to_jiffies(READ_ONCE(preempt_timeout_ms)));
++	mod_timer(&a6xx_gpu->preempt_timer, a6xx_gpu->preempt_deadline);
+ 
+ 	/* Enable or disable postamble as needed */
+ 	sysprof = msm_gpu_sysprof_no_perfcntr_zap(gpu);
+@@ -521,6 +548,7 @@ void a6xx_preempt_init(struct msm_gpu *gpu)
+ 	preempt_prepare_postamble(a6xx_gpu);
+ 
+ 	timer_setup(&a6xx_gpu->preempt_timer, a6xx_preempt_timer, 0);
++	kthread_init_work(&a6xx_gpu->preempt_work, a6xx_preempt_worker);
+ 
+ 	return;
+ fail:

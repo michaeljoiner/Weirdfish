@@ -1,0 +1,99 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# fetch-firmware  SOURCE  [--out DIR] [--accept-other-build]  [--into-image IMG | --to-phone]
+#
+# Gets the proprietary Qualcomm/OnePlus firmware the port needs (the "oem" rows of tools/firmware/manifest.tsv) for
+# YOUR phone. The public repo and the published image carry none of it. SOURCE is one of:
+#   --adb [--slot a|b]  your phone on stock OxygenOS, rooted over adb (docs/INSTALL.md: the Magisk boot from RAM,
+#                       nothing flashed); runs tools/firmware/extract-firmware.sh --adb
+#   --ssh [--slot a|b]  your phone already running this port (tools/phone-ssh); extract-firmware.sh --ssh
+#   --from DIR          a folder in the port's layout (initramfs/firmware, rootfs/firmware, rootfs/firmware-modem,
+#                       rootfs/qcom-share, rootfs/phone-stock), e.g. an earlier extraction or a copy you keep
+#   --repo URL [--ref REF]  a git repository holding that layout at its top (a firmware repo the project links to)
+# Every file is checked against the manifest's sha256 and placed in DIR (default port/firmware-owner, mode 700).
+# Then, optionally:
+#   --into-image IMG    install it into a firmware-free root image (rootfs/out-release/ovaltine-root.img) before
+#                       flashing; needs Docker and the ovaltine-build image; IMG must be under the port.
+#   --to-phone          install it on a phone running the image now (over tools/phone-ssh), then reboot it.
+# Without either, the phone does it by itself on its first boot (ovaltine-firmware.service reads its own partitions),
+# or build your own image with OWNER_FIRMWARE=DIR rootfs/release.sh --build.
+# Nothing here writes a partition: no persist, modem, modemst, fsg or EFS partition is ever written on any phone.
+set -euo pipefail
+PORT=$(cd "$(dirname "$0")/../.." && pwd)
+FWT=$PORT/tools/firmware
+SRC="" ARG="" SLOT=a REF="" OUT=$PORT/firmware-owner ACCEPT=0 IMG="" TOPHONE=0
+usage() { sed -n '3,22p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+while [ $# -gt 0 ]; do
+  case $1 in
+    --adb|--ssh) SRC=${1#--}; shift ;;
+    --from) SRC=dir; ARG=${2:?}; shift 2 ;;
+    --repo) SRC=repo; ARG=${2:?}; shift 2 ;;
+    --ref) REF=${2:?}; shift 2 ;;
+    --slot) SLOT=${2:?}; shift 2 ;;
+    --out) OUT=${2:?}; shift 2 ;;
+    --accept-other-build) ACCEPT=1; shift ;;
+    --into-image) IMG=${2:?}; shift 2 ;;
+    --to-phone) TOPHONE=1; shift ;;
+    *) usage ;;
+  esac
+done
+[ -n "$SRC" ] || usage
+log() { echo "fetch-firmware: $*"; }
+acc=(); [ $ACCEPT = 1 ] && acc=(--accept-other-build)
+OUT=$(mkdir -p "$OUT" && cd "$OUT" && pwd)
+
+case $SRC in
+  adb|ssh)
+    bash "$FWT/extract-firmware.sh" "--$SRC" --slot "$SLOT" --out "$OUT" ${acc[@]+"${acc[@]}"} ;;
+  dir|repo)
+    W=$(mktemp -d "${TMPDIR:-/tmp}/fetch-firmware.XXXXXX"); trap 'rm -rf "$W"' EXIT
+    if [ $SRC = repo ]; then
+      command -v git >/dev/null || { log "git not found"; exit 1; }
+      log "cloning $ARG${REF:+ ($REF)}"
+      git clone -q --depth 1 ${REF:+--branch "$REF"} "$ARG" "$W/repo" || { log "cannot clone $ARG"; exit 1; }
+      ARG=$W/repo
+    fi
+    [ -d "$ARG" ] || { log "no such folder: $ARG"; exit 1; }
+    ARG=$(cd "$ARG" && pwd)
+    [ "$ARG" != "$OUT" ] || { log "--from and --out are the same folder"; exit 2; }
+    bash "$FWT/install-firmware" --from "$ARG" --check ${acc[@]+"${acc[@]}"} || { log "$ARG does not hold the files the manifest needs"; exit 1; }
+    chmod 700 "$OUT"
+    n=0
+    while IFS=$'\t' read -r path hash cls src; do
+      [ "$cls" = oem ] || continue
+      mkdir -p "$OUT/$(dirname "$path")"; cp "$ARG/$path" "$OUT/$path"; n=$((n + 1))
+    done < <(grep -v '^#' "$FWT/manifest.tsv")
+    { echo "# fetch-firmware $(date '+%F %T %Z') mode=$SRC accept-other-build=$ACCEPT"
+      echo "placed $n, missing 0 (checked by install-firmware --check)"; } > "$OUT/EXTRACTED.txt"
+    log "$n files in $OUT" ;;
+esac
+bash "$FWT/install-firmware" --from "$OUT" --check ${acc[@]+"${acc[@]}"} >/dev/null || { log "$OUT failed the manifest check"; exit 1; }
+log "FIRMWARE_OK $OUT"
+
+if [ -n "$IMG" ]; then
+  [ -f "$IMG" ] || { log "no image at $IMG"; exit 1; }
+  IMG=$(cd "$(dirname "$IMG")" && pwd)/$(basename "$IMG")
+  case $IMG in "$PORT"/*) ;; *) log "--into-image: the image must be under $PORT (the container sees /port)"; exit 2 ;; esac
+  case $OUT in "$PORT"/*) ;; *) log "--into-image: --out must be under $PORT"; exit 2 ;; esac
+  docker image inspect "${DOCKER_IMAGE:-ovaltine-build}" >/dev/null 2>&1 || { log "Docker image ${DOCKER_IMAGE:-ovaltine-build} not available (docker build -t ovaltine-build docker/)"; exit 1; }
+  log "installing into $IMG"
+  docker run --rm --privileged -v "$PORT":/port \
+    -e IMG="/port/${IMG#"$PORT"/}" -e OWN="/port/${OUT#"$PORT"/}" -e ACC="${acc[*]:-}" "${DOCKER_IMAGE:-ovaltine-build}" bash -c '
+      set -e; m=$(mktemp -d); mount -o loop,subvol=@ "$IMG" "$m"; trap "umount $m" EXIT
+      bash /port/tools/firmware/install-firmware --root "$m" --from "$OWN" $ACC
+      chroot "$m" chown -R fastrpc:fastrpc /usr/share/qcom/sm8475/OnePlus/ovaltine/sensors/registry 2>/dev/null || true
+      sync'
+  d=$(dirname "$IMG")
+  if [ -f "$d/SHA256SUMS" ] && grep -q " $(basename "$IMG")\$" "$d/SHA256SUMS"; then
+    (cd "$d" && grep -v " $(basename "$IMG")\$" SHA256SUMS > SHA256SUMS.new || true
+     shasum -a 256 "$(basename "$IMG")" >> SHA256SUMS.new; mv SHA256SUMS.new SHA256SUMS)
+    log "SHA256SUMS updated (the image now holds your firmware: keep it private, do not publish it)"
+  fi
+fi
+
+if [ $TOPHONE = 1 ]; then
+  log "installing on the phone over tools/phone-ssh"
+  (cd "$OUT" && tar -cf - --exclude EXTRACTED.txt .) | "$PORT/tools/phone-ssh" \
+    'd=$(mktemp -d /var/tmp/fw.XXXXXX) && chmod 700 "$d" && tar -xf - -C "$d" && rc=0 && /usr/lib/ovaltine-firmware/install-firmware --from "$d" '"${acc[*]:-}"' || rc=$?; rm -rf "$d"; exit $rc'
+  log "installed; reboot the phone (systemctl reboot) so the DSPs, modem and GPU load it"
+fi

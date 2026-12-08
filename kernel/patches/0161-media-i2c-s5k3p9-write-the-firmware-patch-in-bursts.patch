@@ -1,0 +1,77 @@
+From: kernel lane <draft>
+Subject: [PATCH] media: i2c: s5k3p9: write the firmware patch in burst messages
+
+DRAFT, NOT COMPILED (Mac memory hold, 2026-11-01). issue #450 (camera start latency). git apply --check OK on the
+#170 tree (after kernel/patches 0022 and 0098).
+
+The front camera's stream start writes the 1398-word firmware patch to the 0x6f12 data port one word per I2C message.
+Traced on #170 (tmp/kernel/camtrace.sh: rpm, regulator, i2c_result and vb2 events in a private trace instance, one
+libcamerasrc start): the rails come up 506 ms into the start, then 1606 CCI transfers, first buffer at 1073 ms, so
+about 570 ms from power-on to the first frame, mostly register writes at about 0.35 ms per transfer. The main camera
+(IMX766, 560 transfers) takes about 270 ms for the same span.
+
+0x6f12 auto-increments the indirect address, and stock writes this list as a burst. Send the address once with as many
+words as the adapter allows per message (max_write_len 11 on the CCI v2 of SM8450/SM8475: 4 words), cutting the
+patch from 1398 to 350 transfers: expected about 350 ms less per front camera start. Test: camtrace.sh front before
+and after (transfers, first vb2 buffer), a front preview and a still, colours unchanged.
+---
+--- a/drivers/media/i2c/s5k3p9.c
++++ b/drivers/media/i2c/s5k3p9.c
+@@ -18,6 +18,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/units.h>
++#include <linux/unaligned.h>
+ #include <media/v4l2-cci.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+@@ -805,14 +806,44 @@
+ 	return ret;
+ }
+ 
++/* Most data words in one 0x6f12 burst message (the stack buffer below) */
++#define S5K3P9_FW_BURST_WORDS		32
++
++/*
++ * 0x6f12 auto-increments the indirect address set through 0x602a, so the patch
++ * goes out as burst writes: the 0x6f12 address, then several data words in one
++ * I2C message, as stock's burst write does. The adapter's max_write_len limits
++ * a message (11 bytes on the Qualcomm CCI v2: the address and 4 words). One word
++ * per message took 1398 transfers and about 490 ms of every front camera start
++ * on the OnePlus 10T.
++ */
+ static void s5k3p9_write_fw_patch(struct s5k3p9 *s5k3p9, int *err)
+ {
+-	unsigned int i;
++	struct i2c_client *client = to_i2c_client(s5k3p9->dev);
++	const struct i2c_adapter_quirks *q = client->adapter->quirks;
++	u8 buf[2 + 2 * S5K3P9_FW_BURST_WORDS];
++	struct i2c_msg msg = { .addr = client->addr, .buf = buf };
++	unsigned int words = S5K3P9_FW_BURST_WORDS, i, j, n;
++	int ret;
+ 
+-	/* 0x6f12 auto-increments the indirect address set through 0x602a */
+-	for (i = 0; i < ARRAY_SIZE(s5k3p9_fw_patch) && !*err; i++)
+-		cci_write(s5k3p9->regmap, S5K3P9_REG_DATA, s5k3p9_fw_patch[i],
+-			  err);
++	if (*err)
++		return;
++	if (q && q->max_write_len)
++		words = clamp_t(unsigned int, (q->max_write_len - 2) / 2, 1,
++				S5K3P9_FW_BURST_WORDS);
++
++	put_unaligned_be16(0x6f12, buf);
++	for (i = 0; i < ARRAY_SIZE(s5k3p9_fw_patch); i += n) {
++		n = min_t(unsigned int, words, ARRAY_SIZE(s5k3p9_fw_patch) - i);
++		for (j = 0; j < n; j++)
++			put_unaligned_be16(s5k3p9_fw_patch[i + j], &buf[2 + 2 * j]);
++		msg.len = 2 + 2 * n;
++		ret = i2c_transfer(client->adapter, &msg, 1);
++		if (ret != 1) {
++			*err = ret < 0 ? ret : -EIO;
++			return;
++		}
++	}
+ }
+ 
+ static int s5k3p9_enable_streams(struct v4l2_subdev *sd,

@@ -1,0 +1,16 @@
+[Unit]
+Description=Phone shell server's port 127.0.0.1:7777, held by systemd between server restarts
+# Passcode review 2026-11-04 (docs/SECURITY.md "Passcode: security review", finding R1): while phone-server was down
+# (a crash, RestartSec=2, an agent's restart) any local program, a Flatpak too, could bind 127.0.0.1:7777, answer the
+# locker's "are we unlocked?" with yes and collect the API token the lock page and the locker send. With the port held
+# here the whole time, nothing else can take it; connections in the gap wait in the backlog for the new server.
+# No [Install]: phone-server.service Requires= it, so it starts with the server and stays up across its restarts.
+# 7778 (#135) is the in-page apps' port (http://<id>.localhost:7778), held for the same reason: a program that took it
+# in a restart gap could put its own page in an app's frame. It reaches the server as fd 4, after 7777's fd 3; keep
+# the order. With PHONE_APP_ORIGINS=0 (on by default since 2026-11-21) the server answers 404 there.
+
+[Socket]
+ListenStream=127.0.0.1:7777
+ListenStream=127.0.0.1:7778
+NoDelay=true
+Backlog=256

@@ -1,0 +1,191 @@
+#!/usr/bin/python3
+"""phone-steam-games: list installed Steam games and set their launch options from a shell.
+
+  phone-steam-games list                 appid, name, launch options of every installed game
+  phone-steam-games set APPID|all        launch options -> "~/phone/bin/phone-steam-run %command%"
+  phone-steam-games set APPID|all --options 'STRING'   any other launch options ("" clears them)
+  phone-steam-games set all --only-empty   only games that have no launch options yet (bin/phone-steam
+                                         runs this before it starts Steam, so new games get the wrapper)
+  phone-steam-games reg KEY [VALUE]      read or set a client setting in ~/.steam/registry.vdf (HKCU/Software/
+                                         Valve/Steam), Steam closed. bin/phone-steam sets H264HWAccel 0: CEF's V4L2
+                                         decode of Big Picture's own clips stalls on iris (docs/STEAM.md)
+
+Steam keeps launch options in userdata/<account>/config/localconfig.vdf and writes that file when
+it exits, so `set` refuses to run while Steam runs. A backup goes next to it (localconfig.vdf.bak).
+Tools (Proton, Steam Linux Runtime, FEX) are skipped by `all`.
+"""
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+STEAM = os.path.expanduser("~/.local/share/Steam")
+RUN = "~/phone/bin/phone-steam-run %command%"
+TOOL = re.compile(r"^(Proton|Steam Linux Runtime|Steamworks Common|FEX)", re.I)
+
+
+def tokens(text):
+    for m in re.finditer(r'"((?:\\.|[^"\\])*)"|([{}])|//[^\n]*', text):
+        if m.group(2):
+            yield m.group(2)
+        elif m.group(1) is not None:
+            yield ("s", m.group(1))
+
+
+def parse(text):
+    """KeyValues text -> nested list of [key, value] (value: str or list), order kept."""
+    stack, cur, key = [], [], None
+    for t in tokens(text):
+        if t == "{":
+            node = []
+            cur.append([key, node])
+            stack.append(cur)
+            cur, key = node, None
+        elif t == "}":
+            cur = stack.pop()
+        elif key is None:
+            key = t[1]
+        else:
+            cur.append([key, t[1]])
+            key = None
+    return cur
+
+
+def dump(node, depth=0):
+    out = []
+    for k, v in node:
+        tab = "\t" * depth
+        if isinstance(v, list):
+            out.append('%s"%s"\n%s{\n%s%s}\n' % (tab, k, tab, dump(v, depth + 1), tab))
+        else:
+            out.append('%s"%s"\t\t"%s"\n' % (tab, k, v))
+    return "".join(out)
+
+
+def child(node, key, create=False):
+    for kv in node:
+        if kv[0].lower() == key.lower() and isinstance(kv[1], list):
+            return kv[1]
+    if not create:
+        return None
+    new = []
+    node.append([key, new])
+    return new
+
+
+def installed():
+    games = {}
+    for f in glob.glob(os.path.join(STEAM, "steamapps", "appmanifest_*.acf")):
+        st = child(parse(open(f, encoding="utf-8", errors="replace").read()), "AppState") or []
+        d = {k: v for k, v in st if isinstance(v, str)}
+        if d.get("appid"):
+            games[d["appid"]] = d.get("name", "?")
+    return games
+
+
+def localconfigs():
+    return glob.glob(os.path.join(STEAM, "userdata", "*", "config", "localconfig.vdf"))
+
+
+def apps_node(tree, create=False):
+    n = child(tree, "UserLocalConfigStore", create)
+    for k in ("Software", "Valve", "Steam", "apps"):
+        n = n is not None and child(n, k, create)
+        if n is None or n is False:
+            return None
+    return n
+
+
+def options_of(apps, appid):
+    a = apps is not None and child(apps, appid)
+    if not a:
+        return ""
+    return next((v for k, v in a if k == "LaunchOptions"), "")
+
+
+REGISTRY = os.path.expanduser("~/.steam/registry.vdf")
+
+
+def reg(argv):
+    """reg KEY [VALUE]: print or set HKCU/Software/Valve/Steam/KEY. Prints the value; writes only on a change."""
+    try:
+        tree = parse(open(REGISTRY, encoding="utf-8", errors="replace").read())
+    except OSError:
+        tree = []
+    node = child(tree, "Registry", True)
+    for k in ("HKCU", "Software", "Valve", "Steam"):
+        node = child(node, k, True)
+    cur = next((v for k, v in node if k == argv[0] and isinstance(v, str)), None)
+    if len(argv) < 2 or cur == argv[1]:
+        print(cur if cur is not None else "")
+        return 0
+    if steam_running():
+        print("Steam is running: quit it first (it rewrites registry.vdf when it exits)", file=sys.stderr)
+        return 1
+    node[:] = [kv for kv in node if kv[0] != argv[0]] + [[argv[0], argv[1]]]
+    os.makedirs(os.path.dirname(REGISTRY), exist_ok=True)
+    with open(REGISTRY + ".tmp", "w", encoding="utf-8") as out:
+        out.write(dump(tree))
+    os.replace(REGISTRY + ".tmp", REGISTRY)
+    print(argv[1])
+    return 0
+
+
+def steam_running():
+    return subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", "steamrtarm64/steam|ubuntu12_32/steam"],
+                          stdout=subprocess.DEVNULL).returncode == 0
+
+
+def main(argv):
+    if argv[:1] == ["reg"] and len(argv) >= 2:
+        return reg(argv[1:])
+    if not argv or argv[0] not in ("list", "set"):
+        print(__doc__)
+        return 2
+    games = installed()
+    cfgs = localconfigs()
+    if not cfgs:
+        print("no localconfig.vdf yet: start Steam and sign in once", file=sys.stderr)
+        return 1
+    if argv[0] == "list":
+        for f in cfgs:
+            apps = apps_node(parse(open(f, encoding="utf-8").read()))
+            for appid, name in sorted(games.items(), key=lambda x: int(x[0])):
+                tag = " (tool)" if TOOL.match(name) else ""
+                print("%-8s %-40s %s" % (appid, name + tag, options_of(apps, appid) or "-"))
+        return 0
+    if len(argv) < 2:
+        print(__doc__)
+        return 2
+    if steam_running():
+        print("Steam is running: quit it first (it rewrites localconfig.vdf when it exits)", file=sys.stderr)
+        return 1
+    opts = RUN
+    if "--options" in argv:
+        opts = argv[argv.index("--options") + 1]
+    only_empty = "--only-empty" in argv
+    ids = [a for a, n in games.items() if not TOOL.match(n)] if argv[1] == "all" else [argv[1]]
+    for f in cfgs:
+        tree = parse(open(f, encoding="utf-8").read())
+        apps = apps_node(tree, create=True)
+        todo = [a for a in ids if not (only_empty and options_of(apps, a))]
+        if not todo:
+            continue
+        for appid in todo:
+            a = child(apps, appid, create=True)
+            a[:] = [kv for kv in a if kv[0] != "LaunchOptions"]
+            if opts:
+                a.append(["LaunchOptions", opts.replace("\\", "\\\\").replace('"', '\\"')])
+            print("%s %s: %s" % (appid, games.get(appid, "?"), opts or "(cleared)"))
+        shutil.copy2(f, f + ".bak")
+        tmp = f + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as out:
+            out.write(dump(tree))
+        os.replace(tmp, f)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

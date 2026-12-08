@@ -1,0 +1,94 @@
+From aadbc5b06b0d46774c94847f49443fba234993c2 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Fri, 16 Oct 2026 05:36:14 -0700
+Subject: [PATCH 35/35] media: qcom: camss: csiphy-3ph: C-PHY bring-up aids
+ (not for upstream)
+
+Two debug aids for the first C-PHY runs on SM8450:
+
+- a cphy_settle module parameter (writable in
+  /sys/module/qcom_camss/parameters/) that forces the settle count,
+  so a failing lock can be retried with other values without a rebuild;
+- a dev_info line at stream on with the trio count, the link
+  frequency, the settle count and the CTRL5 mask, and a dump of the
+  3PH status block of each trio (0x340 to 0x35c) at stream off.
+
+Drop this patch once the main camera streams.
+---
+ .../qcom/camss/camss-csiphy-3ph-1-0.c         | 44 +++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+index 7987e93..a0ec6c8 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+@@ -15,6 +15,17 @@
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/media-bus-format.h>
++#include <linux/moduleparam.h>
++
++/*
++ * Bring-up aids for C-PHY on SM8450, not for upstream.
++ * cphy_settle: force the settle count (-1 = computed from the link freq).
++ * The stock camx sensor module for the IMX766 carries settle values from
++ * 32 to 53; the X1E80100 C-PHY test saw no difference from 6 to 48.
++ */
++static int cphy_settle = -1;
++module_param(cphy_settle, int, 0644);
++MODULE_PARM_DESC(cphy_settle, "Force C-PHY settle count (-1: computed)");
+ 
+ #define CSIPHY_3PH_LNn_CFG1(n)			(0x000 + 0x100 * (n))
+ #define CSIPHY_3PH_LNn_CFG1_SWI_REC_DLY_PRG	(BIT(7) | BIT(6))
+@@ -1560,6 +1571,14 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
+ 		WARN_ONCE(1, "Missing lane_regs definition!\n");
+ 
+ 	settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
++	if (c->phy_cfg == V4L2_MBUS_CSI2_CPHY) {
++		if (cphy_settle >= 0)
++			settle_cnt = cphy_settle;
++		dev_info(csiphy->camss->dev,
++			 "csiphy%d: C-PHY %d trio(s), link %lld Hz, settle %u, mask 0x%02x\n",
++			 csiphy->id, c->num_data, link_freq, settle_cnt,
++			 csiphy_get_lane_mask(c));
++	}
+ 
+ 	val = csiphy_get_lane_mask(c);
+ 	writel_relaxed(val, csiphy->base +
+@@ -1593,11 +1612,36 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
+ 	}
+ }
+ 
++/*
++ * Dump the 3PH status block of each trio (downstream status_regs_2_1_3:
++ * 3PH status0 at 0x340, 6 words, plus the C-PHY lane status at 0x358, per
++ * trio at 0x400 steps). Field meanings are not public; compare a working
++ * stream against a failing one.
++ */
++static void csiphy_cphy_dump_status(struct csiphy_device *csiphy)
++{
++	int t;
++
++	for (t = 0; t < 3; t++) {
++		void __iomem *b = csiphy->base + 0x400 * t;
++
++		dev_info(csiphy->camss->dev,
++			 "csiphy%d trio%d status 340..35c: %02x %02x %02x %02x %02x %02x %02x %02x\n",
++			 csiphy->id, t,
++			 readl(b + 0x340), readl(b + 0x344), readl(b + 0x348),
++			 readl(b + 0x34c), readl(b + 0x350), readl(b + 0x354),
++			 readl(b + 0x358), readl(b + 0x35c));
++	}
++}
++
+ static void csiphy_lanes_disable(struct csiphy_device *csiphy,
+ 				 struct csiphy_config *cfg)
+ {
+ 	struct csiphy_device_regs *regs = csiphy->regs;
+ 
++	if (cfg->csi2 && cfg->csi2->lane_cfg.phy_cfg == V4L2_MBUS_CSI2_CPHY)
++		csiphy_cphy_dump_status(csiphy);
++
+ 	writel_relaxed(0, csiphy->base +
+ 			  CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 5));
+ 

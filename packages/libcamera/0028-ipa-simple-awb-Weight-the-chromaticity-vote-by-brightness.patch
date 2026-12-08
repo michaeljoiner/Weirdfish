@@ -1,0 +1,78 @@
+From: camera lane (board #92), 2026-11-07
+Subject: [PATCH] ipa: simple: awb: Weight the chromaticity vote by brightness
+
+The chromaticity vote (0010) counted every sampled pixel the same. In a room with yellow walls and a light
+tile floor under 5200 K LED light (iPhone reference shot, port/tmp/camera1107/ref) the walls and floor won the
+vote: 3965 K, gains R 1.53 B 2.08, and the grey blanket and white fleece came out cyan while the walls lost
+their warmth. Each pixel now votes with its 8 bit G value, so the bright white and grey things, which are the
+usual neutral references, count for more than a large dim coloured surface. The hardware statistics path
+(0017) weights its regions the same way.
+
+Offline model of the vote on raw frames (port/tmp/camera1107/awbsim/sim.py), estimate against the neutral
+measured in raw (R/G, B/G):
+  evening room, neutrals 0.57-0.59 / 0.52-0.53:  before 0.643 / 0.468 (3965 K)  after 0.605 / 0.497 (4560 K)
+  afternoon desk, white paper 0.61-0.63 / 0.51-0.52:  before 0.572 / 0.550  after 0.612 / 0.511
+Weighting by local texture (grey edge style) was worse on the desk (monitor content) and is not used.
+
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index 56eaf14..b20a21e 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -46,8 +46,9 @@ struct SwIspStats {
+ 	/**
+ 	 * \brief Chromaticity histogram for white balance
+ 	 *
+-	 * Counts of sampled pixels (black level removed, clipped and very dark
+-	 * pixels left out) by log2(R/G) (x) and log2(B/G) (y), kChromaBins bins
++	 * Brightness weighted counts of sampled pixels: each adds its 8 bit G
++	 * value (black level removed; clipped and very dark pixels left out)
++	 * by log2(R/G) (x) and log2(B/G) (y), kChromaBins bins
+ 	 * each from kChromaMin, kChromaStep apart. Row-major, y rows.
+ 	 */
+ 	static constexpr unsigned int kChromaBins = 32;
+diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+index 75892c1..2f68d9e 100644
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -110,7 +110,8 @@ bool Awb::estimate(const SwIspStats *stats, float &u, float &v)
+ 	uint64_t total = 0;
+ 	for (uint32_t c : h)
+ 		total += c;
+-	if (total < 400)
++	/* the bins hold brightness sums (8 bit G, 12 to 234 per pixel) */
++	if (total < 400 * 32)
+ 		return false;
+ 
+ 	const float inv2s2 = 1.0f / (2.0f * sigma_ * sigma_);
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index dafcee9..db5f3f3 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1384,7 +1384,8 @@ void SimpleCameraData::hwStatsReady(FrameBuffer *buffer)
+ 								SwIspStats::kChromaStep, 0, nb - 1);
+ 					int yy = std::clamp<int>((std::log2(bb / gg) - SwIspStats::kChromaMin) /
+ 								 SwIspStats::kChromaStep, 0, nb - 1);
+-					stats.chroma[yy * nb + x] += cnt;
++					/* weighted by brightness, as in swstats_cpu */
++					stats.chroma[yy * nb + x] += std::lround(cnt * gg);
+ 				}
+ 				stats.valid = true;
+ 			}
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 9f54cd6..dfd0435 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -220,7 +220,12 @@ static inline void chromaAccumulate(SwIspStats &stats, int r, int g, int b)
+ 	int y = static_cast<int>((std::log2(static_cast<float>(b) / g) - SwIspStats::kChromaMin) / step);
+ 	x = std::clamp(x, 0, n - 1);
+ 	y = std::clamp(y, 0, n - 1);
+-	stats.chroma[y * n + x]++;
++	/*
++	 * Weighted by brightness: a big evenly lit coloured surface (a yellow wall,
++	 * a wooden floor) out-voted the white and grey things in the room, which
++	 * are usually the brightest (board #92, 2026-11-07: 3965 K for a 5200 K room).
++	 */
++	stats.chroma[y * n + x] += g;
+ }
+ 
+ #define SWSTATS_ACCUMULATE_CHROMA(div) \

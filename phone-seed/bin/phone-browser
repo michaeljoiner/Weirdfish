@@ -1,0 +1,24 @@
+#!/bin/sh
+# phone-browser [URL|FILE]: open a link the phone's way, through the shell (POST /api/open): the
+# web app for that site, or a tab in the phone browser (docs/BROWSER.md). Handler for http, https
+# and text/html (~/.local/share/applications/phone-browser.desktop, written by shell/webapps.mjs).
+# Without the server (or for a local file) it starts the browser itself with the command the
+# server saved in ~/.local/share/phone/browser/command.
+ptok=@${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-api-header; [ -r "${ptok#@}" ] || ptok="X-Phone-Token:"   # phone-server's token (docs/API.md "Token")
+api=${PHONE_API:-http://127.0.0.1:7777}
+cmdfile="$HOME/.local/share/phone/browser/command"
+here=$(cd "$(dirname "$0")" && pwd)
+url=${1:-}
+case "$url" in
+  http://*|https://*) body=$(jq -cn --arg u "$url" '{url: $u}') ;;
+  "") body='{"target":"browser"}' ;;
+  file://*) body= ;;
+  *) [ -e "$url" ] && url="file://$(realpath "$url")"; body= ;;
+esac
+if [ -n "$body" ] && curl -H "$ptok" -sf -m 5 -X POST -H 'Content-Type: application/json' -d "$body" "$api/api/open" >/dev/null; then
+  exit 0
+fi
+[ -r "$cmdfile" ] || exec chromium ${url:+"$url"}
+# the start page becomes the first tab (config/chromium-webapp/start.html, docs/BROWSER.md)
+enc=$(printf %s "$url" | jq -sRr @uri)
+exec "$here/hypr" exec --id phone-browser "$(cat "$cmdfile") '--app=file://$here/../config/chromium-webapp/start.html#$enc'"

@@ -1,0 +1,9 @@
+{
+  "type": "webapp",
+  "name": "YT Music",
+  "url": "https://music.youtube.com/",
+  "themeColor": "#131313",
+  "color": "#131313",
+  "description": "Web app for music.youtube.com",
+  "icon": "icon.png"
+}

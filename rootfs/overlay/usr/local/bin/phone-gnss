@@ -1,0 +1,176 @@
+#!/usr/bin/python3
+# phone-gnss: GPS through the on-demand location engine (phone-locd). Any user. It starts
+# the modem and the GNSS engine when you run it and they stop about 20 s after you leave.
+#   phone-gnss [--once] [--timeout N] [--nmea]   JSON lines: fix, progress, sv, status, error, nmea
+#   phone-gnss test [SECONDS]                    outdoor test: time to first fix and accuracy
+#   phone-gnss outdoor [SECONDS]                the whole outdoor TTFF test in one go (assisted start, then warm),
+#                                                summary without coordinates saved to /var/lib/phone-locd/outdoor-last.txt
+#   phone-gnss state | on | off                  engine state (no start), Location on or off
+#   phone-gnss fix                               the last saved fix (JSON or null)
+#   test options: --cold (forget all, inject nothing), --delete (forget all, then inject as usual),
+#   --noxtra, --notime, --nopos (skip the coarse position from the last fix or a Wi-Fi hint)
+# --no-xtra is accepted and ignored (the daemon fetches XTRA itself, once a day).
+# Design and files: docs/GPS.md.
+import json
+import socket
+import sys
+import time
+
+SOCK = "/run/phone-locd/ctl.sock"
+
+
+def connect():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5)
+    try:
+        s.connect(SOCK)
+    except OSError as e:
+        print(json.dumps({"type": "error", "text": f"phone-locd socket: {e}"}), flush=True)
+        sys.exit(1)
+    return s
+
+
+def lines(s, deadline):
+    buf = b""
+    while deadline is None or time.time() < deadline:
+        s.settimeout(1.0)
+        try:
+            data = s.recv(65536)
+        except socket.timeout:
+            yield None
+            continue
+        except OSError:
+            return
+        if not data:
+            return
+        buf += data
+        while b"\n" in buf:
+            ln, buf = buf.split(b"\n", 1)
+            try:
+                yield json.loads(ln)
+            except ValueError:
+                pass
+
+
+def oneshot(cmd):
+    s = connect()
+    s.sendall(cmd.encode() + b"\n")
+    for m in lines(s, time.time() + 6):
+        if m is not None:
+            print(json.dumps(m), flush=True)
+            break
+    s.close()
+
+
+def opts(a):
+    return "".join(" " + o[2:] for o in a if o in ("--cold", "--delete", "--noxtra", "--notime", "--nopos"))
+
+
+def watch(a):
+    once, nmea = "--once" in a, "--nmea" in a
+    tmo = int(a[a.index("--timeout") + 1]) if "--timeout" in a else 0
+    s = connect()
+    s.sendall((b"watch nmea" if nmea else b"watch") + opts(a).encode() + b"\n")
+    try:
+        for m in lines(s, time.time() + tmo if tmo else None):
+            if m is None or m.get("type") == "state":
+                continue
+            print(json.dumps(m), flush=True)
+            if m.get("type") == "error" and "off" in m.get("text", ""):
+                return 1
+            if once and m.get("type") == "fix":
+                break
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+RESULT = {}
+
+
+def test(a, coords=True):
+    nums = [x for x in a if x.isdigit()]
+    limit = int(nums[0]) if nums else 420
+    s = connect()
+    s.sendall(b"watch" + opts(a).encode() + b"\n")
+    t0 = time.time()
+    sv = {"in_view": 0, "tracking": 0}
+    print(f"GPS test: up to {limit} s. Stand outside with a clear view of the sky, phone held still.")
+    last = 0
+    try:
+        for m in lines(s, t0 + limit):
+            el = time.time() - t0
+            if m and m.get("type") == "error":
+                print(f"error: {m.get('text')}")
+                if "off" in m.get("text", ""):
+                    return 1
+            if m and m.get("type") == "status" and m.get("engine"):
+                print(f"[{el:5.0f}s] engine {m['engine']}")
+            if m and m.get("type") == "status" and m.get("text", "").startswith(("session started", "gnss session", "xtra", "position")):
+                print(f"[{el:5.0f}s] {m['text']}")
+            if m and m.get("type") == "sv":
+                sv = m
+            if m and m.get("type") == "fix":
+                RESULT.update(ttff=m.get("ttff_s"), acc=m.get("accuracy_m"), sats=m.get("satellites"),
+                              tracked=sv["tracking"], in_view=sv["in_view"], total=round(el))
+                where = f"{m['lat']:.5f}, {m['lon']:.5f}, " if coords else ""
+                print(f"[{el:5.0f}s] FIX: {where}accuracy {m.get('accuracy_m')} m, "
+                      f"{m.get('satellites')} satellites, {sv['tracking']} tracked of {sv['in_view']} in view")
+                print(f"time to first fix: {m.get('ttff_s')} s after the engine started, {el:.0f} s after you ran this")
+                return 0
+            if time.time() - last >= 10:
+                last = time.time()
+                print(f"[{el:5.0f}s] searching: {sv['in_view']} satellites in view, {sv['tracking']} tracked")
+        print(f"no fix in {limit} s ({sv['tracking']} tracked of {sv['in_view']} in view). Try again in the open; "
+              "a cold start can take several minutes.")
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        s.close()
+
+
+def outdoor(a):
+    """Assisted start (forget everything, time + XTRA + coarse position as usual), then a warm start."""
+    nums = [x for x in a if x.isdigit()]
+    lim = nums[0] if nums else "300"
+    out = [time.strftime("outdoor GPS test %Y-%m-%d %H:%M")]
+    for name, extra in (("assisted cold start", ["--delete"]), ("warm start", [])):
+        print(f"--- {name} ---", flush=True)
+        RESULT.clear()
+        rc = test([lim] + extra, coords=False)
+        if rc == 130:
+            return rc
+        if RESULT:
+            r = RESULT
+            out.append(f"{name}: TTFF {r['ttff']} s, accuracy {r['acc']} m, {r['sats']} satellites used, "
+                       f"{r['tracked']} tracked of {r['in_view']} in view")
+        else:
+            out.append(f"{name}: no fix in {lim} s")
+        time.sleep(3)
+    print("\n".join(out))
+    try:
+        with open("/var/lib/phone-locd/outdoor-last.txt", "w") as f:
+            f.write("\n".join(out) + "\n")
+    except OSError:
+        print("(run with sudo to save the summary to /var/lib/phone-locd/outdoor-last.txt)")
+    return 0
+
+
+def main():
+    a = sys.argv[1:]
+    if a and a[0] == "outdoor":
+        return outdoor(a[1:])
+    if a and a[0] == "wifi":
+        oneshot("wifi " + " ".join(a[1:2]))
+        return 0
+    if a and a[0] in ("state", "on", "off", "fix"):
+        oneshot(a[0])
+        return 0
+    if a and a[0] == "test":
+        return test(a[1:])
+    return watch(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

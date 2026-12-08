@@ -1,0 +1,53 @@
+From e71a9f91f517eb5b10c4147366a9985c064c3603 Mon Sep 17 00:00:00 2001
+From: camera lane <noreply@anthropic.com>
+Date: Sat, 7 Nov 2026 16:06:59 -0800
+Subject: [PATCH] ipa: simple: awb: Start from the locus near 4500 K, not unity
+ gains
+
+Until the first estimate (four frames or more) the gains were 1.0 and the
+picture came out green: raw green is the strongest channel. Start from the
+tuning's locus point nearest 4500 K.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/ipa/simple/algorithms/awb.cpp | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+index f57bf9f..75892c1 100644
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -180,6 +180,30 @@ int Awb::configure(IPAContext &context,
+ 	valid_ = false;
+ 	manual_ = false;
+ 
++	/*
++	 * Start from the locus point nearest 4500 K instead of unity gains: the
++	 * first frames before the first estimate (about four) used to come out
++	 * green, since raw green is the strongest channel.
++	 */
++	const Candidate *start = nullptr;
++	float bestD = 1e9f;
++	for (const Candidate &c : candidates_) {
++		if (c.weight < 0.55f)
++			continue;	/* fluorescent points */
++		const float d = std::abs(1e6f / c.kelvin - 1e6f / 4500.0f);
++		if (d < bestD) {
++			bestD = d;
++			start = &c;
++		}
++	}
++	if (start) {
++		gains = { { std::clamp(std::exp2(-start->u), 0.4f, 6.0f), 1.0,
++			    std::clamp(std::exp2(-start->v), 0.4f, 6.0f) } };
++		RGB<double> illuminant{ { std::exp2(static_cast<double>(start->u)), 1.0,
++					  std::exp2(static_cast<double>(start->v)) } };
++		context.activeState.awb.temperatureK = estimateCCT(illuminant);
++	}
++
+ 	return 0;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

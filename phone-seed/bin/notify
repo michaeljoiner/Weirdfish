@@ -1,0 +1,249 @@
+#!/usr/bin/python3
+"""notify: send and manage phone notifications from scripts and agents.
+
+  notify [options] TITLE [BODY]      send (through D-Bus, like notify-send)
+  notify list [--history] [--json]   show the shade (or the history)
+  notify dismiss ID                  dismiss one (reason: dismissed by the user)
+  notify close ID                    close one (reason: closed by the app)
+  notify clear [APP-ID]              dismiss all, or all of one app
+  notify action ID KEY               invoke an action ("default" is the tap)
+  notify reply ID TEXT               send an inline reply
+  notify dnd on|off|status           Do Not Disturb
+  notify mute APP | unmute APP       block or allow an app (same as allow=off|on below)
+  notify apps [--json]               per-app settings: allow, banner, haptic, lockscreen
+  notify app APP [KEY=on|off ...]    show or change one app (keys: allow banner haptic lockscreen)
+  notify snooze ID [MINUTES]         hide a notification and post it again later (default 15)
+  notify read                        mark everything read
+
+Send options:
+  -a, --app NAME         app name (groups notifications; default "Script")
+  -u, --urgency LEVEL    low (no banner), normal, critical (bypasses Do Not Disturb, stays)
+  -i, --icon ICON        icon name, file path, or /theme/... path
+  -c, --category CAT     category hint, for example im.received
+  -t, --timeout MS       remove after MS milliseconds (default: stays until dismissed)
+  -r, --replace ID       update notification ID in place
+  -A, --action KEY=LABEL button (repeatable, up to 4). KEY "default" is the tap action
+      --reply [TEXT]     add an inline reply box (placeholder TEXT)
+      --progress N       progress bar, 0 to 100
+      --tag TAG          notifications with the same app and tag replace each other
+      --transient        leave the shade after the banner time
+      --resident         stay after an action is invoked
+      --navigate V[:S]   tap opens a home screen view (settings:wifi, transcript, apps)
+      --desktop-entry N  desktop entry, used to group and to focus the app's window on tap
+  -w, --wait [SECONDS]   wait for a tap or button; print action:KEY, reply:TEXT or closed:REASON
+  -p, --print-id         print the notification id (default when not waiting)
+Exit status: 0 sent (or action/reply received), 1 closed without action, 2 error.
+"""
+import argparse
+import json
+import os
+import socket
+import sys
+
+SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "phone-notifyd.sock")
+
+
+def die(msg, code=2):
+    print("notify:", msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def rpc(cmd, **args):
+    try:
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(5)
+        s.connect(SOCK)
+        s.sendall((json.dumps({"cmd": cmd, "rid": 1, **args}) + "\n").encode())
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        s.close()
+    except OSError as e:
+        die(f"phone-notifyd is not running ({e}). Try: systemctl --user start phone-notifyd")
+    r = json.loads(buf.decode() or "{}")
+    if r.get("ok") is False:
+        die(r.get("error", "failed"))
+    return r
+
+
+def age(ms):
+    import time
+    s = max(0, time.time() - ms / 1000)
+    return "now" if s < 60 else f"{int(s // 60)}m" if s < 3600 else f"{int(s // 3600)}h" if s < 86400 else f"{int(s // 86400)}d"
+
+
+def manage(argv):
+    cmd, rest = argv[0], argv[1:]
+    need = {"dismiss": 1, "close": 1, "action": 2, "reply": 2, "mute": 1, "unmute": 1, "app": 1, "snooze": 1}.get(cmd, 0)
+    if len(rest) < need:
+        die(f"usage: notify {cmd} " + {"dismiss": "ID", "close": "ID", "action": "ID KEY", "reply": "ID TEXT", "mute": "APP", "unmute": "APP",
+                                       "app": "APP [KEY=on|off ...]", "snooze": "ID [MINUTES]"}[cmd])
+    if cmd == "list":
+        hist = "--history" in rest
+        r = rpc("list", history=hist)
+        items = r["history"] if hist else r["items"]
+        if "--json" in rest:
+            print(json.dumps(items, indent=1))
+            return
+        for n in items:
+            flags = ("!" if n["urgency"] == 2 else " ") + ("*" if not n.get("read") and not hist else " ")
+            extra = f"  [{', '.join(a['key'] for a in n['actions'])}]" if n["actions"] else ""
+            print(f"{n['id']:>5} {flags} {age(n['time']):>4}  {n['appId']:<18} {n['summary']}"
+                  + (f": {n['body'].splitlines()[0][:60]}" if n["body"] else "") + extra)
+        if not hist:
+            print(f"-- {r['count']} shown, {r['unread']} unread, Do Not Disturb {'on' if r['dnd'] else 'off'}")
+    elif cmd == "dismiss":
+        print(rpc("dismiss", id=int(rest[0]))["closed"] and "dismissed" or "no such notification")
+    elif cmd == "close":
+        print(rpc("close", id=int(rest[0]))["closed"] and "closed" or "no such notification")
+    elif cmd == "clear":
+        print(rpc("clear", appId=rest[0] if rest else None)["closed"], "dismissed")
+    elif cmd == "action":
+        rpc("action", id=int(rest[0]), key=rest[1])
+    elif cmd == "reply":
+        rpc("reply", id=int(rest[0]), text=" ".join(rest[1:]))
+    elif cmd == "read":
+        rpc("read")
+    elif cmd == "dnd":
+        if not rest or rest[0] == "status":
+            print("on" if rpc("state")["dnd"] else "off")
+        elif rest[0] in ("on", "off"):
+            rpc("dnd", on=rest[0] == "on")
+        else:
+            die("usage: notify dnd on|off|status")
+    elif cmd in ("mute", "unmute"):
+        rpc("mute", appId=rest[0], app=rest[0], on=cmd == "mute")
+    elif cmd == "apps":
+        apps = rpc("apps")["apps"]
+        if "--json" in rest:
+            print(json.dumps(apps, indent=1))
+            return
+        for a in apps:
+            print(f"{a['appId']:<22} {a['count']:>4}  " + " ".join(f"{k}={'on' if a[k] else 'off'}" for k in ("allow", "banner", "haptic", "lockscreen")) + f"  {a['name']}")
+    elif cmd == "app":
+        changes = {}
+        for kv in rest[1:]:
+            k, _, v = kv.partition("=")
+            if k not in ("allow", "banner", "haptic", "lockscreen") or v not in ("on", "off", "true", "false"):
+                die(f"bad setting {kv!r}: use allow|banner|haptic|lockscreen=on|off")
+            changes[k] = v in ("on", "true")
+        if changes:
+            a = rpc("app-set", appId=rest[0], **changes)["app"]
+        else:
+            a = next((x for x in rpc("apps")["apps"] if x["appId"] == rest[0]), None) or die(f"unknown app {rest[0]!r} (see: notify apps)")
+        print(json.dumps(a))
+    elif cmd == "snooze":
+        rpc("snooze", id=int(rest[0]), minutes=float(rest[1]) if len(rest) > 1 else 15)
+
+
+def send(argv):
+    p = argparse.ArgumentParser(prog="notify", add_help=True)
+    p.add_argument("title")
+    p.add_argument("body", nargs="?", default="")
+    p.add_argument("-a", "--app", default="Script")
+    p.add_argument("-u", "--urgency", choices=["low", "normal", "critical"], default="normal")
+    p.add_argument("-i", "--icon", default="")
+    p.add_argument("-c", "--category", default="")
+    p.add_argument("-t", "--timeout", type=int, default=-1)
+    p.add_argument("-r", "--replace", type=int, default=0)
+    p.add_argument("-A", "--action", action="append", default=[])
+    p.add_argument("--reply", nargs="?", const="Reply", default=None)
+    p.add_argument("--progress", type=int)
+    p.add_argument("--tag")
+    p.add_argument("--transient", action="store_true")
+    p.add_argument("--resident", action="store_true")
+    p.add_argument("--navigate")
+    p.add_argument("--desktop-entry")
+    p.add_argument("-w", "--wait", nargs="?", const=-1, type=int, default=None)
+    p.add_argument("-p", "--print-id", action="store_true")
+    a = p.parse_args(argv)
+
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+
+    actions = []
+    for x in a.action:
+        key, _, label = x.partition("=")
+        actions += [key, label or key]
+    if a.reply is not None:
+        actions += ["inline-reply", a.reply]
+    hints = {"urgency": GLib.Variant("y", {"low": 0, "normal": 1, "critical": 2}[a.urgency])}
+    if a.category:
+        hints["category"] = GLib.Variant("s", a.category)
+    if a.tag:
+        hints["x-canonical-private-synchronous"] = GLib.Variant("s", a.tag)
+    if a.transient:
+        hints["transient"] = GLib.Variant("b", True)
+    if a.resident:
+        hints["resident"] = GLib.Variant("b", True)
+    if a.progress is not None:
+        hints["value"] = GLib.Variant("i", max(0, min(100, a.progress)))
+    if a.navigate:
+        view, _, section = a.navigate.partition(":")
+        hints["x-phone-navigate"] = GLib.Variant("s", json.dumps({"view": view, **({"section": section} if section else {})}))
+    if a.desktop_entry:
+        hints["desktop-entry"] = GLib.Variant("s", a.desktop_entry)
+    if a.reply is not None:
+        hints["x-kde-reply-placeholder-text"] = GLib.Variant("s", a.reply)
+
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    loop = GLib.MainLoop()
+    result = {"id": None, "code": 1}
+
+    def on_signal(_c, _s, _p, _i, name, params, *_):
+        nid = params.unpack()[0]
+        if nid != result["id"]:
+            return
+        if name == "ActionInvoked":
+            key = params.unpack()[1]
+            if key == "inline-reply":
+                return          # NotificationReplied carries the text
+            print("action:" + key)
+            result["code"] = 0
+            loop.quit()
+        elif name == "NotificationReplied":
+            print("reply:" + params.unpack()[1])
+            result["code"] = 0
+            loop.quit()
+        elif name == "NotificationClosed":
+            print("closed:" + str(params.unpack()[1]))
+            loop.quit()
+
+    if a.wait is not None:
+        bus.signal_subscribe("org.freedesktop.Notifications", "org.freedesktop.Notifications", None,
+                             "/org/freedesktop/Notifications", None, Gio.DBusSignalFlags.NONE, on_signal)
+    try:
+        r = bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify",
+                          GLib.Variant("(susssasa{sv}i)", (a.app, a.replace, a.icon, a.title, a.body, actions, hints, a.timeout)),
+                          GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 5000, None)
+    except GLib.Error as e:
+        die(f"could not send: {e.message}")
+    result["id"] = r.unpack()[0]
+    if a.wait is None:
+        print(result["id"])
+        return 0
+    if a.print_id:
+        print(result["id"], file=sys.stderr)
+    if a.wait > 0:
+        GLib.timeout_add_seconds(a.wait, lambda: (print("timeout"), loop.quit()) and False)
+    loop.run()
+    return result["code"]
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    if argv[0] in ("list", "dismiss", "close", "clear", "action", "reply", "dnd", "mute", "unmute", "read", "apps", "app", "snooze"):
+        manage(argv)
+        return 0
+    return send(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

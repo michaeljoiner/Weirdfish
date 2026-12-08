@@ -1,0 +1,122 @@
+From: dsi lane (2026-10-18)
+Subject: [PATCH] drm/msm/dsi: FIFO state bits are not errors; log every error source raw
+
+DRAFT (dsi lane, issue #197). On top of 0054 (in #128). Independent of 0001/0002.
+
+Every "dsi_err_worker: status=4" on #113-#128 printed fifo=11111210: bits 4 and 9
+(CMD_DMA_FIFO_WR_WATERMARK_REACH) and 12/16/20/24/28 (LP and HS lane FIFO EMPTY). No overflow or
+underflow bit, so the FIFO was healthy; dsi_fifo_status() flags any nonzero value, and the state
+bits are always set on an idle link, so "status=4" only says that the error interrupt fired for a
+reason the other checks did not decode (ACK, timeout and DLN0 PHY errors were zero, else the
+state would have bits 0x1/0x2 too).
+
+1. Treat only FIFO_STATUS bits other than EMPTY/FULL/watermark as FIFO errors (upstreamable).
+   Bit 4 is not named in dsi.xml, so it stays counted as an error until it is identified.
+2. Keep the raw ACK_ERR, TIMEOUT, DLN0_PHY_ERR, STATUS0 and CLK_STATUS values and print them on
+   the same line (diagnostic, drop once the source is known), so the next occurrence names the
+   interrupt's real source.
+
+Signed-off-by: (dsi lane draft, not for submission as is)
+---
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -93,6 +93,16 @@
+ #define DSI_ERR_STATE_INTERLEAVE_OP_CONTENTION	0x0010
+ #define DSI_ERR_STATE_PLL_UNLOCKED		0x0020
+ 
++/* FIFO_STATUS bits that report state, not errors */
++#define DSI_FIFO_STATUS_STATE_BITS \
++	(DSI_FIFO_STATUS_CMD_DMA_FIFO_RD_WATERMARK_REACH | \
++	 DSI_FIFO_STATUS_CMD_DMA_FIFO_WR_WATERMARK_REACH | \
++	 DSI_FIFO_STATUS_DLN0_LP_FIFO_EMPTY | DSI_FIFO_STATUS_DLN0_LP_FIFO_FULL | \
++	 DSI_FIFO_STATUS_DLN0_HS_FIFO_EMPTY | DSI_FIFO_STATUS_DLN0_HS_FIFO_FULL | \
++	 DSI_FIFO_STATUS_DLN1_HS_FIFO_EMPTY | DSI_FIFO_STATUS_DLN1_HS_FIFO_FULL | \
++	 DSI_FIFO_STATUS_DLN2_HS_FIFO_EMPTY | DSI_FIFO_STATUS_DLN2_HS_FIFO_FULL | \
++	 DSI_FIFO_STATUS_DLN3_HS_FIFO_EMPTY | DSI_FIFO_STATUS_DLN3_HS_FIFO_FULL)
++
+ #define DSI_CLK_CTRL_ENABLE_CLKS	\
+ 		(DSI_CLK_CTRL_AHBS_HCLK_ON | DSI_CLK_CTRL_AHBM_SCLK_ON | \
+ 		DSI_CLK_CTRL_PCLK_ON | DSI_CLK_CTRL_DSICLK_ON | \
+@@ -148,6 +158,7 @@
+ 
+ 	u32 err_work_state;
+ 	u32 err_fifo_status;
++	u32 err_regs[5];	/* ack, timeout, dln0 phy, status0, clk: raw, for the log */
+ 	struct work_struct err_work;
+ 	struct workqueue_struct *workqueue;
+ 
+@@ -1573,9 +1584,12 @@
+ 		container_of(work, struct msm_dsi_host, err_work);
+ 	u32 status = msm_host->err_work_state;
+ 
+-	pr_err_ratelimited("%s: status=%x fifo=%08x\n", __func__, status,
+-			   msm_host->err_fifo_status);
++	pr_err_ratelimited("%s: status=%x fifo=%08x ack=%08x timeout=%08x dln0=%08x status0=%08x clk=%08x\n",
++			   __func__, status, msm_host->err_fifo_status,
++			   msm_host->err_regs[0], msm_host->err_regs[1], msm_host->err_regs[2],
++			   msm_host->err_regs[3], msm_host->err_regs[4]);
+ 	msm_host->err_fifo_status = 0;
++	memset(msm_host->err_regs, 0, sizeof(msm_host->err_regs));
+ 	if (status & DSI_ERR_STATE_MDP_FIFO_UNDERFLOW)
+ 		dsi_sw_reset(msm_host);
+ 
+@@ -1591,6 +1605,7 @@
+ 	u32 status;
+ 
+ 	status = dsi_read(msm_host, REG_DSI_ACK_ERR_STATUS);
++	msm_host->err_regs[0] |= status;
+ 
+ 	if (status) {
+ 		dsi_write(msm_host, REG_DSI_ACK_ERR_STATUS, status);
+@@ -1605,6 +1620,7 @@
+ 	u32 status;
+ 
+ 	status = dsi_read(msm_host, REG_DSI_TIMEOUT_STATUS);
++	msm_host->err_regs[1] |= status;
+ 
+ 	if (status) {
+ 		dsi_write(msm_host, REG_DSI_TIMEOUT_STATUS, status);
+@@ -1617,6 +1633,7 @@
+ 	u32 status;
+ 
+ 	status = dsi_read(msm_host, REG_DSI_DLN0_PHY_ERR);
++	msm_host->err_regs[2] |= status;
+ 
+ 	if (status & (DSI_DLN0_PHY_ERR_DLN0_ERR_ESC |
+ 			DSI_DLN0_PHY_ERR_DLN0_ERR_SYNC_ESC |
+@@ -1633,11 +1650,16 @@
+ 	u32 status;
+ 
+ 	status = dsi_read(msm_host, REG_DSI_FIFO_STATUS);
++	msm_host->err_fifo_status |= status;
+ 
+-	/* fifo underflow, overflow */
+-	if (status) {
++	/*
++	 * The register also holds plain state: the lane FIFO EMPTY/FULL flags
++	 * and the command DMA watermarks are set on an idle, healthy link.
++	 * Only the remaining bits (overflow, underflow, and the bits dsi.xml
++	 * does not name) are errors.
++	 */
++	if (status & ~DSI_FIFO_STATUS_STATE_BITS) {
+ 		dsi_write(msm_host, REG_DSI_FIFO_STATUS, status);
+-		msm_host->err_fifo_status |= status;
+ 		msm_host->err_work_state |= DSI_ERR_STATE_FIFO;
+ 		if (status & DSI_FIFO_STATUS_CMD_MDP_FIFO_UNDERFLOW)
+ 			msm_host->err_work_state |=
+@@ -1650,6 +1672,7 @@
+ 	u32 status;
+ 
+ 	status = dsi_read(msm_host, REG_DSI_STATUS0);
++	msm_host->err_regs[3] |= status;
+ 
+ 	if (status & DSI_STATUS0_INTERLEAVE_OP_CONTENTION) {
+ 		dsi_write(msm_host, REG_DSI_STATUS0, status);
+@@ -1663,6 +1686,7 @@
+ 	u32 status;
+ 
+ 	status = dsi_read(msm_host, REG_DSI_CLK_STATUS);
++	msm_host->err_regs[4] |= status;
+ 
+ 	if (status & DSI_CLK_STATUS_PLL_UNLOCKED) {
+ 		dsi_write(msm_host, REG_DSI_CLK_STATUS, status);

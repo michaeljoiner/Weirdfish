@@ -1,0 +1,21 @@
+diff --git a/drivers/watchdog/gunyah_wdt.c b/drivers/watchdog/gunyah_wdt.c
+index 557a78306..9d4c38bda 100644
+--- a/drivers/watchdog/gunyah_wdt.c
++++ b/drivers/watchdog/gunyah_wdt.c
+@@ -195,7 +195,15 @@ static int gunyah_wdt_probe(struct platform_device *pdev)
+ 	wdd->min_timeout = 1; /* seconds */
+ 	wdd->timeout = wdd->max_timeout;
+ 
+-	gunyah_wdt_stop(wdd);
++	/*
++	 * OnePlus 10T bring-up: start the watchdog at probe and let the core
++	 * keep it alive until userspace opens it, so a kernel that wedges
++	 * before init gets reset by the hypervisor instead of hanging.
++	 */
++	if (gunyah_wdt_start(wdd) == 0)
++		set_bit(WDOG_HW_RUNNING, &wdd->status);
++	else
++		gunyah_wdt_stop(wdd);
+ 	platform_set_drvdata(pdev, wdd);
+ 	watchdog_set_restart_priority(wdd, 0);
+ 

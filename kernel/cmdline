@@ -1,0 +1,80 @@
+# vendor_boot command line; ABL adds androidboot.* as a bootconfig trailer.
+# The last console= becomes /dev/console. Keep it off ttyGS0: systemd blocks
+# writing status to ttyGS0 whenever the host is not reading it. tty3 is a
+# hidden VT, so the panel shows only the boot splash (docs/BOOT.md); the
+# kernel log still goes to the USB serial console at the quiet level
+# (pr_emerg and errors; `dmesg -n 7` raises it at runtime).
+console=ttyGS0,115200
+console=tty3
+bootconfig
+rdinit=/init
+quiet
+# no Tux, text consoles only on VT 2-6, no blinking cursor over the splash
+logo.nologo
+fbcon=vc:2-6
+vt.global_cursor_default=0
+# Default CMA area ("reserved" dma-heap) for camera buffers: libcamera's software ISP allocates
+# full-resolution frames there (about 31 MB each at 3280x2460). It was 45 MB in total with 2 MB
+# free. Movable pages still use CMA while the camera does not.
+cma=256M
+# Unused clocks and power domains (state on kernel #150, 2026-10-19): no keep flag is left. clk_ignore_unused went in
+# #115 (2026-10-18) and pd_ignore_unused in #114 (a no-op here: a genpd that is on stays on until its provider's
+# sync_state, and every domain that is on has a consumer). The named keep list (clk_keep_unused=, patches 0056/0058)
+# was retired by hygiene E2 #147, U1 #148 (0125 and 0126: the eUSB2 PHY owns gcc_eusb3_0_clkref_en) and G1 #149 (0127:
+# gpucc leaves the GMU's gfx3d clocks alone), and the two patches were dropped in #150 (#293). The kernel now sweeps
+# every unused clock itself. #118 showed what happens when the GMU's clocks are swept: HFI PREPARE_SLUMBER timeout.
+# A boot that dies after a clock change: put clk_ignore_unused back here first (docs/BOOT.md, port/logs/night/hygiene-clk-unused.txt).
+# No forced sync_state: when it ran (at 51 s) the GPU GMU later stopped
+# answering frequency votes (HFI GX_BW_PERF_VOTE timeouts, hangcheck).
+# Since #114 the kernel reaches sync_state itself (IPA loads at boot, the unusable crypto node is off,
+# a730_bw_mode defaults to 1); phone-ddr-release.timer is gone (#292).
+deferred_probe_timeout=30
+# #156 (stability, 2026-10-30): 30 s so the gap to the next boot tells a Linux panic (~36 s) from a secure-side hard reset (~16 s).
+panic=30
+softlockup_panic=1
+# hung_task_panic=1 is for dev images only: release images append hung_task_panic=0 (build-in-container.sh).
+hung_task_panic=1
+ovaltine.root=PARTLABEL=userdata
+systemd.firstboot=off
+# PCIe ASPM on (hwpower, 2026-10-17; was pcie_aspm=off since the Wi-Fi bring-up). qcom-pcie enables L1 and L1.1/L1.2 on the
+# Wi-Fi link; L0s is off by DT (aspm-no-l0s). Runtime kill switch without a reboot:
+# echo performance > /sys/module/pcie_aspm/parameters/policy   (or link/l1_aspm = 0 on 0000:01:00.0)
+# Kernel #112 (all of L1, L1.1, L1.2): 475 L1.2 entries, then 20 s after boot "Recovering Root Port due to
+# Link Down", root port reset -25, ath11k gone (no Wi-Fi). powersave = L1 only, no L1 substates (and no L0s).
+pcie_aspm.policy=powersave
+# kernel audit records flood dmesg and the journal
+audit=0
+# Adreno 730: ring preemption timed out and hung the GPU (GMU OOB timeout)
+msm.enable_preemption=1
+# #120 (hygiene build 2): preemption on for the test, 4 rings; patch 0057 adds the watchdog dump, a lost-IRQ
+# rescue and live knobs (msm.a7xx_preempt_*). 2 s watchdog so a stuck preemption is caught fast.
+msm.a7xx_preempt_timeout_ms=2000
+
+# Resets lane (2026-10-18, #412): keep up to 256 KB of the log in each ramoops panic record. (reboot=warm was tried in
+# #137 and dropped: XBL stalls on a warm boot until the reboot watchdog hard-resets the phone.)
+pstore.kmsg_bytes=262144
+
+# #233 (wakeusb, 2026-10-19): s2idle as the kernel's own default. A deep suspend (PSCI SYSTEM_SUSPEND through
+# Gunyah) hung once on battery (2026-10-17 08:49). systemd's sleep.conf already picks s2idle, but the kernel default
+# stayed deep (/sys/power/mem_sleep read "s2idle [deep]"), so rtcwake -m mem or a raw "mem" write would still enter deep.
+mem_sleep_default=s2idle
+
+# Batch A (#155, 2026-10-28), W1 (#434): Wi-Fi country. A user regulatory hint at boot; ath11k passes it to
+# the WCN6855 firmware (set current country) while the wiphy registers, which needs
+# CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS (ovaltine.config). Without it the firmware keeps its default rules,
+# every 5 GHz channel No-IR. regulatory.db and .p7s were already in the #154 initramfs (global domain 00 loads).
+cfg80211.ieee80211_regdom=US
+# #159: soundwire_bus/soundwire_qcom dyndbg=+p (Batch A, A1, one boot's capture) dropped. To capture again at run time:
+# echo "module soundwire_bus +p" > /proc/dynamic_debug/control (same for soundwire_qcom).
+
+# #156 (stability, 2026-10-30): Gunyah watchdog bark as a pseudo-NMI (patch 0138, CONFIG_ARM64_PSEUDO_NMI) so it reaches
+# CPUs spinning with IRQs masked. #154 (2026-11-09): kept ON for #185. Turning it off also turns off the perf hard-lockup
+# detector ("NMI watchdog: Enabled" needs it) and makes the bark a plain IRQ, so doing that in the same build as the
+# DPM watchdog would lose two detectors while adding one. It gets its own later stretch of days (finding #154 item 2:
+# it depends on the firmware keeping GIC priorities across CPU and cluster power-down): comment the line out then.
+irqchip.gicv3_pseudo_nmi=1
+
+# #119 probe B (#182, 2026-11-08): 8 MB kept out of the page allocator for drivers/misc/ovaltine-ramprobe.c, which counts
+# the bit flips a reset leaves in it (dmesg | grep ramprobe, /sys/kernel/debug/ovaltine_ramprobe). Drop this line to
+# disable the probe; nothing else uses the region.
+reserve_mem=8M:4096:crumbs

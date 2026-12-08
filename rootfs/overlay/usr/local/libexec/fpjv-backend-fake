@@ -1,0 +1,193 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""fpjv-backend-fake: a stand-in for fpjv-backend that speaks the same line protocol (docs/FINGERPRINT-BACKEND.md)
+with canned results and no sensor. It is a test tool: it never touches /dev/tee0, the sensor or persist.
+
+Templates are fake ids kept in FPJV_FAKE_DIR (default /var/lib/fp-jv-fake, never /var/lib/fp-jv) so a real
+backend's data and fpjvd's fingers.json are not mixed up with the fake's.
+
+Canned behaviour, changed by writing files in that directory while it runs (read on each touch):
+  enroll   one result per line, consumed one per `finger`. Default: pass, retry-scan, pass, pass, remove-and-retry,
+           pass, completed (5 stages). Words: pass, retry, remove, full, fail, error, done.
+  verify   one result per line, consumed one per `finger`. Default (empty): match. Words: match, match:ID,
+           nomatch, retry, remove, error.
+  open     "fail" in this file makes `open` answer ok:false; "fatal" makes the backend exit with a fatal error.
+Environment: FPJV_FAKE_DIR, FPJV_FAKE_OPEN_DELAY (s, default 0.4), FPJV_FAKE_CAPTURE_DELAY (s, default 0.25),
+FPJV_FAKE_STAGES (default 5), FPJV_FAKE_MAX (default 5).
+"""
+import json
+import os
+import sys
+import time
+
+DIR = os.environ.get("FPJV_FAKE_DIR", "/var/lib/fp-jv-fake")
+OPEN_DELAY = float(os.environ.get("FPJV_FAKE_OPEN_DELAY", "0.4"))
+CAPTURE_DELAY = float(os.environ.get("FPJV_FAKE_CAPTURE_DELAY", "0.25"))
+STAGES = int(os.environ.get("FPJV_FAKE_STAGES", "5"))
+MAX = int(os.environ.get("FPJV_FAKE_MAX", "5"))
+DEFAULT_ENROLL = ["pass", "retry", "pass", "pass", "remove", "pass", "done"]
+ENROLL_WORDS = {"retry": "enroll-retry-scan", "remove": "enroll-remove-and-retry", "full": "enroll-data-full",
+                "fail": "enroll-failed", "error": "enroll-unknown-error"}
+VERIFY_WORDS = {"nomatch": "verify-no-match", "retry": "verify-retry-scan", "remove": "verify-remove-and-retry",
+                "error": "verify-unknown-error"}
+
+
+def out(o):
+    print(json.dumps(o), flush=True)
+
+
+def log(*a):
+    print("fpjv-backend-fake:", *a, file=sys.stderr, flush=True)
+
+
+def pop_line(name, default=None):
+    """Take the first line of DIR/name (and rewrite the rest); `default` when there is none."""
+    p = os.path.join(DIR, name)
+    try:
+        lines = [l.strip() for l in open(p).read().splitlines() if l.strip()]
+    except OSError:
+        lines = []
+    if not lines:
+        return default
+    first, rest = lines[0], lines[1:]
+    with open(p, "w") as f:
+        f.write("".join(l + "\n" for l in rest))
+    return first
+
+
+def peek(name):
+    try:
+        return open(os.path.join(DIR, name)).read().strip()
+    except OSError:
+        return ""
+
+
+class Fake:
+    def __init__(self):
+        self.group = None
+        self.op = None            # "enroll" | "verify"
+        self.waiting = False
+        self.stage = 0
+        self.enroll_seq = list(DEFAULT_ENROLL)
+        os.makedirs(DIR, mode=0o700, exist_ok=True)
+
+    def db(self):
+        try:
+            return json.load(open(os.path.join(DIR, "templates.json")))
+        except (OSError, ValueError):
+            return {"next": 1, "groups": {}}
+
+    def save(self, d):
+        p = os.path.join(DIR, "templates.json")
+        with open(p + ".tmp", "w") as f:
+            json.dump(d, f)
+        os.replace(p + ".tmp", p)
+
+    def ids(self):
+        return list(self.db()["groups"].get(str(self.group), []))
+
+    def need(self):
+        self.waiting = True
+        out({"ev": "need-finger"})
+
+    def handle(self, line):
+        cmd, _, arg = line.strip().partition(" ")
+        if cmd == "open":
+            time.sleep(OPEN_DELAY)
+            mode = peek("open")
+            if mode == "fatal":
+                out({"ev": "error", "error": "fake fatal error", "fatal": True})
+                sys.exit(1)
+            if mode == "fail":
+                out({"ev": "ready", "ok": False, "error": "fake: the sensor did not power up"})
+                return
+            self.group = int(arg)
+            out({"ev": "ready", "ok": True, "stages": STAGES, "max": MAX})
+        elif cmd == "close":
+            log("close")
+            sys.exit(0)
+        elif self.group is None:
+            out({"ev": "error", "error": "not open", "fatal": False})
+        elif cmd == "list":
+            out({"ev": "list", "ids": self.ids()})
+        elif cmd == "enroll":
+            self.op, self.stage, self.enroll_seq = "enroll", 0, list(DEFAULT_ENROLL)
+            self.need()
+        elif cmd == "verify":
+            self.op = "verify"
+            self.need()
+        elif cmd == "finger":
+            if not self.waiting:
+                log("finger with nothing waiting, ignored")
+                return
+            self.waiting = False
+            time.sleep(CAPTURE_DELAY)
+            (self.touch_enroll if self.op == "enroll" else self.touch_verify)()
+        elif cmd == "cancel":
+            self.op, self.waiting = None, False
+            out({"ev": "cancelled"})
+        elif cmd == "remove":
+            d = self.db()
+            g = d["groups"].get(str(self.group), [])
+            ok = int(arg) in g
+            if ok:
+                g.remove(int(arg))
+                self.save(d)
+            out({"ev": "removed", "id": int(arg), "ok": ok})
+        elif cmd == "close":
+            log("close")
+            sys.exit(0)
+        else:
+            out({"ev": "error", "error": "unknown command", "fatal": False})
+
+    def touch_enroll(self):
+        word = pop_line("enroll", None)
+        if word is None:
+            word = self.enroll_seq.pop(0) if self.enroll_seq else "done"
+        if word == "pass":
+            self.stage += 1
+            if self.stage >= STAGES:
+                word = "done"
+        if word == "pass":
+            out({"ev": "enroll", "result": "enroll-stage-passed", "stage": self.stage, "of": STAGES})
+            return self.need()
+        if word == "done":
+            d = self.db()
+            new = d["next"]
+            d["next"] = new + 1
+            d["groups"].setdefault(str(self.group), []).append(new)
+            self.save(d)
+            self.op = None
+            return out({"ev": "enroll", "result": "enroll-completed", "stage": STAGES, "of": STAGES, "id": new})
+        result = ENROLL_WORDS.get(word, "enroll-unknown-error")
+        out({"ev": "enroll", "result": result, "stage": self.stage, "of": STAGES})
+        if word in ("retry", "remove"):
+            return self.need()
+        self.op = None
+
+    def touch_verify(self):
+        word = pop_line("verify", "match")
+        ids = self.ids()
+        if word.startswith("match"):
+            want = int(word.split(":")[1]) if ":" in word else (ids[0] if ids else None)
+            if want in ids:
+                self.op = None
+                return out({"ev": "verify", "result": "verify-match", "id": want})
+            word = "nomatch"
+        result = VERIFY_WORDS.get(word, "verify-unknown-error")
+        out({"ev": "verify", "result": result})
+        if word in ("retry", "remove"):
+            return self.need()
+        self.op = None
+
+
+def main():
+    f = Fake()
+    log("started (no sensor)")
+    for line in sys.stdin:
+        f.handle(line)
+    log("EOF, closing")
+
+
+if __name__ == "__main__":
+    main()

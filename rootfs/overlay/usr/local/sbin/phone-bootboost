@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# phone-bootboost [SECONDS]: every CPU cluster at its top clock for the first SECONDS (default 30) of userspace, then
+# exactly the floors from before (2026-11-01, kernel lane, boot time). Early boot is single-threaded work (unit loading,
+# the user manager, Hyprland's start) that schedutil runs on cores that are still at a low clock. A floor is only put
+# back if it still holds what this script wrote (phone-boostd or a thermal policy may have changed it since), or reads as
+# a lower scaling_max_freq: Battery saver or thermald capped the max, the kernel shows min clamped to it and keeps our
+# request, which would otherwise hold the top clock as the floor for the rest of the boot (#142).
+# Started by phone-bootboost.service before sysinit.target. Rollback: systemctl disable phone-bootboost.
+S=${1:-30}
+C=/sys/devices/system/cpu/cpufreq
+saved=
+for p in $C/policy*; do
+  old=$(cat $p/scaling_min_freq) || continue
+  top=$(cat $p/scaling_max_freq) || continue
+  echo "$top" > $p/scaling_min_freq 2>/dev/null && saved="$saved $p:$old:$top"
+done
+sleep "$S"
+for s in $saved; do
+  p=${s%%:*}; r=${s#*:}; old=${r%%:*}; top=${r#*:}
+  cur=$(cat $p/scaling_min_freq); mx=$(cat $p/scaling_max_freq)
+  if [ "$cur" = "$top" ] || { [ "$cur" = "$mx" ] && [ "$cur" -lt "$top" ]; }; then echo "$old" > $p/scaling_min_freq; fi
+done

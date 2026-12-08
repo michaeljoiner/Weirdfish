@@ -1,0 +1,37 @@
+From: isp lane <isp@ovaltine.local>
+Subject: [PATCH 7] media: qcom: camss: vfe: skip lines without a source in the clock rate
+
+vfe_set_clock_rates() looks up the bits per pixel of every line's sink
+format, also for lines that are not linked to a source and so have no
+pixel clock. Since the Titan 680 PIX line has its own format list (Bayer
+in), its default sink format (UYVY8_1X16) is not in that list and every
+stream start on another line warns "Unknown format" with a backtrace.
+A line without a pixel clock contributes nothing to the rate: skip it.
+
+---
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -1049,6 +1049,10 @@
+ 			for (j = VFE_LINE_RDI0; j < vfe->res->line_num; j++) {
+ 				u32 tmp;
+ 				u8 bpp;
++
++				/* a line without a source has no rate (and maybe no valid format) */
++				if (!pixel_clock[j])
++					continue;
+ 
+ 				if (j == VFE_LINE_PIX &&
+ 				    vfe->camss->res->version != CAMSS_8450) {
+@@ -1131,6 +1135,10 @@
+ 			for (j = VFE_LINE_RDI0; j < vfe->res->line_num; j++) {
+ 				u32 tmp;
+ 				u8 bpp;
++
++				/* a line without a source has no rate (and maybe no valid format) */
++				if (!pixel_clock[j])
++					continue;
+ 
+ 				if (j == VFE_LINE_PIX &&
+ 				    vfe->camss->res->version != CAMSS_8450) {
+-- 
+2.47.0

@@ -1,0 +1,20 @@
+[Unit]
+Description=Phone lock screen passcode: put /etc/shadow and the pin-set flag in line with its state
+# Docs: ~/phone/docs/SECURITY.md
+# The passcode's state lives in /home/.phone-lock (outside the boot rollback and @home snapshots). A rolled back @
+# brings an old /etc/shadow and /var/lib/phone-lock: this restores both before the session reads pin-set and before
+# anything runs PAM's phone-lock. A failure leaves the files as they are (never weaker than the rolled back root).
+DefaultDependencies=no
+RequiresMountsFor=/home /var/lib
+After=local-fs.target home.mount
+Before=greetd.service display-manager.service phone-pin.socket sshd.service phone-factory-reset.service
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/phone-pin sync
+TimeoutStartSec=60
+StandardOutput=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,275 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 19:00:00 -0700
+Subject: [PATCH] media: i2c: ak7375: VIO before VDD, power cycle a silent lens, power only on demand
+
+Three changes for the OnePlus 10T's AK7377 (patches 0049, 0061):
+
+1. Power-up order. regulator_bulk_enable() turns VDD and VIO on in
+   parallel. The stock settings for this module power VIO, then VAF, then
+   wait 10 ms, write control 0x02 = 0x00, wait 1.1 ms, write it again and
+   wait 1 ms. Enable the supplies one by one in that order, disable them in
+   reverse, and use the stock 10 ms and 1.1 ms for the AK7377 (0061's 20 ms
+   did not help). One control write is kept: a second one adds nothing once
+   the first is acknowledged.
+
+2. Recovery. When the AK7377 misses the first write after a power-up it
+   NACKs every later write until the next power cycle: 0061's five retries
+   on the same power-up never helped (kernel #129: 3 of 100 lens opens
+   0.3 s apart and 3 of 20 opens 2 s apart failed; #130: 4 failures in the
+   first 15 s of a boot). Replace them with one full power cycle (rails off
+   20 ms, on again) and say so in the log.
+
+3. Power on demand. The lens was powered from subdev open to close.
+   libcamera clients keep every camera subdev open while they run, so with
+   WirePlumber's libcamera monitor the lens and its two rails (l7i 2.8 V,
+   l2c 1.8 V) stayed on from boot. Drop the open/close hooks: something
+   that needs the lens takes a runtime PM reference (the IMX766 driver does,
+   while the sensor is powered, next patch). A focus value set while the
+   lens is off is stored and applied by resume, which reads it under the
+   control lock now.
+
+System sleep now goes through pm_runtime_force_suspend/resume: the old
+SET_SYSTEM_SLEEP_PM_OPS resume powered the lens on after every system
+resume even when it had been runtime suspended.
+---
+--- a/drivers/media/i2c/ak7375.c
++++ b/drivers/media/i2c/ak7375.c
+@@ -36,6 +36,8 @@
+ 	 * I2C messages.
+ 	 */
+ 	u16 power_delay_us;
++	/* Wait after the control register write that starts the chip */
++	u16 cont_delay_us;
+ };
+ 
+ static const struct ak73xx_chipdef ak7345_cdef = {
+@@ -82,12 +84,19 @@
+ 	.focus_steps	= 1,
+ 	.ctrl_steps	= 64,
+ 	.ctrl_delay_us	= 1000,
+-	.power_delay_us	= 20000,
++	.power_delay_us	= 10000,	/* stock: VAF on, 10 ms */
++	.cont_delay_us	= 1100,		/* stock: control 0x02 = 0x00, 1.1 ms */
+ };
+ 
++/*
++ * Power-up order: the I/O supply first, then the actuator supply, one after
++ * the other (regulator_bulk_enable() enables them in parallel); power-down in
++ * the reverse order. The OnePlus 10T's stock settings for its AK7377 list VIO,
++ * then VAF and 10 ms.
++ */
+ static const char * const ak7375_supply_names[] = {
+-	"vdd",
+ 	"vio",
++	"vdd",
+ };
+ 
+ /* ak7375 device structure */
+@@ -134,37 +143,65 @@
+ 	return 0;
+ }
+ 
+-static int ak7375_set_ctrl(struct v4l2_ctrl *ctrl)
++static int ak7375_power_on(struct ak7375_device *ak7375_dev)
+ {
+-	struct ak7375_device *dev_vcm = to_ak7375_vcm(ctrl);
+-	const struct ak73xx_chipdef *cdef = dev_vcm->cdef;
++	unsigned int i;
++	int ret;
+ 
+-	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
+-		return ak7375_i2c_write(dev_vcm, cdef->reg_position,
+-					ctrl->val << cdef->shift_pos, 2);
++	for (i = 0; i < ARRAY_SIZE(ak7375_dev->supplies); i++) {
++		ret = regulator_enable(ak7375_dev->supplies[i].consumer);
++		if (ret)
++			goto err_disable;
++	}
+ 
+-	return -EINVAL;
+-}
++	return 0;
+ 
+-static const struct v4l2_ctrl_ops ak7375_vcm_ctrl_ops = {
+-	.s_ctrl = ak7375_set_ctrl,
+-};
++err_disable:
++	while (i--)
++		regulator_disable(ak7375_dev->supplies[i].consumer);
+ 
+-static int ak7375_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
++	return ret;
++}
++
++static void ak7375_power_off(struct ak7375_device *ak7375_dev)
+ {
+-	return pm_runtime_resume_and_get(sd->dev);
++	unsigned int i = ARRAY_SIZE(ak7375_dev->supplies);
++
++	while (i--)
++		regulator_disable(ak7375_dev->supplies[i].consumer);
+ }
+ 
+-static int ak7375_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
++/*
++ * The lens is powered only while something holds a runtime PM reference on
++ * it (on the OnePlus 10T: its sensor, while the sensor is powered), not while
++ * its subdev is open: libcamera clients such as WirePlumber keep every camera
++ * subdev open for as long as they run. While the lens is off a new position is
++ * only stored; resume moves the lens to it.
++ */
++static int ak7375_set_ctrl(struct v4l2_ctrl *ctrl)
+ {
+-	pm_runtime_put(sd->dev);
++	struct ak7375_device *dev_vcm = to_ak7375_vcm(ctrl);
++	const struct ak73xx_chipdef *cdef = dev_vcm->cdef;
++	struct device *dev = dev_vcm->sd.dev;
++	int ret;
+ 
+-	return 0;
++	if (ctrl->id != V4L2_CID_FOCUS_ABSOLUTE)
++		return -EINVAL;
++
++	if (pm_runtime_get_if_active(dev) <= 0)
++		return 0;
++
++	ret = 0;
++	if (dev_vcm->active)
++		ret = ak7375_i2c_write(dev_vcm, cdef->reg_position,
++				       ctrl->val << cdef->shift_pos, 2);
++	pm_runtime_put(dev);
++
++	return ret;
+ }
+ 
+-static const struct v4l2_subdev_internal_ops ak7375_int_ops = {
+-	.open = ak7375_open,
+-	.close = ak7375_close,
++static const struct v4l2_ctrl_ops ak7375_vcm_ctrl_ops = {
++	.s_ctrl = ak7375_set_ctrl,
+ };
+ 
+ static const struct v4l2_subdev_ops ak7375_ops = { };
+@@ -221,7 +258,6 @@
+ 
+ 	v4l2_i2c_subdev_init(&ak7375_dev->sd, client, &ak7375_ops);
+ 	ak7375_dev->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+-	ak7375_dev->sd.internal_ops = &ak7375_int_ops;
+ 	ak7375_dev->sd.entity.function = MEDIA_ENT_F_LENS;
+ 
+ 	ret = ak7375_init_controls(ak7375_dev);
+@@ -274,7 +310,7 @@
+ 	if (!ak7375_dev->active)
+ 		return 0;
+ 
+-	for (val = ak7375_dev->focus->val & ~(cdef->ctrl_steps - 1);
++	for (val = v4l2_ctrl_g_ctrl(ak7375_dev->focus) & ~(cdef->ctrl_steps - 1);
+ 	     val >= 0; val -= cdef->ctrl_steps) {
+ 		ret = ak7375_i2c_write(ak7375_dev, cdef->reg_position,
+ 				       val << cdef->shift_pos, 2);
+@@ -291,10 +327,7 @@
+ 			dev_err(dev, "%s I2C failure: %d\n", __func__, ret);
+ 	}
+ 
+-	ret = regulator_bulk_disable(ARRAY_SIZE(ak7375_supply_names),
+-				     ak7375_dev->supplies);
+-	if (ret)
+-		return ret;
++	ak7375_power_off(ak7375_dev);
+ 
+ 	ak7375_dev->active = false;
+ 
+@@ -312,43 +345,48 @@
+ 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+ 	struct ak7375_device *ak7375_dev = sd_to_ak7375_vcm(sd);
+ 	const struct ak73xx_chipdef *cdef = ak7375_dev->cdef;
+-	int ret, val, i;
++	int ret = 0, val, target, try;
+ 
+ 	if (ak7375_dev->active)
+ 		return 0;
+ 
+-	ret = regulator_bulk_enable(ARRAY_SIZE(ak7375_supply_names),
+-				    ak7375_dev->supplies);
+-	if (ret)
+-		return ret;
+-
+-	/* Wait for vcm to become ready */
+-	usleep_range(cdef->power_delay_us, cdef->power_delay_us + 500);
+-
+ 	/*
+-	 * On the OnePlus 10T the first write after power-up is sometimes not
+-	 * acknowledged (-ENXIO, kernel #113 to #115) while the same open from
+-	 * a script, and every later write, works: the supply ramp or the
+-	 * chip's start-up is not always done after power_delay_us. Retry a few
+-	 * times, and undo the power-up when it never answers (the rails would
+-	 * stay on, because a failed resume does not run suspend).
++	 * On the OnePlus 10T the AK7377 sometimes does not acknowledge its
++	 * address after a power-up (-ENXIO on every write until the next power
++	 * cycle; retries on the same power-up do not help, kernels #113 to
++	 * #130). Power it off and on once more before giving up; a failed
++	 * resume is not followed by a suspend, so it leaves the rails off.
+ 	 */
+-	for (i = 0; i < 5; i++) {
++	for (try = 0; try < 2; try++) {
++		if (try) {
++			dev_warn(dev, "no answer after power-up (%d), power cycling\n",
++				 ret);
++			ak7375_power_off(ak7375_dev);
++			fsleep(20 * USEC_PER_MSEC);
++		}
++
++		ret = ak7375_power_on(ak7375_dev);
++		if (ret)
++			return ret;
++
++		/* Wait for vcm to become ready */
++		usleep_range(cdef->power_delay_us, cdef->power_delay_us + 500);
++
+ 		ret = ak7375_i2c_write(ak7375_dev, cdef->reg_cont,
+ 				       cdef->mode_active, 1);
+ 		if (!ret)
+ 			break;
+-		usleep_range(5000, 6000);
+ 	}
+ 	if (ret) {
+ 		dev_err(dev, "%s I2C failure: %d\n", __func__, ret);
+-		regulator_bulk_disable(ARRAY_SIZE(ak7375_supply_names),
+-				       ak7375_dev->supplies);
++		ak7375_power_off(ak7375_dev);
+ 		return ret;
+ 	}
++	if (cdef->cont_delay_us)
++		fsleep(cdef->cont_delay_us);
+ 
+-	for (val = ak7375_dev->focus->val % cdef->ctrl_steps;
+-	     val <= ak7375_dev->focus->val;
++	target = v4l2_ctrl_g_ctrl(ak7375_dev->focus);
++	for (val = target % cdef->ctrl_steps; val <= target;
+ 	     val += cdef->ctrl_steps) {
+ 		ret = ak7375_i2c_write(ak7375_dev, cdef->reg_position,
+ 				       val << cdef->shift_pos, 2);
+@@ -371,15 +409,18 @@
+ };
+ MODULE_DEVICE_TABLE(of, ak7375_of_table);
+ 
+-static const struct dev_pm_ops ak7375_pm_ops = {
+-	SET_SYSTEM_SLEEP_PM_OPS(ak7375_vcm_suspend, ak7375_vcm_resume)
+-	SET_RUNTIME_PM_OPS(ak7375_vcm_suspend, ak7375_vcm_resume, NULL)
+-};
++/*
++ * System sleep goes through runtime PM, so a lens that was off before a
++ * suspend stays off after the resume (the old SET_SYSTEM_SLEEP_PM_OPS resume
++ * powered it on whatever its runtime state).
++ */
++static DEFINE_RUNTIME_DEV_PM_OPS(ak7375_pm_ops, ak7375_vcm_suspend,
++				 ak7375_vcm_resume, NULL);
+ 
+ static struct i2c_driver ak7375_i2c_driver = {
+ 	.driver = {
+ 		.name = "ak7375",
+-		.pm = &ak7375_pm_ops,
++		.pm = pm_ptr(&ak7375_pm_ops),
+ 		.of_match_table = ak7375_of_table,
+ 	},
+ 	.probe = ak7375_probe,

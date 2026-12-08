@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Phone</title>
+<link rel="stylesheet" href="/theme/fonts.css">
+<link rel="stylesheet" href="/theme/theme.css">
+<link rel="stylesheet" href="/theme/app-kit.css">
+<link rel="stylesheet" href="style.css">
+</head><body>
+<div class="pk-app pk-has-tabs">
+<header class="pk-header" id="hdr">
+  <div class="pk-nav"><span class="pk-ib" aria-hidden="true"></span><span class="pk-nav-title" id="navtitle"></span><div id="head-acts"></div></div>
+  <h1 class="pk-title" id="title">Keypad</h1>
+</header>
+<div id="note" class="note" hidden></div>
+<main id="main">
+  <section id="tab-favorites" class="tab pk-scroll" hidden>
+    <div id="favs" class="pk-group" hidden></div>
+    <div id="nofavs" class="pk-empty" hidden><svg class="pk-i" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/></svg><b>No favorites</b>Tap + to pick a contact, or open a contact and tap Favorite.</div>
+  </section>
+  <section id="tab-recents" class="tab pk-scroll" hidden>
+    <div class="pk-seg" id="seg"><button data-f="all" class="pk-on">All</button><button data-f="missed">Missed</button></div>
+    <div id="recents" class="pk-group" hidden></div>
+    <div id="norecents" class="pk-empty" hidden><svg class="pk-i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg><b id="norecents-t">No calls yet</b><span id="norecents-d">Calls you make and get show up here.</span></div>
+  </section>
+  <section id="tab-contacts" class="tab pk-scroll" hidden>
+    <div id="clist">
+      <div class="pk-search" id="searchbox"><input id="search" type="search" placeholder="Search name, number or email" autocomplete="off"></div>
+      <div id="contacts"></div>
+      <div id="ccount" class="ccount"></div>
+      <div id="nocontacts" class="pk-empty" hidden>
+        <svg class="pk-i" viewBox="0 0 24 24"><circle cx="12" cy="8.5" r="3.5"/><path d="M5 20c.8-3.6 3.6-5.5 7-5.5s6.2 1.9 7 5.5"/></svg>
+        <b>No contacts</b>Add one, or import a vCard file from Downloads.
+        <div><button class="pk-btn pk-primary" id="empty-add">Add a contact</button></div>
+        <div><button class="pk-btn" id="empty-import">Import a vCard file</button></div>
+      </div>
+    </div>
+    <div id="index" aria-hidden="true"></div>
+    <div id="bubble" hidden></div>
+  </section>
+  <section id="tab-keypad" class="tab pk-scroll" hidden>
+    <div id="t9" class="t9"></div>
+    <div id="dialed" class="dialed"></div>
+    <div id="dialed-name" class="dialed-name"></div>
+    <div id="pad" class="pad"></div>
+    <div class="pad-row">
+      <button class="pad-side addc" id="addc" aria-label="Add to contacts" hidden>+ Contact</button><span class="pad-side" id="padgap"></span>
+      <button id="dial" class="round go" aria-label="Call"><svg class="pk-i" viewBox="0 0 24 24"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 005 5L15 13l5 2v4a2 2 0 01-2 2A16 16 0 013 6a2 2 0 012-2"/></svg></button>
+      <button id="back" class="pad-side del" aria-label="Delete">&#9003;</button>
+    </div>
+    <div id="via" class="via"></div>
+  </section>
+  <section id="tab-voicemail" class="tab pk-scroll" hidden>
+    <div class="pk-empty">
+      <svg class="pk-i" viewBox="0 0 24 24"><circle cx="6.5" cy="12" r="3.5"/><circle cx="17.5" cy="12" r="3.5"/><path d="M6.5 15.5h11"/></svg>
+      <b>Voicemail</b><span id="vm-text">For your carrier's voicemail, call your voicemail number.</span>
+    </div>
+  </section>
+</main>
+</div>
+<nav id="tabs" class="pk-tabbar">
+  <button data-tab="favorites"><svg class="pk-i" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/></svg>Favorites</button>
+  <button data-tab="recents"><svg class="pk-i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>Recents<i id="badge" class="pk-badge" hidden></i></button>
+  <button data-tab="contacts"><svg class="pk-i" viewBox="0 0 24 24"><circle cx="12" cy="8.5" r="3.5"/><path d="M5 20c.8-3.6 3.6-5.5 7-5.5s6.2 1.9 7 5.5"/></svg>Contacts</button>
+  <button data-tab="keypad"><svg class="pk-i" viewBox="0 0 24 24"><circle cx="6" cy="5" r="1.3"/><circle cx="12" cy="5" r="1.3"/><circle cx="18" cy="5" r="1.3"/><circle cx="6" cy="11" r="1.3"/><circle cx="12" cy="11" r="1.3"/><circle cx="18" cy="11" r="1.3"/><circle cx="6" cy="17" r="1.3"/><circle cx="12" cy="17" r="1.3"/><circle cx="18" cy="17" r="1.3"/><circle cx="12" cy="22" r=".6"/></svg>Keypad</button>
+  <button data-tab="voicemail"><svg class="pk-i" viewBox="0 0 24 24"><circle cx="6.5" cy="12" r="3.5"/><circle cx="17.5" cy="12" r="3.5"/><path d="M6.5 15.5h11"/></svg>Voicemail</button>
+</nav>
+
+<div id="card" class="page" aria-hidden="true"></div>
+<div id="edit" class="page" aria-hidden="true"></div>
+<div id="pick" class="page" aria-hidden="true"></div>
+
+<div id="call" aria-hidden="true">
+  <div class="c-top">
+    <div class="c-prov" id="c-prov"></div>
+    <div class="c-name" id="c-name"></div>
+    <div class="c-num" id="c-num"></div>
+    <div class="c-status" id="c-status"></div>
+  </div>
+  <div class="c-dtmf" id="c-dtmf" hidden>
+    <div class="c-typed" id="c-typed"></div>
+    <div class="pad small" id="c-pad"></div>
+  </div>
+  <div class="c-grid" id="c-grid">
+    <button id="c-mute" class="c-btn"><i></i><span>Mute</span></button>
+    <button id="c-keys" class="c-btn"><i></i><span>Keypad</span></button>
+    <button id="c-spk" class="c-btn"><i></i><span>Speaker</span></button>
+    <button id="c-hold" class="c-btn"><i></i><span>Hold</span></button>
+  </div>
+  <div class="c-end-row" id="c-active-row">
+    <button id="c-end" class="round stop" aria-label="End call">End</button>
+  </div>
+  <div class="c-ring-row" id="c-ring-row">
+    <div><button id="c-decline" class="round stop" aria-label="Decline">Decline</button></div>
+    <div><button id="c-answer" class="round go" aria-label="Answer">Answer</button></div>
+  </div>
+  <div class="c-hint" id="c-hint"></div>
+</div>
+<script src="/theme/app-kit.js"></script>
+<script src="app.js"></script>
+</body></html>

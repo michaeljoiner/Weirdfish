@@ -1,0 +1,16 @@
+/* Calculator (ui lane, board #57): black like iOS's in every theme (a full-bleed surface, as the camera), the accent
+   orange for operators. Keys are 44 px or more at both display sizes. */
+html, body, html.pk, .pk body { background: #000; }     /* .pk body (the kit, 0,1,1) would paint the theme's paper under white digits */
+.calc { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: flex-end; padding: 0 16px 20px; box-sizing: border-box; color: #fff; }
+.disp { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; align-items: flex-end; padding: 0 8px 14px; min-height: 0; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+.expr { font-size: 20px; color: #8e8e93; min-height: 26px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; font-variant-numeric: tabular-nums; }
+.out { font-size: 84px; font-weight: 300; line-height: 1.05; white-space: nowrap; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; transform-origin: right bottom; }
+.keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+.keys button { aspect-ratio: 1; min-height: 44px; border-radius: 999px; border: 0; background: #333336; color: #fff; font: inherit; font-size: 34px; font-weight: 400;
+  display: grid; place-items: center; touch-action: manipulation; transition: filter 120ms; }
+.keys button:active { filter: brightness(1.45); }
+.keys .fn { background: #a5a5aa; color: #000; font-size: 28px; font-weight: 500; }
+.keys .op { background: #f46a00; font-size: 38px; }     /* white on #f46a00: 3.04:1 (large text, 3:1); iOS's #ff9f0a gave 2.06 */
+.keys .op.on { background: #fff; color: #f46a00; }
+.keys .zero { grid-column: span 2; aspect-ratio: auto; justify-items: start; padding-left: 30px; }
+@media (min-aspect-ratio: 1/1) { .keys button { aspect-ratio: auto; height: 52px; font-size: 24px; } .out { font-size: 56px; } }

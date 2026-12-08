@@ -1,0 +1,356 @@
+From 82063859bc531d062e299b6aa7991bdf7b4c689c Mon Sep 17 00:00:00 2001
+From: camtune <noreply@anthropic.com>
+Date: Fri, 16 Oct 2026 08:14:32 -0700
+Subject: [PATCH] software_isp: Add lens shading correction to the CPU debayer
+ and simple IPA
+
+Add a LensShading algorithm to the simple IPA that loads a 17x13 grid of
+per-channel gains from the tuning file, and apply it in the CPU debayer as
+a multiply on the output after gamma (exact for luminance shading with a
+power gamma; colour shading is approximated since the CCM mixes channels).
+The EGL debayer ignores it.
+---
+ .../internal/software_isp/debayer_params.h    | 14 +++
+ src/ipa/simple/algorithms/lsc.cpp             | 81 +++++++++++++++++
+ src/ipa/simple/algorithms/lsc.h               | 39 ++++++++
+ src/ipa/simple/algorithms/meson.build         |  1 +
+ src/libcamera/software_isp/debayer_cpu.cpp    | 90 +++++++++++++++++++
+ src/libcamera/software_isp/debayer_cpu.h      |  7 ++
+ 6 files changed, 232 insertions(+)
+ create mode 100644 src/ipa/simple/algorithms/lsc.cpp
+ create mode 100644 src/ipa/simple/algorithms/lsc.h
+
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index 6772b43..dfae22e 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -10,6 +10,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <stdint.h>
+ 
+ #include "libcamera/internal/matrix.h"
+@@ -25,6 +26,19 @@ struct DebayerParams {
+ 	float gamma = 1.0;
+ 	float contrastExp = 1.0;
+ 	RGB<float> gains = RGB<float>({ 1.0, 1.0, 1.0 });
++
++	/*
++	 * Lens shading: gains on a kLscGridWidth x kLscGridHeight grid of nodes
++	 * spread evenly over the full input frame, row-major from the top left,
++	 * in the linear domain. Applied to the output after gamma.
++	 */
++	static constexpr unsigned int kLscGridWidth = 17;
++	static constexpr unsigned int kLscGridHeight = 13;
++	static constexpr unsigned int kLscGridSize = kLscGridWidth * kLscGridHeight;
++	bool lscEnabled = false;
++	std::array<float, kLscGridSize> lscR{};
++	std::array<float, kLscGridSize> lscG{};
++	std::array<float, kLscGridSize> lscB{};
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/lsc.cpp b/src/ipa/simple/algorithms/lsc.cpp
+new file mode 100644
+index 0000000..8f2873e
+--- /dev/null
++++ b/src/ipa/simple/algorithms/lsc.cpp
+@@ -0,0 +1,81 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Lens shading correction for the software ISP
++ *
++ * Tuning data:
++ *   - LensShading:
++ *       grid: [ 17, 13 ]      # nodes, fixed for now
++ *       strength: 1.0         # 0 = off, 1 = full table
++ *       r: [ 221 gains ]      # row-major from the top left, >= 1.0
++ *       g: [ 221 gains ]
++ *       b: [ 221 gains ]
++ */
++
++#include "lsc.h"
++
++#include <algorithm>
++#include <errno.h>
++#include <vector>
++
++#include <libcamera/base/log.h>
++
++namespace libcamera {
++
++namespace ipa::soft::algorithms {
++
++LOG_DEFINE_CATEGORY(IPASoftLsc)
++
++int LensShading::init([[maybe_unused]] IPAContext &context,
++		      const ValueNode &tuningData)
++{
++	std::vector<unsigned int> grid =
++		tuningData["grid"].get<std::vector<unsigned int>>().value_or(
++			std::vector<unsigned int>{});
++	if (grid.size() != 2 ||
++	    grid[0] != DebayerParams::kLscGridWidth ||
++	    grid[1] != DebayerParams::kLscGridHeight) {
++		LOG(IPASoftLsc, Error)
++			<< "grid must be [ " << DebayerParams::kLscGridWidth
++			<< ", " << DebayerParams::kLscGridHeight << " ]";
++		return -EINVAL;
++	}
++
++	const float strength = tuningData["strength"].get<float>(1.0f);
++
++	Table *tables[] = { &r_, &g_, &b_ };
++	const char *names[] = { "r", "g", "b" };
++	for (unsigned int c = 0; c < 3; c++) {
++		std::vector<float> v =
++			tuningData[names[c]].get<std::vector<float>>().value_or(
++				std::vector<float>{});
++		if (v.size() != DebayerParams::kLscGridSize) {
++			LOG(IPASoftLsc, Error)
++				<< "'" << names[c] << "' needs "
++				<< DebayerParams::kLscGridSize << " values, got "
++				<< v.size();
++			return -EINVAL;
++		}
++		for (unsigned int i = 0; i < v.size(); i++)
++			(*tables[c])[i] = 1.0f + strength * (std::max(v[i], 0.0f) - 1.0f);
++	}
++
++	LOG(IPASoftLsc, Debug) << "Lens shading table loaded, strength " << strength;
++	return 0;
++}
++
++void LensShading::prepare([[maybe_unused]] IPAContext &context,
++			  [[maybe_unused]] const uint32_t frame,
++			  [[maybe_unused]] IPAFrameContext &frameContext,
++			  DebayerParams *params)
++{
++	params->lscEnabled = true;
++	params->lscR = r_;
++	params->lscG = g_;
++	params->lscB = b_;
++}
++
++REGISTER_IPA_ALGORITHM(LensShading, "LensShading")
++
++} /* namespace ipa::soft::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/lsc.h b/src/ipa/simple/algorithms/lsc.h
+new file mode 100644
+index 0000000..f8422e8
+--- /dev/null
++++ b/src/ipa/simple/algorithms/lsc.h
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Lens shading correction for the software ISP
++ */
++
++#pragma once
++
++#include <array>
++
++#include "libcamera/internal/software_isp/debayer_params.h"
++
++#include "algorithm.h"
++
++namespace libcamera {
++
++namespace ipa::soft::algorithms {
++
++class LensShading : public Algorithm
++{
++public:
++	LensShading() = default;
++	~LensShading() = default;
++
++	int init(IPAContext &context, const ValueNode &tuningData) override;
++	void prepare(IPAContext &context,
++		     const uint32_t frame,
++		     IPAFrameContext &frameContext,
++		     DebayerParams *params) override;
++
++private:
++	using Table = std::array<float, DebayerParams::kLscGridSize>;
++	Table r_;
++	Table g_;
++	Table b_;
++};
++
++} /* namespace ipa::soft::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/meson.build b/src/ipa/simple/algorithms/meson.build
+index 73c6372..c9f6e55 100644
+--- a/src/ipa/simple/algorithms/meson.build
++++ b/src/ipa/simple/algorithms/meson.build
+@@ -6,4 +6,5 @@ soft_simple_ipa_algorithms = files([
+     'agc.cpp',
+     'blc.cpp',
+     'ccm.cpp',
++    'lsc.cpp',
+ ])
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index 49382b4..ade74c3 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -12,6 +12,7 @@
+ #include "debayer_cpu.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <stdlib.h>
+ #include <sys/ioctl.h>
+ #include <utility>
+@@ -702,6 +703,13 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 		    ~(inputConfig_.patternSize.height - 1);
+ 	window_.width = outputCfg.size.width;
+ 	window_.height = outputCfg.size.height;
++	inputSize_ = inputCfg.size;
++	/* applyLsc() steps by the output pixel size, which nothing else sets */
++	if (getOutputConfig(outputCfg.pixelFormat, outputConfig_) != 0)
++		return -EINVAL;
++	/* Rebuild the lens shading tables for the new window on the next frame */
++	params_.lscEnabled = false;
++	lscEnabled_ = false;
+ 
+ 	/*
+ 	 * Set the stats window to the whole processed window. Its coordinates are
+@@ -852,6 +857,9 @@ void DebayerCpuThread::process(uint32_t frame, const uint8_t *src, uint8_t *dst)
+ 	else
+ 		process4(frame, src, dst);
+ 
++	if (debayer_->lscEnabled_)
++		debayer_->applyLsc(dst, yStart_, yEnd_);
++
+ 	debayer_->workPendingMutex_.lock();
+ 	debayer_->workPending_ &= ~(1 << threadIndex_);
+ 	debayer_->workPendingMutex_.unlock();
+@@ -1055,6 +1063,13 @@ void DebayerCpu::updateLookupTables(const DebayerParams &params)
+ 		}
+ 	}
+ 
++	if (params.lscEnabled != params_.lscEnabled ||
++	    (params.lscEnabled &&
++	     (params.gamma != params_.gamma ||
++	      params.lscR != params_.lscR || params.lscG != params_.lscG ||
++	      params.lscB != params_.lscB)))
++		updateLscTables(params);
++
+ 	LOG(Debayer, Debug)
+ 		<< "Debayer parameters: blackLevel=" << params.blackLevel
+ 		<< "; gamma=" << params.gamma
+@@ -1065,6 +1080,81 @@ void DebayerCpu::updateLookupTables(const DebayerParams &params)
+ 	params_ = params;
+ }
+ 
++/*
++ * Interpolate the lens shading grid horizontally for every output column, once
++ * per grid row, and move the gains to the output (gamma) domain: with a power
++ * gamma, gamma(g * x) = g^gamma * gamma(x), so a multiply after the lookup
++ * tables equals the multiply before them. The CCM mixes channels in between, so
++ * per-channel colour shading is approximated; luminance shading is exact.
++ */
++void DebayerCpu::updateLscTables(const DebayerParams &params)
++{
++	constexpr unsigned int gw = DebayerParams::kLscGridWidth;
++	constexpr unsigned int gh = DebayerParams::kLscGridHeight;
++
++	lscEnabled_ = params.lscEnabled;
++	if (!lscEnabled_) {
++		lscRows_.clear();
++		return;
++	}
++
++	const unsigned int width = window_.width;
++	const std::array<float, DebayerParams::kLscGridSize> *tables[3];
++	/* Output byte 0 is blue, unless red and blue are swapped (RGB888...) */
++	tables[0] = swapRedBlueGains_ ? &params.lscR : &params.lscB;
++	tables[1] = &params.lscG;
++	tables[2] = swapRedBlueGains_ ? &params.lscB : &params.lscR;
++
++	lscRows_.resize(gh * width * 3);
++	const float xScale = static_cast<float>(gw - 1) /
++			     std::max(inputSize_.width - 1, 1u);
++
++	for (unsigned int j = 0; j < gh; j++) {
++		uint16_t *row = &lscRows_[j * width * 3];
++		for (unsigned int x = 0; x < width; x++) {
++			float fx = (window_.x + x) * xScale;
++			unsigned int i = std::min(static_cast<unsigned int>(fx), gw - 2);
++			float t = fx - i;
++			for (unsigned int c = 0; c < 3; c++) {
++				const auto &tab = *tables[c];
++				float g = tab[j * gw + i] * (1.0f - t) + tab[j * gw + i + 1] * t;
++				g = std::pow(std::max(g, 0.0f), params.gamma);
++				row[x * 3 + c] = static_cast<uint16_t>(
++					std::clamp(g * 256.0f + 0.5f, 0.0f, 65535.0f));
++			}
++		}
++	}
++}
++
++void DebayerCpu::applyLsc(uint8_t *dst, unsigned int yStart, unsigned int yEnd)
++{
++	constexpr unsigned int gh = DebayerParams::kLscGridHeight;
++	const unsigned int width = window_.width;
++	const unsigned int bytesPerPixel = outputConfig_.bpp / 8;
++	const unsigned int stride = outputConfig_.stride;
++	const float yScale = static_cast<float>(gh - 1) /
++			     std::max(inputSize_.height - 1, 1u);
++
++	for (unsigned int y = yStart; y < yEnd; y++) {
++		float fy = (window_.y + y) * yScale;
++		unsigned int j = std::min(static_cast<unsigned int>(fy), gh - 2);
++		const uint32_t t = static_cast<uint32_t>((fy - j) * 256.0f + 0.5f);
++		const uint16_t *r0 = &lscRows_[j * width * 3];
++		const uint16_t *r1 = r0 + width * 3;
++		uint8_t *p = dst + (y - yStart) * stride;
++
++		for (unsigned int x = 0; x < width; x++) {
++			for (unsigned int c = 0; c < 3; c++) {
++				uint32_t g = (r0[x * 3 + c] * (256 - t) +
++					      r1[x * 3 + c] * t) >> 8;
++				uint32_t v = (p[c] * g + 128) >> 8;
++				p[c] = v > 255 ? 255 : v;
++			}
++			p += bytesPerPixel;
++		}
++	}
++}
++
+ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params)
+ {
+ 	bench_.startFrame();
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+index 5281c65..f91d64f 100644
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -128,6 +128,8 @@ private:
+ 				bool ccmEnabled);
+ 	void updateGammaTable(const DebayerParams &params);
+ 	void updateLookupTables(const DebayerParams &params);
++	void updateLscTables(const DebayerParams &params);
++	void applyLsc(uint8_t *dst, unsigned int yStart, unsigned int yEnd);
+ 
+ 	static constexpr unsigned int kRGBLookupSize = 256;
+ 	static constexpr unsigned int kGammaLookupSize = 1024;
+@@ -149,6 +151,11 @@ private:
+ 	bool ccmEnabled_;
+ 	DebayerParams params_;
+ 
++	/* Lens shading, per output column and grid row, Q8, after gamma */
++	bool lscEnabled_ = false;
++	Size inputSize_;
++	std::vector<uint16_t> lscRows_;
++
+ 	debayerFn debayer0_;
+ 	debayerFn debayer1_;
+ 	debayerFn debayer2_;
+-- 
+2.50.1 (Apple Git-155)
+

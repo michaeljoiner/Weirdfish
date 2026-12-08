@@ -1,0 +1,45 @@
+/* name: Retro 82, mode: dark, accent: #FAA968 */
+:root {
+  --bg: #05182E;
+  --bg-outer: #030D19;
+  --surface: #122438;
+  --surface-2: #213145;
+  --surface-3: #15273C;
+  --card: #0D1F34;
+  --border: #1E2F43;
+  --border-2: #28384B;
+  --track: #1E2F43;
+  --dot-off: #3C4B5C;
+  --text: #F6DCAC;
+  --text-dim: #A09984;
+  --text-dim-2: #BCAD8E;
+  --text-dim-3: #A09A8A;
+  --text-dim-4: #A09A8A;
+  --text-dim-5: #A19987;
+  --text-label: #D2BF99;
+  --accent: #FAA968;
+  --accent-text: #05182E;
+  --danger: #F97048;
+  --ok: #49A6B0;
+  --tile-from: #28384B;
+  --tile-to: #122438;
+  --tile-border: rgba(255, 255, 255, 0.07);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --wallpaper: radial-gradient(120% 55% at 50% 110%, #4F443F 0%, transparent 60%), linear-gradient(var(--bg), var(--bg));
+}

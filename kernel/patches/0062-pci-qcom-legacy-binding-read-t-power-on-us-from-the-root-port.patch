@@ -1,0 +1,31 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] PCI: qcom: read t-power-on-us on the legacy binding path too
+
+qcom_pcie_parse_port() reads t-power-on-us from the Root Port node, but a board
+that keeps the legacy binding (phy and PERST# on the host bridge, like the
+OnePlus 10T) never reaches it, so the property is silently ignored and both link
+ends keep T_PwrOn = 0 us (lspci L1SubCtl2), which leaves an L1.2 exit no time
+for the reference clock. Read the property from the Root Port child in the legacy
+path as well.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -2120,6 +2120,16 @@
+ 	perst = devm_kzalloc(dev, sizeof(*perst), GFP_KERNEL);
+ 	if (!perst)
+ 		return -ENOMEM;
++
++	/*
++	 * The legacy binding has no Root Port parsing, but boards that still use it
++	 * (phy and PERST# on the host bridge) can carry t-power-on-us on the Root Port
++	 * child node, so the L1 substate exit time is programmed the same way.
++	 */
++	for_each_available_child_of_node_scoped(dev->of_node, of_port) {
++		if (of_node_is_type(of_port, "pci"))
++			of_property_read_u32(of_port, "t-power-on-us", &port->l1ss_t_power_on);
++	}
+ 
+ 	port->phy = phy;
+ 	INIT_LIST_HEAD(&port->list);

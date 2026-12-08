@@ -1,0 +1,9 @@
+{
+  "type": "webapp",
+  "name": "Gmail",
+  "url": "https://mail.google.com/",
+  "themeColor": "#ffffff",
+  "color": "#ffffff",
+  "description": "Gmail web app (mail.google.com).",
+  "icon": "icon.png"
+}

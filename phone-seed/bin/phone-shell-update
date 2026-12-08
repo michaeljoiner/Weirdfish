@@ -1,0 +1,92 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# phone-shell-update: update the phone's shell (~/phone, a git repo) from the publisher's git remote (board task #24).
+#   phone-shell-update check     fetch; print key=value lines: state, current, incoming, ahead, dirty, signed, log=...
+#   phone-shell-update install   fast-forward to the fetched commit if it is signed by an allowed key, then restart
+#                                what changed (the same rules as port/tools/phone-push)
+#   phone-shell-update undo      go back to the commit before the last install, restart what changed
+# Settings > Software update runs it (shell/shell-update.mjs; install and undo in the user unit phone-shell-update).
+# Configuration, from the image (both root-owned; no file = shell updates are off):
+#   /etc/phone/shell-update.conf     REMOTE=<git url>  BRANCH=<branch, default main>
+#   /etc/phone/shell-update-signers  git "allowed signers" lines (ssh keys) the commits must be signed with
+# It never merges: local commits or edits (phone-push from a development Mac) stop it with state=diverged or dirty.
+set -uo pipefail
+DIR=${PHONE_DIR:-$HOME/phone}
+CONF=${SHELL_UPDATE_CONF:-/etc/phone/shell-update.conf}
+SIGNERS=${SHELL_UPDATE_SIGNERS:-/etc/phone/shell-update-signers}
+STATE=${XDG_DATA_HOME:-$HOME/.local/share}/phone/shell-update.prev
+REMOTE="" BRANCH=main
+[ -r "$CONF" ] && . "$CONF"
+say() { printf '%s=%s\n' "$1" "$2"; }
+die() { say state "$1"; say error "$2"; exit 1; }
+[ -n "$REMOTE" ] || die off "no remote configured ($CONF)"
+[ -d "$DIR/.git" ] || die off "$DIR is not a git repository"
+g() { git -C "$DIR" "$@"; }
+dirty() { g status --porcelain --untracked-files=no | grep -c . ; }
+verify() { # COMMIT: signed by an allowed key?
+  [ -s "$SIGNERS" ] || return 1
+  g -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$SIGNERS" verify-commit "$1" >/dev/null 2>&1
+}
+restart_for() { # FROM TO: restart what the change touched (port/tools/phone-push rules)
+  local server=0 shell=0 hypr=0 daemon=0 units="" reboot=0 f
+  while IFS= read -r f; do
+    case "$f" in
+      shell/ui/*|shell/test/*|apps/*|theme/*|docs/*|*.md) ;;
+      shell/*.mjs|shell/*.json) server=1 ;;
+      shell/phone-shell.py) shell=1 ;;
+      shell/idled.py) units="$units phone-idled" ;;
+      shell/rotate.py) units="$units phone-rotate" ;;
+      shell/memd*.py) units="$units phone-memd" ;;
+      shell/thermald.py) units="$units phone-thermald" ;;
+      shell/notifyd.py) units="$units phone-notifyd" ;;
+      shell/hapticd.py) units="$units phone-hapticd" ;;
+      shell/autobright.py) units="$units phone-autobright" ;;
+      shell/alarmd.py) reboot=1 ;;             # a system unit: needs root, so a restart of the phone
+      shell/*.py) shell=1 ;;
+      hypr/hyprland.lua) hypr=1 ;;
+      systemd/*) daemon=1 ;;
+    esac
+  done < <(g diff --name-only "$1" "$2")
+  sync
+  [ $daemon = 1 ] && systemctl --user daemon-reload
+  [ $hypr = 1 ] && hyprctl reload >/dev/null 2>&1
+  for u in $units; do systemctl --user restart "$u" || true; done
+  [ $shell = 1 ] && systemctl --user restart phone-shell
+  say reboot $reboot
+  # last: phone-server answers the Settings page that started this
+  [ $server = 1 ] && systemctl --user restart phone-server
+  return 0
+}
+case "${1:-}" in
+  check)
+    g fetch --quiet --no-tags "$REMOTE" "$BRANCH" 2>/dev/null || die error "could not fetch $REMOTE ($BRANCH)"
+    cur=$(g rev-parse HEAD); new=$(g rev-parse FETCH_HEAD)
+    say current "${cur:0:12}"; say latest "${new:0:12}"
+    say incoming "$(g rev-list --count HEAD..FETCH_HEAD)"; say ahead "$(g rev-list --count FETCH_HEAD..HEAD)"
+    say dirty "$(dirty)"
+    verify FETCH_HEAD && say signed 1 || say signed 0
+    g log --format='log=%h %s' -n 10 HEAD..FETCH_HEAD
+    if [ "$cur" = "$new" ]; then say state current
+    elif [ "$(g rev-list --count FETCH_HEAD..HEAD)" != 0 ]; then say state diverged
+    elif [ "$(dirty)" != 0 ]; then say state dirty
+    elif ! verify FETCH_HEAD; then say state unsigned
+    else say state available; fi ;;
+  install)
+    g fetch --quiet --no-tags "$REMOTE" "$BRANCH" 2>/dev/null || die error "could not fetch $REMOTE ($BRANCH)"
+    verify FETCH_HEAD || die unsigned "the update is not signed by a key in $SIGNERS: not installed"
+    [ "$(dirty)" = 0 ] || die dirty "the shell has local changes: not installed"
+    prev=$(g rev-parse HEAD)
+    g merge --ff-only --quiet FETCH_HEAD 2>/dev/null || die diverged "the shell has local commits: not installed"
+    mkdir -p "$(dirname "$STATE")"; printf '%s %s\n' "$prev" "$(g rev-parse HEAD)" > "$STATE"
+    say state installed; say from "${prev:0:12}"; say to "$(g rev-parse --short=12 HEAD)"
+    restart_for "$prev" HEAD ;;
+  undo)
+    [ -s "$STATE" ] || die error "no earlier install to undo"
+    read -r prev inst < "$STATE"
+    [ "$(g rev-parse HEAD)" = "$inst" ] || die error "the shell changed since the last update: not undone"
+    [ "$(dirty)" = 0 ] || die dirty "the shell has local changes: not undone"
+    g reset --quiet --hard "$prev" || die error "git reset failed"
+    rm -f "$STATE"; say state undone; say to "${prev:0:12}"
+    restart_for "$inst" "$prev" ;;
+  *) echo "usage: phone-shell-update check|install|undo" >&2; exit 2 ;;
+esac

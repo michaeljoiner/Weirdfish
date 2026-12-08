@@ -1,0 +1,34 @@
+#!/bin/sh
+# D-Bus activation of org.gnome.Nautilus (/usr/local/share/dbus-1/services/org.gnome.Nautilus.service).
+# Nautilus is the phone's file picker (/usr/share/xdg-desktop-portal/portals/phone-files.portal), so
+# xdg-desktop-portal starts it while the portal itself starts. Nautilus then waits for the portal's bus
+# name (a sync StartServiceByName of org.freedesktop.portal.Desktop) and the portal waits for Nautilus:
+# 25 s at every login with no portal for anyone (seen 2026-10-17). And if the start fails, the portal
+# offers no file picker at all. So while the portal unit is still starting (then it is the only
+# caller), a stand-in holds the name until the portal is up, then exits; the portal starts the real
+# Nautilus through here when an app asks for a file, and Nautilus quits about 10 s after the picker
+# closes. GDK_DEBUG and ADW_DISABLE_PORTAL keep GTK and libadwaita from calling the portal at start.
+# GDK_BACKEND is unset: Nautilus refuses the parent window an app passes ("GDK backend forced via env
+# var, portal dialogs will not work properly") when the session forces it (wayland,x11).
+if [ "$(systemctl --user is-active xdg-desktop-portal.service 2>/dev/null)" = activating ]; then
+  exec python3 -I -c '
+from gi.repository import Gio, GLib
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+loop = GLib.MainLoop()
+def call(method, args, sig):
+    return bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", method,
+                         GLib.Variant(sig, args), None, Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+def check(*_a):
+    if call("NameHasOwner", ("org.freedesktop.portal.Desktop",), "(s)"):
+        GLib.timeout_add(300, loop.quit)
+    return False
+bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", "/org/freedesktop/DBus",
+                     "org.freedesktop.portal.Desktop", Gio.DBusSignalFlags.NONE, check)
+if call("RequestName", ("org.gnome.Nautilus", 4), "(su)") == 1:
+    GLib.timeout_add_seconds(30, loop.quit)
+    loop.run()
+'
+fi
+unset GDK_BACKEND
+export GDK_DEBUG=no-portals ADW_DISABLE_PORTAL=1
+exec /usr/bin/nautilus --gapplication-service

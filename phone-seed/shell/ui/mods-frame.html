@@ -1,0 +1,146 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<!-- One sandboxed script mod (docs/MODS-V2.md "Script mods", #273). shell/ui/mods.js loads this page in an
+     <iframe sandbox="allow-scripts"> per mod: no shared origin with the shell (no cookie, no token, no API), and this
+     policy gives it no network. The module talks only to its page through postMessage; mods.js does the work. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; style-src 'none'; img-src 'none'; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+</head>
+<body>
+<script>
+"use strict";
+(() => {
+  const send = (m) => { try { parent.postMessage(m, "*"); } catch (e) { /* page gone */ } };
+  const pending = new Map();     // call id -> {res, rej}
+  const cbs = new Map();         // callback id -> fn
+  let seq = 0, cbSeq = 0, started = false, opts = Object.freeze({});
+  const text = (e) => (e && (e.stack || e.message)) ? String(e.message || e).slice(0, 300) : String(e).slice(0, 300);
+  const fault = (e) => send({ t: "fault", error: text(e) });
+  window.addEventListener("error", (e) => { fault(e.error || e.message); e.preventDefault(); });
+  window.addEventListener("unhandledrejection", (e) => { fault(e.reason); e.preventDefault(); });
+
+  const call = (t, a) => new Promise((res, rej) => {
+    const id = ++seq;
+    pending.set(id, { res, rej });
+    send({ t, id, ...a });
+  });
+  const fn = (f, what) => {
+    if (typeof f !== "function") throw new TypeError(what + " needs a function");
+    const id = ++cbSeq;
+    cbs.set(id, f);
+    return id;
+  };
+  // A piece is data: {tag, text, style, class, attrs, children, onTap}. Functions become callback ids here.
+  const piece = (p, depth = 0) => {
+    if (!p || typeof p !== "object" || depth > 6) throw new TypeError("a piece is {tag, text, style, class, children, onTap}");
+    const out = {};
+    for (const k of ["tag", "text", "style", "class", "attrs", "src", "alt"]) if (p[k] !== undefined) out[k] = p[k];
+    if (p.onTap) out.onTap = fn(p.onTap, "onTap");
+    if (p.onHold) out.onHold = fn(p.onHold, "onHold");
+    if (Array.isArray(p.children)) out.children = p.children.map((c) => piece(c, depth + 1));
+    return out;
+  };
+  const pieceHandle = (h) => ({
+    text: (s) => call("piece", { piece: h, op: "text", args: [String(s ?? "")] }),
+    style: (o) => call("piece", { piece: h, op: "style", args: [o] }),
+    set: (p) => call("piece", { piece: h, op: "set", args: [piece(p)] }),
+    remove: () => call("piece", { piece: h, op: "remove", args: [] }),
+  });
+  // a slot's fields (#279): plain values, an icon (short text or a piece) and the callbacks
+  const slotFields = (f) => {
+    if (!f || typeof f !== "object") throw new TypeError("a slot takes {label, text, sub, icon, on, size, onTap, onHold}");
+    const o = {};
+    for (const k of ["label", "text", "sub", "on", "size"]) if (f[k] !== undefined) o[k] = f[k];
+    if (f.icon != null) o.icon = typeof f.icon === "object" ? piece(f.icon) : String(f.icon);
+    if (f.onTap) o.onTap = fn(f.onTap, "onTap");
+    if (f.onHold) o.onHold = fn(f.onHold, "onHold");
+    return o;
+  };
+  const slotHandle = (h) => ({
+    set: (f) => call("piece", { piece: h, op: "set", args: [slotFields(f)] }),
+    remove: () => call("piece", { piece: h, op: "remove", args: [] }),
+  });
+  const part = (name) => {
+    name = String(name);
+    const op = (o, ...args) => call("part", { part: name, op: o, args });
+    return {
+      text: (s) => op("text", s == null ? null : String(s)),
+      style: (o) => op("style", o),
+      class: (add, remove) => op("class", add ?? null, remove ?? null),
+      attr: (n, v) => op("attr", String(n), v == null ? null : String(v)),
+      add: async (where, p) => pieceHandle(await op("add", String(where), piece(p))),
+      remove: () => op("remove"),
+      reset: () => op("reset"),
+      rect: () => op("rect"),
+      count: () => op("count"),
+      onTap: (f) => op("onTap", fn(f, "onTap")),
+      onHold: (f) => op("onHold", fn(f, "onHold")),
+    };
+  };
+  const timer = (kind, s, f) => {
+    const cb = fn(f, kind);
+    call("timer", { kind, seconds: Number(s), cb }).catch(fault);
+    return () => { cbs.delete(cb); call("timer-stop", { cb }).catch(() => {}); };
+  };
+  const mod = {
+    id: "",
+    get options() { return opts; },   // the owner's values; new ones come with the options event (#284)
+    part,
+    slot: (name) => ({ add: async (f) => slotHandle(await call("slot", { slot: String(name), fields: slotFields(f) })) }),
+    on: (event, f) => { const cb = fn(f, "on"); return call("on", { event: String(event), cb }); },
+    get: (what) => call("get", { what: String(what) }),
+    do: (action, args) => call("do", { action: String(action), args: args ?? {} }),
+    store: {
+      get: (key) => call("store", { op: "get", key: key == null ? null : String(key) }),
+      set: (key, value) => call("store", { op: "set", key: String(key), value: value === undefined ? null : value }),
+    },
+    every: (s, f) => timer("every", s, f),
+    after: (s, f) => timer("after", s, f),
+    log: (...a) => send({ t: "log", text: a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ").slice(0, 300) }),
+  };
+  Object.freeze(mod.store);
+
+  async function start(m) {
+    mod.id = m.id;
+    opts = Object.freeze({ ...(m.options || {}) });
+    Object.freeze(mod);
+    globalThis.mod = mod;
+    // One ES module from a blob (no network). `mod` is a global here, so line numbers in errors match mod.js; a
+    // default export that is a function is called with it too (export default (mod) => {...}).
+    const url = URL.createObjectURL(new Blob([m.code], { type: "text/javascript" }));
+    try { const ns = await import(url); if (typeof ns.default === "function") await ns.default(mod); }
+    catch (e) {
+      if (e instanceof SyntaxError || !/import|module|fetch|load/i.test(String(e && e.message))) throw e;
+      // an engine that can't import a blob module here: run it as an async function (no import/export then)
+      const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
+      await new AsyncFn("mod", m.code)(mod);
+    } finally { URL.revokeObjectURL(url); }
+  }
+
+  window.addEventListener("message", (e) => {
+    if (e.source !== parent) return;
+    const m = e.data;
+    if (!m || typeof m !== "object") return;
+    if (m.t === "reply") {
+      const p = pending.get(m.id);
+      if (!p) return;
+      pending.delete(m.id);
+      if (m.ok) p.res(m.value); else { const err = new Error(m.error || "refused"); err.code = m.code; p.rej(err); }
+    } else if (m.t === "cb") {
+      const f = cbs.get(m.cb);
+      if (!f) return;
+      if (m.once) cbs.delete(m.cb);
+      try { const r = f(m.data); if (r && typeof r.then === "function") r.then(null, fault); } catch (err) { fault(err); }
+    } else if (m.t === "options") {
+      opts = Object.freeze({ ...(m.options || {}) });
+    } else if (m.t === "load" && !started) {
+      started = true;
+      start(m).then(() => send({ t: "started" }), fault);
+    }
+  });
+  send({ t: "ready" });
+})();
+</script>
+</body>
+</html>

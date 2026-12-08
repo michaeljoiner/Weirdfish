@@ -1,0 +1,15 @@
+[Unit]
+Description=Phone setup helper socket (first-boot password, time zone, factory reset; starts phone-setup per request)
+# Every image (sockets.target.wants link in the overlay): the first-boot password needs the flag release images ship
+# (rootfs/release-credentials.sh); the time zone and the factory reset are there on every phone (board task #24).
+
+[Socket]
+ListenStream=/run/phone-setup.sock
+SocketMode=0660
+SocketUser=root
+SocketGroup=phoneuser
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

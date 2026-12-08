@@ -1,0 +1,16 @@
+--- a/kernel/build-in-container.sh	2026-11-01 10:57:39
++++ b/kernel/build-in-container.sh	2026-11-01 10:57:39
+@@ -95,8 +95,11 @@
+ [ -d "$PORT/initramfs/overlay" ] && cp -a "$PORT"/initramfs/overlay/. "$IRD/"
+ # Extra static tools (iw, ...) for bring-up.
+ [ -d "$PORT/initramfs/bin-extra" ] && cp -a "$PORT"/initramfs/bin-extra/* "$IRD/bin/"
+-# Firmware the built-in drivers request at probe (cpio keeps symlinks).
+-[ -d "$PORT/initramfs/firmware" ] && mkdir -p "$IRD/lib" && cp -a "$PORT/initramfs/firmware" "$IRD/lib/firmware"
++# Firmware the built-in drivers request at probe (cpio keeps symlinks). Release boot images: INITRAMFS_FIRMWARE is
++# the stage's initramfs/firmware (tools/firmware/stage-firmware.sh: the new owner's own extraction plus the
++# redistributable files), so none of the development phone's firmware goes in (issue #846).
++FWSRC=${INITRAMFS_FIRMWARE:-$PORT/initramfs/firmware}
++[ -d "$FWSRC" ] && mkdir -p "$IRD/lib" && cp -a "$FWSRC" "$IRD/lib/firmware"
+ (cd "$IRD" && find . | cpio -o -H newc --owner=0:0 --quiet | gzip -9) > "$OUT/initramfs.cpio.gz"
+ rm -rf "$IRD"
+ 

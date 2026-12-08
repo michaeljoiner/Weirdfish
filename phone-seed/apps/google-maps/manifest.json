@@ -1,0 +1,13 @@
+{
+ "type": "webapp",
+ "name": "Google Maps",
+ "url": "https://maps.google.com/",
+ "scope": "https://www.google.com/maps",
+ "browser": "chromium",
+ "appKey": "6a0576da2433d8b1",
+ "themeColor": "#ffffff",
+ "color": "#ffffff",
+ "description": "Google Maps web app (maps.google.com).",
+ "shared": true,
+ "icon": "icon.png"
+}

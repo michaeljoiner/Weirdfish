@@ -1,0 +1,16 @@
+[Unit]
+StartLimitIntervalSec=0
+Description=Auto-brightness from the ambient light sensor (opt-in in Settings)
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/phone/shell/autobright.py
+Restart=always
+RestartSec=10
+# Never give up after a crash loop (no start limit: the default 5 starts in 10 s would leave it dead until
+# reboot, #80), but back off to 30 s between tries while it keeps failing.
+RestartSteps=5
+RestartMaxDelaySec=30
+
+[Install]
+WantedBy=graphical-session.target

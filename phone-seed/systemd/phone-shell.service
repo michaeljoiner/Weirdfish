@@ -1,0 +1,28 @@
+[Unit]
+Description=Phone home screen window, navigation bar and overlay surfaces (one WebKit process)
+PartOf=graphical-session.target
+StartLimitIntervalSec=0
+After=phone-server.service phone-notifyd.service phone-hapticd.service
+
+[Service]
+Environment=LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so
+Environment=PHONE_CAMERA_VIEW=1
+# Wait for a live compositor, not just a WAYLAND_DISPLAY in the user manager: after a Hyprland crash or a
+# session restart that still names the old, dead socket (phone-wayland-wait has the details).
+ExecStartPre=/usr/bin/env -u LD_PRELOAD /usr/local/bin/phone-wayland-wait 60
+ExecStart=/usr/bin/python3 %h/phone/shell/phone-shell.py
+Restart=always
+RestartSec=2
+# Never give up (no start limit), but back off to 30 s between tries when it keeps failing. The shell resets the
+# counter after a healthy minute (phone-shell.py, #145), so only a crash loop backs off, not exits days apart.
+RestartSteps=5
+RestartMaxDelaySec=30
+# Core: its working set stays out of swap while apps are reclaimed. MemoryHigh slows a runaway
+# web process (swapping it first); MemoryMax ends it (shell.py reloads the page) before a leak can
+# starve everything else.
+MemoryLow=400M
+MemoryHigh=1536M
+MemoryMax=2560M
+
+[Install]
+WantedBy=graphical-session.target

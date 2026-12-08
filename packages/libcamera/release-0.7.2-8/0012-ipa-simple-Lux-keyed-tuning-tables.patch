@@ -1,0 +1,987 @@
+From: 10t port <port@localhost>
+Date: Sun, 18 Oct 2026 18:00:00 -0700
+Subject: [PATCH] ipa: simple: Lux-keyed lens shading, CCM, gamma and black level
+
+Key the tuning tables on scene brightness as the stock tuning trees do: a
+lux index (1.03x steps of exposure time x gain above luxIndexBase, plus the
+stops auto exposure is short when out of range) computed by Agc; lens
+shading tables by lux index and colour temperature (flat in the dark instead
+of amplified corner noise), CCM sets by lux band, the stock output curve as
+a 257-point LUT (GPU debayer), black level by analogue gain. Linear blends in
+the gaps between ranges. The GPU lens shading texture now codes gain as
+2^(3 v) for even relative precision.
+---
+ .../internal/software_isp/debayer_params.h         |   9 ++
+ src/ipa/simple/algorithms/adjust.cpp               |  45 ++++++-
+ src/ipa/simple/algorithms/adjust.h                 |  11 ++
+ src/ipa/simple/algorithms/agc.cpp                  |  43 ++++++-
+ src/ipa/simple/algorithms/agc.h                    |   4 +
+ src/ipa/simple/algorithms/bands.h                  |  53 ++++++++
+ src/ipa/simple/algorithms/blc.cpp                  |  35 ++++++
+ src/ipa/simple/algorithms/blc.h                    |   5 +
+ src/ipa/simple/algorithms/ccm.cpp                  |  53 +++++++-
+ src/ipa/simple/algorithms/ccm.h                    |   6 +
+ src/ipa/simple/algorithms/lsc.cpp                  | 138 ++++++++++++++++++---
+ src/ipa/simple/algorithms/lsc.h                    |  23 ++++
+ src/ipa/simple/ipa_context.h                       |  11 ++
+ src/libcamera/shaders/bayer_10p_hq.frag            |  20 ++-
+ src/libcamera/shaders/bayer_1x_packed.frag         |  22 +++-
+ src/libcamera/software_isp/debayer_egl.cpp         |  62 ++++++++-
+ src/libcamera/software_isp/debayer_egl.h           |   7 ++
+ 17 files changed, 518 insertions(+), 29 deletions(-)
+
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index dfae22e..a1bc115 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -39,6 +39,15 @@ struct DebayerParams {
+ 	std::array<float, kLscGridSize> lscR{};
+ 	std::array<float, kLscGridSize> lscG{};
+ 	std::array<float, kLscGridSize> lscB{};
++
++	/*
++	 * Output curve: kGammaLutSize points over the linear input 0..1 (after
++	 * the colour correction), output 0..1, in place of the power gamma.
++	 * The GPU debayer applies it; the CPU debayer keeps the power gamma.
++	 */
++	static constexpr unsigned int kGammaLutSize = 257;
++	bool gammaLutEnabled = false;
++	std::array<float, kGammaLutSize> gammaLut{};
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/adjust.cpp b/src/ipa/simple/algorithms/adjust.cpp
+index 8bf39c4..798327d 100644
+--- a/src/ipa/simple/algorithms/adjust.cpp
++++ b/src/ipa/simple/algorithms/adjust.cpp
+@@ -8,6 +8,9 @@
+ 
+ #include "adjust.h"
+ 
++#include <algorithm>
++#include <cmath>
++
+ #include <libcamera/base/log.h>
+ #include <libcamera/base/utils.h>
+ 
+@@ -24,8 +27,32 @@ constexpr float kDefaultSaturation = 1.0f;
+ 
+ LOG_DEFINE_CATEGORY(IPASoftAdjust)
+ 
+-int Adjust::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningData)
++int Adjust::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	/*
++	 * luts: [ { lux: [ lo, hi ], lut: [ 257 values, 0..1 ] }, ... ]: the
++	 * stock output curve by lux index (darker toe in dim light, so the
++	 * noise floor stays black). Used in place of the power gamma while the
++	 * Gamma control is at its default.
++	 */
++	const ValueNode &luts = tuningData["luts"];
++	if (luts.isList()) {
++		for (const ValueNode &e : luts.asList()) {
++			std::vector<float> lux = e["lux"].get<std::vector<float>>().value_or(std::vector<float>{});
++			std::vector<float> v = e["lut"].get<std::vector<float>>().value_or(std::vector<float>{});
++			if (lux.size() != 2 || v.size() != DebayerParams::kGammaLutSize) {
++				LOG(IPASoftAdjust, Error)
++					<< "a 'luts' entry needs 'lux' and "
++					<< DebayerParams::kGammaLutSize << " 'lut' values";
++				return -EINVAL;
++			}
++			Lut l;
++			std::copy(v.begin(), v.end(), l.begin());
++			lutBands_.push_back({ lux[0], lux[1] });
++			luts_.push_back(l);
++		}
++	}
++
+ 	context.ctrlMap[&controls::Gamma] =
+ 		ControlInfo(0.1f, 10.0f, kDefaultGamma);
+ 	context.ctrlMap[&controls::Contrast] =
+@@ -107,6 +134,22 @@ void Adjust::prepare(IPAContext &context,
+ 	}
+ 
+ 	params->gamma = 1.0 / context.activeState.knobs.gamma;
++
++	params->gammaLutEnabled = false;
++	if (!luts_.empty() && context.activeState.knobs.gamma == kDefaultGamma) {
++		const float lux = context.activeState.lux.valid
++					  ? context.activeState.lux.index : 250.0f;
++		if (std::abs(lux - lastLux_) >= 2.0f) {
++			unsigned int j0, j1;
++			float w1;
++			bandBlend(lutBands_, lux, j0, j1, w1);
++			for (unsigned int i = 0; i < lut_.size(); i++)
++				lut_[i] = (1.0f - w1) * luts_[j0][i] + w1 * luts_[j1][i];
++			lastLux_ = lux;
++		}
++		params->gammaLutEnabled = true;
++		params->gammaLut = lut_;
++	}
+ 	const float contrast = context.activeState.knobs.contrast.value_or(kDefaultContrast);
+ 	params->contrastExp = tan(std::clamp(contrast * M_PI_4, 0.0, M_PI_2 - 0.00001));
+ }
+diff --git a/src/ipa/simple/algorithms/adjust.h b/src/ipa/simple/algorithms/adjust.h
+index 49c1f26..b6e7946 100644
+--- a/src/ipa/simple/algorithms/adjust.h
++++ b/src/ipa/simple/algorithms/adjust.h
+@@ -11,7 +11,11 @@
+ 
+ #include <libipa/interpolator.h>
+ 
++#include <array>
++#include <vector>
++
+ #include "algorithm.h"
++#include "bands.h"
+ 
+ namespace libcamera {
+ 
+@@ -43,6 +47,13 @@ public:
+ 
+ private:
+ 	void applySaturation(Matrix<float, 3, 3> &ccm, float saturation);
++
++	/* optional output curves by lux index (tuning "luts") */
++	using Lut = std::array<float, DebayerParams::kGammaLutSize>;
++	std::vector<Band> lutBands_;
++	std::vector<Lut> luts_;
++	Lut lut_{};
++	float lastLux_ = -1000.0f;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index 80ca309..eadb122 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -53,9 +53,10 @@ Agc::Agc()
+ {
+ }
+ 
+-int Agc::init(IPAContext &context,
+-	      [[maybe_unused]] const ValueNode &tuningData)
++int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	luxBase_ = std::max(tuningData["luxIndexBase"].get<double>(20.0), 0.001);
++
+ 	context.ctrlMap[&controls::AeEnable] = ControlInfo(false, true, true);
+ 	context.ctrlMap[&controls::ExposureValue] = ControlInfo(-4.0f, 4.0f, 0.0f);
+ 	context.ctrlMap[&controls::ExposureTime] = ControlInfo(1, 2000000, 33333);
+@@ -142,6 +143,31 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ 		<< " exp " << exposure << " again " << again;
+ }
+ 
++/*
++ * Lux index, the brightness key of the stock tuning tables (lens shading, colour
++ * matrices, gamma): exposure time (us) x analogue gain in 1.03x steps above
++ * luxBase_, plus the stops auto exposure is still short when it has run out of
++ * exposure and gain. Smoothed so the tables follow the scene, not the noise.
++ */
++void Agc::updateLuxIndex(IPAContext &context, IPAFrameContext &frameContext,
++			 double extraStops)
++{
++	const auto &cfg = context.configuration.agc;
++	const double us = cfg.lineDuration.get<std::micro>() * frameContext.sensor.exposure;
++	const double e = std::max(us * std::max(frameContext.sensor.gain, 1.0), 1e-3);
++	const double step = std::log(1.03);
++	float idx = static_cast<float>(std::log(e / luxBase_) / step +
++				       extraStops * std::log(2.0) / step);
++	idx = std::clamp(idx, 0.0f, 1000.0f);
++
++	auto &lux = context.activeState.lux;
++	if (!lux.valid || std::abs(idx - lux.index) > 60.0f)
++		lux.index = idx;		/* a new scene or the first frame: jump */
++	else
++		lux.index += 0.25f * (idx - lux.index);
++	lux.valid = true;
++}
++
+ void Agc::process(IPAContext &context,
+ 		  [[maybe_unused]] const uint32_t frame,
+ 		  IPAFrameContext &frameContext,
+@@ -164,6 +190,7 @@ void Agc::process(IPAContext &context,
+ 	}
+ 
+ 	if (context.activeState.agc.pending || context.activeState.agc.manual) {
++		updateLuxIndex(context, frameContext, 0.0);
+ 		frameContext.sensor.exposure = context.activeState.agc.exposure;
+ 		frameContext.sensor.gain = context.activeState.agc.again;
+ 		context.activeState.agc.pending = false;
+@@ -214,6 +241,18 @@ void Agc::process(IPAContext &context,
+ 	}
+ 
+ 	float exposureMSV = (denom == 0 ? 0 : static_cast<float>(num) / denom);
++
++	/* Out of exposure and gain in the dark: the scene is darker than that */
++	const auto &cfg = context.configuration.agc;
++	double target = std::clamp(kExposureOptimal *
++					   std::pow(2.0, 0.6 * context.activeState.agc.ev),
++				   1.2, 4.6);
++	double extra = 0.0;
++	if (frameContext.sensor.exposure >= cfg.exposureMax &&
++	    frameContext.sensor.gain >= cfg.againMax * 0.98 && exposureMSV < target)
++		extra = std::min((target - exposureMSV) * kExpStopsPerBin, 4.0);
++	updateLuxIndex(context, frameContext, extra);
++
+ 	updateExposure(context, frameContext, exposureMSV);
+ }
+ 
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+index 3b54804..169bf2a 100644
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -30,6 +30,10 @@ public:
+ 		     ControlList &metadata) override;
+ 
+ private:
++	void updateLuxIndex(IPAContext &context, IPAFrameContext &frameContext,
++			    double extraStops);
++	double luxBase_ = 20.0;
++
+ 	void updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV);
+ };
+ 
+diff --git a/src/ipa/simple/algorithms/bands.h b/src/ipa/simple/algorithms/bands.h
+new file mode 100644
+index 0000000..d858905
+--- /dev/null
++++ b/src/ipa/simple/algorithms/bands.h
+@@ -0,0 +1,53 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Range-keyed tables (2026, OnePlus 10T port)
++ *
++ * Tuning tables keyed by ranges of a trigger value (lux index, colour
++ * temperature, gain), as in the stock tuning trees: inside a range its table
++ * applies, in the gap between two ranges the two are blended linearly, below
++ * the first or above the last range the nearest one applies.
++ */
++
++#pragma once
++
++#include <vector>
++
++namespace libcamera {
++
++namespace ipa::soft::algorithms {
++
++struct Band {
++	float lo;
++	float hi;
++};
++
++/*
++ * The one or two bands around v in bands (sorted by lo): the result is
++ * (1 - w1) * bands[i0] + w1 * bands[i1].
++ */
++static inline void bandBlend(const std::vector<Band> &bands, float v,
++			     unsigned int &i0, unsigned int &i1, float &w1)
++{
++	i0 = i1 = 0;
++	w1 = 0.0f;
++	if (bands.empty() || v <= bands[0].hi)
++		return;
++	for (unsigned int i = 0; i + 1 < bands.size(); i++) {
++		if (v <= bands[i + 1].lo) {
++			float span = bands[i + 1].lo - bands[i].hi;
++			i0 = i;
++			i1 = i + 1;
++			w1 = span > 0.0f ? (v - bands[i].hi) / span : 1.0f;
++			return;
++		}
++		if (v <= bands[i + 1].hi) {
++			i0 = i1 = i + 1;
++			return;
++		}
++	}
++	i0 = i1 = bands.size() - 1;
++}
++
++} /* namespace ipa::soft::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/blc.cpp b/src/ipa/simple/algorithms/blc.cpp
+index 677be56..eeb16f5 100644
+--- a/src/ipa/simple/algorithms/blc.cpp
++++ b/src/ipa/simple/algorithms/blc.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "blc.h"
+ 
++#include <cmath>
+ #include <numeric>
+ 
+ #include <libcamera/base/log.h>
+@@ -34,6 +35,22 @@ int BlackLevel::init([[maybe_unused]] IPAContext &context,
+ 		 */
+ 		definedLevel_ = blackLevel.value() >> 8;
+ 	}
++
++	/*
++	 * gains: [ g0, g1, ... ], levels: [ R Gr Gb B of g0, of g1, ... ] in
++	 * 10 bit codes: the stock black level rises with gain (64 up to 16x,
++	 * about 76 at 128x on the main camera). Linear between the points.
++	 */
++	std::vector<float> g = tuningData["gains"].get<std::vector<float>>().value_or(std::vector<float>{});
++	std::vector<float> l = tuningData["levels"].get<std::vector<float>>().value_or(std::vector<float>{});
++	if (!g.empty() && l.size() == 4 * g.size()) {
++		for (unsigned int i = 0; i < g.size(); i++) {
++			gains_.push_back(g[i]);
++			levels_.push_back({ l[4 * i] / 1023.0f,
++					    (l[4 * i + 1] + l[4 * i + 2]) / 2046.0f,
++					    l[4 * i + 3] / 1023.0f });
++		}
++	}
+ 	return 0;
+ }
+ 
+@@ -52,6 +69,24 @@ void BlackLevel::prepare(IPAContext &context,
+ 			 [[maybe_unused]] IPAFrameContext &frameContext,
+ 			 DebayerParams *params)
+ {
++	if (!gains_.empty() && definedLevel_.has_value()) {
++		/* the gain this frame is exposed with (the last one sent) */
++		const double gain = context.activeState.agc.valid ? context.activeState.agc.again : 1.0;
++		unsigned int i = 0;
++		while (i + 1 < gains_.size() && gain > gains_[i + 1])
++			i++;
++		std::array<float, 3> v = levels_[i];
++		if (i + 1 < gains_.size() && gain > gains_[i]) {
++			const float w = (gain - gains_[i]) / (gains_[i + 1] - gains_[i]);
++			for (unsigned int c = 0; c < 3; c++)
++				v[c] += w * (levels_[i + 1][c] - v[c]);
++		}
++		params->blackLevel = RGB<float>({ v[0], v[1], v[2] });
++		/* auto exposure and the statistics use the 8 bit green level */
++		context.activeState.blc.level = static_cast<uint8_t>(std::lround(v[1] * 255.0f));
++		return;
++	}
++
+ 	/* Latch the blacklevel gain so GPUISP can apply. */
+ 	params->blackLevel = RGB<float>(context.activeState.blc.level / 255.0f);
+ }
+diff --git a/src/ipa/simple/algorithms/blc.h b/src/ipa/simple/algorithms/blc.h
+index 2933ff1..f5e5dfa 100644
+--- a/src/ipa/simple/algorithms/blc.h
++++ b/src/ipa/simple/algorithms/blc.h
+@@ -7,8 +7,10 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <optional>
+ #include <stdint.h>
++#include <vector>
+ 
+ #include "algorithm.h"
+ 
+@@ -35,6 +37,9 @@ public:
+ 
+ private:
+ 	std::optional<uint8_t> definedLevel_;
++	/* optional black level by analogue gain: R, G, B in 0..1 of the 10 bit range */
++	std::vector<float> gains_;
++	std::vector<std::array<float, 3>> levels_;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/algorithms/ccm.cpp b/src/ipa/simple/algorithms/ccm.cpp
+index ace9c35..34ac2b0 100644
+--- a/src/ipa/simple/algorithms/ccm.cpp
++++ b/src/ipa/simple/algorithms/ccm.cpp
+@@ -8,6 +8,9 @@
+ 
+ #include "ccm.h"
+ 
++#include <cmath>
++#include <map>
++
+ #include <libcamera/base/log.h>
+ #include <libcamera/base/utils.h>
+ 
+@@ -36,6 +39,35 @@ int Ccm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
+ 		return ret;
+ 	}
+ 
++	/*
++	 * luxccms: the stock matrices by lux index band, each band a list of
++	 * points ct[i] with the matrix m[9 * i .. 9 * i + 8]; between bands the
++	 * two results are blended linearly in lux index. Dim light gets less
++	 * saturated matrices, so the chroma noise is not boosted.
++	 */
++	const ValueNode &lux = tuningData["luxccms"];
++	if (lux.isList()) {
++		for (const ValueNode &b : lux.asList()) {
++			std::vector<float> range = b["lux"].get<std::vector<float>>().value_or(std::vector<float>{});
++			std::vector<unsigned int> cts = b["ct"].get<std::vector<unsigned int>>().value_or(std::vector<unsigned int>{});
++			std::vector<float> m = b["m"].get<std::vector<float>>().value_or(std::vector<float>{});
++			if (range.size() != 2 || cts.empty() || m.size() != 9 * cts.size()) {
++				LOG(IPASoftCcm, Error) << "bad 'luxccms' entry";
++				return -EINVAL;
++			}
++			std::map<unsigned int, Matrix<float, 3, 3>> pts;
++			for (unsigned int i = 0; i < cts.size(); i++) {
++				Matrix<float, 3, 3> mat;
++				for (unsigned int j = 0; j < 9; j++)
++					mat[j / 3][j % 3] = m[9 * i + j];
++				pts[cts[i]] = mat;
++			}
++			luxBands_.push_back({ range[0], range[1] });
++			luxCcms_.emplace_back(std::move(pts));
++		}
++		LOG(IPASoftCcm, Debug) << luxBands_.size() << " lux bands of CCMs";
++	}
++
+ 	context.ccmEnabled = true;
+ 
+ 	return 0;
+@@ -46,11 +78,26 @@ void Ccm::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ {
+ 	const unsigned int ct = context.activeState.awb.temperatureK;
+ 
+-	/* Change CCM only on bigger temperature changes. */
++	const float lux = context.activeState.lux.valid
++				  ? context.activeState.lux.index : 250.0f;
++
++	/* Change CCM only on bigger temperature or brightness changes. */
+ 	if (!currentCcm_ ||
+-	    utils::abs_diff(ct, lastCt_) >= kTemperatureThreshold) {
+-		currentCcm_ = ccm_.getInterpolated(ct);
++	    utils::abs_diff(ct, lastCt_) >= kTemperatureThreshold ||
++	    (!luxBands_.empty() && std::abs(lux - lastLux_) >= 2.0f)) {
++		if (luxBands_.empty()) {
++			currentCcm_ = ccm_.getInterpolated(ct);
++		} else {
++			unsigned int j0, j1;
++			float w1;
++			bandBlend(luxBands_, lux, j0, j1, w1);
++			Matrix<float, 3, 3> m = luxCcms_[j0].getInterpolated(ct);
++			if (j1 != j0)
++				m = m * (1.0f - w1) + luxCcms_[j1].getInterpolated(ct) * w1;
++			currentCcm_ = m;
++		}
+ 		lastCt_ = ct;
++		lastLux_ = lux;
+ 	}
+ 
+ 	context.activeState.combinedMatrix =
+diff --git a/src/ipa/simple/algorithms/ccm.h b/src/ipa/simple/algorithms/ccm.h
+index b20a7da..2181297 100644
+--- a/src/ipa/simple/algorithms/ccm.h
++++ b/src/ipa/simple/algorithms/ccm.h
+@@ -8,12 +8,14 @@
+ #pragma once
+ 
+ #include <optional>
++#include <vector>
+ 
+ #include "libcamera/internal/matrix.h"
+ 
+ #include <libipa/interpolator.h>
+ 
+ #include "algorithm.h"
++#include "bands.h"
+ 
+ namespace libcamera {
+ 
+@@ -37,7 +39,11 @@ public:
+ 
+ private:
+ 	unsigned int lastCt_;
++	float lastLux_ = -1000.0f;
+ 	Interpolator<Matrix<float, 3, 3>> ccm_;
++	/* optional: one interpolator over colour temperature per lux index band */
++	std::vector<Band> luxBands_;
++	std::vector<Interpolator<Matrix<float, 3, 3>>> luxCcms_;
+ 	std::optional<Matrix<float, 3, 3>> currentCcm_;
+ };
+ 
+diff --git a/src/ipa/simple/algorithms/lsc.cpp b/src/ipa/simple/algorithms/lsc.cpp
+index 8f2873e..b2f0b02 100644
+--- a/src/ipa/simple/algorithms/lsc.cpp
++++ b/src/ipa/simple/algorithms/lsc.cpp
+@@ -9,15 +9,29 @@
+  *       r: [ 221 gains ]      # row-major from the top left, >= 1.0
+  *       g: [ 221 gains ]
+  *       b: [ 221 gains ]
++ *       tables:               # optional: tables by lux index and colour
++ *         - lux: [ lo, hi ]   # temperature; replaces r, g, b when present
++ *           ct: [ lo, hi ]
++ *           r: [ 221 gains ]
++ *           g: [ 221 gains ]
++ *           b: [ 221 gains ]
++ *
++ * With tables, the gains follow the scene the way the stock tuning trees do:
++ * inside a range its table, between two ranges a linear blend, outside the
++ * nearest. Stock flattens the correction in dim light (corner gains of 4 to 5
++ * in bright light, 1.0 in the dark), so the corners are not amplified into
++ * noise.
+  */
+ 
+ #include "lsc.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <errno.h>
+ #include <vector>
+ 
+ #include <libcamera/base/log.h>
++#include <libcamera/base/utils.h>
+ 
+ namespace libcamera {
+ 
+@@ -25,6 +39,27 @@ namespace ipa::soft::algorithms {
+ 
+ LOG_DEFINE_CATEGORY(IPASoftLsc)
+ 
++int LensShading::readTable(const ValueNode &node, Table &r, Table &g, Table &b)
++{
++	Table *tables[] = { &r, &g, &b };
++	const char *names[] = { "r", "g", "b" };
++	for (unsigned int c = 0; c < 3; c++) {
++		std::vector<float> v =
++			node[names[c]].get<std::vector<float>>().value_or(
++				std::vector<float>{});
++		if (v.size() != DebayerParams::kLscGridSize) {
++			LOG(IPASoftLsc, Error)
++				<< "'" << names[c] << "' needs "
++				<< DebayerParams::kLscGridSize << " values, got "
++				<< v.size();
++			return -EINVAL;
++		}
++		for (unsigned int i = 0; i < v.size(); i++)
++			(*tables[c])[i] = 1.0f + strength_ * (std::max(v[i], 0.0f) - 1.0f);
++	}
++	return 0;
++}
++
+ int LensShading::init([[maybe_unused]] IPAContext &context,
+ 		      const ValueNode &tuningData)
+ {
+@@ -40,34 +75,103 @@ int LensShading::init([[maybe_unused]] IPAContext &context,
+ 		return -EINVAL;
+ 	}
+ 
+-	const float strength = tuningData["strength"].get<float>(1.0f);
++	strength_ = tuningData["strength"].get<float>(1.0f);
+ 
+-	Table *tables[] = { &r_, &g_, &b_ };
+-	const char *names[] = { "r", "g", "b" };
+-	for (unsigned int c = 0; c < 3; c++) {
+-		std::vector<float> v =
+-			tuningData[names[c]].get<std::vector<float>>().value_or(
+-				std::vector<float>{});
+-		if (v.size() != DebayerParams::kLscGridSize) {
+-			LOG(IPASoftLsc, Error)
+-				<< "'" << names[c] << "' needs "
+-				<< DebayerParams::kLscGridSize << " values, got "
+-				<< v.size();
+-			return -EINVAL;
++	int ret = readTable(tuningData, r_, g_, b_);
++	if (ret)
++		return ret;
++
++	const ValueNode &tables = tuningData["tables"];
++	if (tables.isList()) {
++		for (const ValueNode &t : tables.asList()) {
++			std::vector<float> lux = t["lux"].get<std::vector<float>>().value_or(std::vector<float>{});
++			std::vector<float> ct = t["ct"].get<std::vector<float>>().value_or(std::vector<float>{});
++			if (lux.size() != 2 || ct.size() != 2) {
++				LOG(IPASoftLsc, Error) << "a table needs 'lux' and 'ct' ranges";
++				return -EINVAL;
++			}
++			Entry e;
++			e.ct = { ct[0], ct[1] };
++			ret = readTable(t, e.r, e.g, e.b);
++			if (ret)
++				return ret;
++
++			auto it = std::find_if(sets_.begin(), sets_.end(), [&](const LuxSet &s) {
++				return s.lux.lo == lux[0] && s.lux.hi == lux[1];
++			});
++			if (it == sets_.end()) {
++				sets_.push_back({ { lux[0], lux[1] }, {}, {} });
++				it = sets_.end() - 1;
++			}
++			it->entries.push_back(e);
++		}
++
++		std::sort(sets_.begin(), sets_.end(), [](const LuxSet &a, const LuxSet &b) {
++			return a.lux.lo < b.lux.lo;
++		});
++		for (LuxSet &s : sets_) {
++			std::sort(s.entries.begin(), s.entries.end(), [](const Entry &a, const Entry &b) {
++				return a.ct.lo < b.ct.lo;
++			});
++			for (const Entry &e : s.entries)
++				s.cts.push_back(e.ct);
++			luxBands_.push_back(s.lux);
+ 		}
+-		for (unsigned int i = 0; i < v.size(); i++)
+-			(*tables[c])[i] = 1.0f + strength * (std::max(v[i], 0.0f) - 1.0f);
+ 	}
+ 
+-	LOG(IPASoftLsc, Debug) << "Lens shading table loaded, strength " << strength;
++	LOG(IPASoftLsc, Debug)
++		<< "Lens shading loaded, strength " << strength_ << ", "
++		<< sets_.size() << " lux bands";
+ 	return 0;
+ }
+ 
+-void LensShading::prepare([[maybe_unused]] IPAContext &context,
++void LensShading::blendSet(const LuxSet &set, unsigned int ct, float w,
++			   Table &r, Table &g, Table &b) const
++{
++	unsigned int i0, i1;
++	float w1;
++	bandBlend(set.cts, static_cast<float>(ct), i0, i1, w1);
++	const Entry &e0 = set.entries[i0];
++	const Entry &e1 = set.entries[i1];
++	const float a = w * (1.0f - w1), c = w * w1;
++	for (unsigned int i = 0; i < DebayerParams::kLscGridSize; i++) {
++		r[i] += a * e0.r[i] + c * e1.r[i];
++		g[i] += a * e0.g[i] + c * e1.g[i];
++		b[i] += a * e0.b[i] + c * e1.b[i];
++	}
++}
++
++void LensShading::prepare(IPAContext &context,
+ 			  [[maybe_unused]] const uint32_t frame,
+ 			  [[maybe_unused]] IPAFrameContext &frameContext,
+ 			  DebayerParams *params)
+ {
++	if (!sets_.empty()) {
++		const float lux = context.activeState.lux.valid
++					  ? context.activeState.lux.index : 250.0f;
++		const unsigned int ct = context.activeState.awb.temperatureK
++						? context.activeState.awb.temperatureK : 5000;
++
++		/* Recompute only on a visible change: the GPU re-uploads on any change */
++		if (std::abs(lux - lastLux_) >= 2.0f ||
++		    utils::abs_diff(ct, lastCt_) >= 100) {
++			unsigned int j0, j1;
++			float w1;
++			bandBlend(luxBands_, lux, j0, j1, w1);
++			r_.fill(0.0f);
++			g_.fill(0.0f);
++			b_.fill(0.0f);
++			blendSet(sets_[j0], ct, 1.0f - w1, r_, g_, b_);
++			if (j1 != j0)
++				blendSet(sets_[j1], ct, w1, r_, g_, b_);
++			lastLux_ = lux;
++			lastCt_ = ct;
++			LOG(IPASoftLsc, Debug)
++				<< "lux index " << lux << " ct " << ct
++				<< ": corner gains " << r_[0] << " " << g_[0] << " " << b_[0];
++		}
++	}
++
+ 	params->lscEnabled = true;
+ 	params->lscR = r_;
+ 	params->lscG = g_;
+diff --git a/src/ipa/simple/algorithms/lsc.h b/src/ipa/simple/algorithms/lsc.h
+index f8422e8..d493a7a 100644
+--- a/src/ipa/simple/algorithms/lsc.h
++++ b/src/ipa/simple/algorithms/lsc.h
+@@ -6,10 +6,12 @@
+ #pragma once
+ 
+ #include <array>
++#include <vector>
+ 
+ #include "libcamera/internal/software_isp/debayer_params.h"
+ 
+ #include "algorithm.h"
++#include "bands.h"
+ 
+ namespace libcamera {
+ 
+@@ -29,9 +31,30 @@ public:
+ 
+ private:
+ 	using Table = std::array<float, DebayerParams::kLscGridSize>;
++	struct Entry {
++		Band ct;
++		Table r, g, b;
++	};
++	/* tables keyed by lux index band, each a list keyed by colour temperature band */
++	struct LuxSet {
++		Band lux;
++		std::vector<Entry> entries;
++		std::vector<Band> cts;
++	};
++
++	int readTable(const ValueNode &node, Table &r, Table &g, Table &b);
++	void blendSet(const LuxSet &set, unsigned int ct, float w,
++		      Table &r, Table &g, Table &b) const;
++
++	float strength_ = 1.0f;
+ 	Table r_;
+ 	Table g_;
+ 	Table b_;
++
++	std::vector<LuxSet> sets_;
++	std::vector<Band> luxBands_;
++	float lastLux_ = -1000.0f;
++	unsigned int lastCt_ = 0;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
+index 3e593d4..106f101 100644
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -29,6 +29,8 @@ struct IPASessionConfiguration {
+ 		int32_t exposureMin, exposureMax;
+ 		double againMin, againMax, again10, againMinStep;
+ 		utils::Duration lineDuration;
++		/* exposure time (us) x gain of lux index 0, see Agc */
++		double luxIndexBase;
+ 	} agc;
+ 	struct {
+ 		std::optional<uint8_t> level;
+@@ -48,6 +50,15 @@ struct IPAActiveState {
+ 		bool pending;
+ 	} agc;
+ 
++	/*
++	 * Scene brightness as the stock tuning tables are keyed: 1.03x steps of
++	 * exposure time x gain above a base, 1 (sun) to about 500 (dark).
++	 */
++	struct {
++		float index;
++		bool valid;
++	} lux;
++
+ 	struct {
+ 		uint8_t level;
+ 		int32_t lastExposure;
+diff --git a/src/libcamera/shaders/bayer_10p_hq.frag b/src/libcamera/shaders/bayer_10p_hq.frag
+index 9878781..2a803f3 100644
+--- a/src/libcamera/shaders/bayer_10p_hq.frag
++++ b/src/libcamera/shaders/bayer_10p_hq.frag
+@@ -39,6 +39,19 @@ uniform float gamma;
+ uniform float contrastExp;
+ uniform sampler2D lsc;
+ uniform float lsc_on;
++/*
++ * Output curve: 257 points over the linear input, 16 bit (r = high byte,
++ * g = low byte; linear filtering of both bytes is exact), used in place of
++ * the power gamma when lut_on is 1.
++ */
++uniform sampler2D gamma_lut;
++uniform float lut_on;
++
++float lutOf(float x)
++{
++	vec4 t = texture2D(gamma_lut, vec2((x * 256.0 + 0.5) / 257.0, 0.5));
++	return (t.r * 65280.0 + t.g * 255.0) / 65535.0;
++}
+ 
+ /* input pixels per output pixel (1 / scale) and the crop offset used at 1:1 */
+ uniform float ds;
+@@ -240,7 +253,7 @@ void main(void)
+ 		vec2 lscSize = vec2(17.0, 13.0);
+ 		vec2 np = pos / tex_size;
+ 		vec2 lscCoord = (np * (lscSize - 1.0) + 0.5) / lscSize;
+-		rgb *= 1.0 + 7.0 * texture2D(lsc, lscCoord).rgb;
++		rgb *= exp2(3.0 * texture2D(lsc, lscCoord).rgb);
+ 	}
+ 
+ 	/* White balance, saturating each channel at the sensor range */
+@@ -253,7 +266,10 @@ void main(void)
+ 	rgb.g = apply_contrast(rgb.g);
+ 	rgb.b = apply_contrast(rgb.b);
+ 
+-	rgb = pow(rgb, vec3(gamma));
++	if (lut_on > 0.5)
++		rgb = vec3(lutOf(rgb.r), lutOf(rgb.g), lutOf(rgb.b));
++	else
++		rgb = pow(rgb, vec3(gamma));
+ 
+ 	/* Dither below one 8 bit step so smooth gradients do not band */
+ 	/*
+diff --git a/src/libcamera/shaders/bayer_1x_packed.frag b/src/libcamera/shaders/bayer_1x_packed.frag
+index ba4442b..0b260c5 100644
+--- a/src/libcamera/shaders/bayer_1x_packed.frag
++++ b/src/libcamera/shaders/bayer_1x_packed.frag
+@@ -70,9 +70,22 @@ uniform mat3 ccm;
+ uniform vec3 blacklevel;
+ uniform float gamma;
+ uniform float contrastExp;
+-/* lens shading gains on a coarse grid, gain = 1 + 7 * value; lsc_on 0 or 1 */
++/* lens shading gains on a coarse grid, gain = 2^(3 * value); lsc_on 0 or 1 */
+ uniform sampler2D lsc;
+ uniform float lsc_on;
++/*
++ * Output curve: 257 points over the linear input, 16 bit (r = high byte,
++ * g = low byte; linear filtering of both bytes is exact), used in place of
++ * the power gamma when lut_on is 1.
++ */
++uniform sampler2D gamma_lut;
++uniform float lut_on;
++
++float lutOf(float x)
++{
++	vec4 t = texture2D(gamma_lut, vec2((x * 256.0 + 0.5) / 257.0, 0.5));
++	return (t.r * 65280.0 + t.g * 255.0) / 65535.0;
++}
+ 
+ float apply_contrast(float value)
+ {
+@@ -243,7 +256,7 @@ void main(void)
+ 		vec2 lscSize = vec2(17.0, 13.0);
+ 		vec2 pos = (center_pixel + 0.5) / tex_size;
+ 		vec2 lscCoord = (pos * (lscSize - 1.0) + 0.5) / lscSize;
+-		rgb *= 1.0 + 7.0 * texture2D(lsc, lscCoord).rgb;
++		rgb *= exp2(3.0 * texture2D(lsc, lscCoord).rgb);
+ 	}
+ 
+ 	/* Apply AWB gains, and saturate each channel at sensor range */
+@@ -262,7 +275,10 @@ void main(void)
+ 	rgb.b = apply_contrast(rgb.b);
+ 
+ 	/* Apply gamma after colour correction */
+-	rgb = pow(rgb, vec3(gamma));
++	if (lut_on > 0.5)
++		rgb = vec3(lutOf(rgb.r), lutOf(rgb.g), lutOf(rgb.b));
++	else
++		rgb = pow(rgb, vec3(gamma));
+ 
+ #if defined (SWAP_BLUE)
+ 	gl_FragColor = vec4(rgb.bgr, 1.0);
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 497a05e..84ed24f 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -9,6 +9,8 @@
+ 
+ #include "debayer_egl.h"
+ 
++#include <cmath>
++
+ #include <algorithm>
+ #include <assert.h>
+ #include <memory>
+@@ -123,6 +125,8 @@ int DebayerEGL::getShaderVariableLocations(void)
+ 	contrastExpUniformDataIn_ = glGetUniformLocation(programId_, "contrastExp");
+ 	lscUniformDataIn_ = glGetUniformLocation(programId_, "lsc");
+ 	lscOnUniformDataIn_ = glGetUniformLocation(programId_, "lsc_on");
++	lutUniformDataIn_ = glGetUniformLocation(programId_, "gamma_lut");
++	lutOnUniformDataIn_ = glGetUniformLocation(programId_, "lut_on");
+ 	dsUniform_ = glGetUniformLocation(programId_, "ds");
+ 	dbgUniform_ = glGetUniformLocation(programId_, "dbg");
+ 	srcOffUniform_ = glGetUniformLocation(programId_, "src_off");
+@@ -543,6 +547,17 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 		glUniform1f(lscOnUniformDataIn_, params.lscEnabled && lscTexture_ ? 1.0f : 0.0f);
+ 	}
+ 
++	/* Output curve from the tuning (lux keyed), else the power gamma */
++	if (lutUniformDataIn_ >= 0 && lutOnUniformDataIn_ >= 0) {
++		if (params.gammaLutEnabled) {
++			updateLutTexture(params);
++			glActiveTexture(GL_TEXTURE3);
++			glBindTexture(GL_TEXTURE_2D, lutTexture_);
++			glUniform1i(lutUniformDataIn_, 3);
++		}
++		glUniform1f(lutOnUniformDataIn_, params.gammaLutEnabled && lutTexture_ ? 1.0f : 0.0f);
++	}
++
+ 	return;
+ }
+ 
+@@ -566,8 +581,13 @@ void DebayerEGL::updateLscTexture(const DebayerParams &params)
+ 	}
+ 
+ 	std::array<uint8_t, gw * gh * 4> data;
++	/*
++	 * gain = 2^(3 * value): the same relative precision (0.4% at most)
++	 * at every gain. The linear 1 + 7 * value code stepped 2.7% at a gain
++	 * of 1, which is where the centre of the frame and the dark tables sit.
++	 */
+ 	auto enc = [](float g) {
+-		float v = (std::clamp(g, 1.0f, 8.0f) - 1.0f) / 7.0f;
++		float v = std::log2(std::clamp(g, 1.0f, 8.0f)) / 3.0f;
+ 		return static_cast<uint8_t>(v * 255.0f + 0.5f);
+ 	};
+ 	for (unsigned int i = 0; i < gw * gh; i++) {
+@@ -589,6 +609,41 @@ void DebayerEGL::updateLscTexture(const DebayerParams &params)
+ 	lscUploaded_ = true;
+ }
+ 
++void DebayerEGL::updateLutTexture(const DebayerParams &params)
++{
++	constexpr unsigned int n = DebayerParams::kGammaLutSize;
++
++	if (lutTexture_ && params.gammaLut == lut_)
++		return;
++
++	if (!lutTexture_) {
++		glGenTextures(1, &lutTexture_);
++		glActiveTexture(GL_TEXTURE3);
++		glBindTexture(GL_TEXTURE_2D, lutTexture_);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++	}
++
++	/* 16 bit per point: high byte in r, low byte in g */
++	std::array<uint8_t, n * 4> data;
++	for (unsigned int i = 0; i < n; i++) {
++		unsigned int v = static_cast<unsigned int>(std::clamp(params.gammaLut[i], 0.0f, 1.0f) * 65535.0f + 0.5f);
++		data[i * 4 + 0] = v >> 8;
++		data[i * 4 + 1] = v & 0xff;
++		data[i * 4 + 2] = 0;
++		data[i * 4 + 3] = 255;
++	}
++
++	glActiveTexture(GL_TEXTURE3);
++	glBindTexture(GL_TEXTURE_2D, lutTexture_);
++	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, n, 1, 0, GL_RGBA,
++		     GL_UNSIGNED_BYTE, data.data());
++	lut_ = params.gammaLut;
++}
++
+ eGLImage *DebayerEGL::getCachedInputFrameBuffer(FrameBuffer *input, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer)
+ {
+ 	const SharedFD &fd = input->planes()[0].fd;
+@@ -786,6 +841,7 @@ int DebayerEGL::start()
+ 	/* A new context: the old lens shading texture went with the old one */
+ 	lscTexture_ = 0;
+ 	lscUploaded_ = false;
++	lutTexture_ = 0;
+ 
+ 	if (initBayerShaders(inputPixelFormat_, outputPixelFormat_))
+ 		return -EINVAL;
+@@ -803,6 +859,10 @@ void DebayerEGL::stop()
+ 		lscTexture_ = 0;
+ 		lscUploaded_ = false;
+ 	}
++	if (lutTexture_) {
++		glDeleteTextures(1, &lutTexture_);
++		lutTexture_ = 0;
++	}
+ 
+ 	if (programId_)
+ 		glDeleteProgram(programId_);
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index 9b5adba..1ada6ae 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -127,6 +127,13 @@ private:
+ 	std::array<float, DebayerParams::kLscGridSize> lscB_{};
+ 	void updateLscTexture(const DebayerParams &params);
+ 
++	/* Output curve: a 257 x 1 RGBA texture, 16 bit per point in r (high) and g (low) */
++	GLint lutUniformDataIn_ = -1;
++	GLint lutOnUniformDataIn_ = -1;
++	GLuint lutTexture_ = 0;
++	std::array<float, DebayerParams::kGammaLutSize> lut_{};
++	void updateLutTexture(const DebayerParams &params);
++
+ 	Size nativeOutputSize_;
+ 	Rectangle window_;
+ 	std::unique_ptr<SwStatsCpu> stats_;

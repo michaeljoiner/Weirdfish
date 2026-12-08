@@ -1,0 +1,11 @@
+# Managed by the phone guardrails. Root-owned, mode 0440. On every image.
+#
+# The phone's own features (Updates, Storage, Diagnostics, Android apps, the
+# flashlight) get root only through phone-core, which takes a short list of
+# fixed actions with checked arguments (phone-core --help). The wide rule for
+# the coding agents is 20-phone-agents; a release image has it only after the
+# owner turns Agents on (phone-setup, op "agents-root").
+Defaults env_reset
+Defaults!/usr/local/sbin/phone-core !requiretty
+Defaults:phoneuser timestamp_timeout=0
+phoneuser ALL=(root) NOPASSWD: /usr/local/sbin/phone-core *

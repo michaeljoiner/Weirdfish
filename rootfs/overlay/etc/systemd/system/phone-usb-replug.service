@@ -1,0 +1,6 @@
+[Unit]
+Description=Re-enumerate the USB gadget if it did not enumerate after a plug (fallback)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/phone-usb-replug

@@ -1,0 +1,108 @@
+From: hwparity <noreply@example.invalid>
+Date: Sun, 15 Nov 2026 09:30:00 -0800
+Subject: [PATCH] watchdog: gunyah: make the bark's backtraces reach the console, add blocked tasks
+
+Applies on top of 0165 (one-shot bark test).
+
+2026-11-14 23:34 (#185) was the first bark that printed. The serial console
+got the bark line, then "Kernel panic - not syncing: Gunyah watchdog bark
+(NMI)" 16 ms later with the panic's own trace of CPU 0 (a WebKit process in
+user mode), and nothing from trigger_all_cpu_backtrace() in between. The
+command line has "quiet", so the console level is 4 and the backtraces
+(KERN_WARNING header, KERN_DEFAULT stack) are below it; panic() raises the
+level only afterwards. Most likely another CPU that held the console had
+already passed over the records by then (not proven; no other explanation
+fits the 16 ms gap). The
+question that bark could have answered, what the other seven CPUs were
+doing and why systemd stopped pinging, stayed open.
+
+- Raise the console level before the backtraces.
+- After them, print every task in uninterruptible sleep with its stack
+  (bark_dump=2, the default; 1 = backtraces only, 0 = neither). Built-in
+  only: show_state_filter() is not exported.
+- Ping again after the dump, so the panic's own output (trace buffers on
+  ftrace_dump_on_oops, panic_sys_info) has a full period before the bite.
+- The bark line says which CPU took it and whether as NMI.
+- The 0165 test path (bark_test=1) runs the same dump without the panic, so
+  the output path can be checked on a live phone. It leaves the console
+  verbose; `dmesg -n 4` restores it.
+
+Draft (2026-11-15), made against v7.3-rc7 gunyah_wdt.c with the port's
+0002, 0003, 0005, 0048, 0130, 0138, 0144 and 0165 applied. Not in the
+series, not flashed.
+---
+--- a/drivers/watchdog/gunyah_wdt.c	2026-11-15 06:43:08
++++ b/drivers/watchdog/gunyah_wdt.c	2026-11-15 06:43:37
+@@ -12,6 +12,8 @@
+ #include <linux/mod_devicetable.h>
+ #include <linux/nmi.h>
+ #include <linux/platform_device.h>
++#include <linux/sched.h>
++#include <linux/sched/debug.h>
+ #include <linux/watchdog.h>
+ #include <asm/irq_regs.h>
+ 
+@@ -61,6 +63,14 @@
+  */
+ static bool bark_test;
+ module_param(bark_test, bool, 0600);
++
++/*
++ * What the bark prints before the panic: 1 = every CPU's backtrace, 2 = also
++ * the stack of every task in uninterruptible sleep (who waits on what).
++ * With bark_test set the same dump runs without the panic.
++ */
++static unsigned int bark_dump = 2;
++module_param(bark_dump, uint, 0600);
+ MODULE_PARM_DESC(bark_test, "Log the next bark and carry on instead of panicking (one shot)");
+ 
+ /**
+@@ -170,6 +180,27 @@
+ 		return 0;
+ 
+ 	return wdd->timeout - seconds_since_last_ping;
++}
++
++static void gunyah_wdt_bark_dump(void)
++{
++	if (!bark_dump)
++		return;
++	/*
++	 * "quiet" leaves the console at loglevel 4. The backtraces are
++	 * KERN_WARNING and KERN_DEFAULT: on 2026-11-14 the bark line and the
++	 * panic reached the serial console 16 ms apart with nothing between
++	 * them. Open the console first; nothing lowers it again before the
++	 * reset.
++	 */
++	console_verbose();
++	trigger_all_cpu_backtrace();
++#if IS_BUILTIN(CONFIG_GUNYAH_WATCHDOG)
++	if (bark_dump >= 2) {
++		pr_emerg("gunyah-wdt: tasks in uninterruptible sleep follow\n");
++		show_state_filter(TASK_UNINTERRUPTIBLE);
++	}
++#endif
+ }
+ 
+ static irqreturn_t gunyah_wdt_bark_irq(int irq, void *data)
+@@ -182,11 +213,18 @@
+ 		WRITE_ONCE(bark_test, false);
+ 		pr_emerg("gunyah-wdt: bark test: delivered on CPU %d (%s), no panic\n",
+ 			 raw_smp_processor_id(), in_nmi() ? "NMI" : "IRQ");
++		gunyah_wdt_bark_dump();
+ 		return IRQ_HANDLED;
+ 	}
+-	pr_emerg("gunyah-wdt: bark: no ping for %u of %u s, backtraces follow\n",
++	pr_emerg("gunyah-wdt: bark on CPU %d (%s): no ping for %u of %u s, backtraces follow\n",
++		 raw_smp_processor_id(), in_nmi() ? "NMI" : "IRQ",
+ 		 wdd->timeout / 4 * 3, wdd->timeout);
+-	trigger_all_cpu_backtrace();
++	gunyah_wdt_bark_dump();
++	/*
++	 * The dump waits up to 10 s for a CPU that does not answer. Give the
++	 * panic's own output (trace buffers, panic_sys_info) a full period.
++	 */
++	gunyah_wdt_ping(wdd);
+ 	if (in_nmi())
+ 		nmi_panic(get_irq_regs(), "Gunyah watchdog bark (NMI)");
+ 	else

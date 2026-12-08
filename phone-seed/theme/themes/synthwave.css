@@ -1,0 +1,45 @@
+/* name: Synthwave, mode: dark, accent: #FF4FD8 */
+:root {
+  --bg: #120A24;
+  --bg-outer: #0B0618;
+  --surface: #1B1033;
+  --surface-2: #2A1850;
+  --surface-3: #1D1236;
+  --card: #170D2D;
+  --border: #2E1B55;
+  --border-2: #3A2268;
+  --track: #2E1B55;
+  --dot-off: #4A2D80;
+  --text: #F4E9FF;
+  --text-dim: #A58FD0;
+  --text-dim-2: #C0A9E8;
+  --text-dim-3: #9484BA;
+  --text-dim-4: #9583C0;
+  --text-dim-5: #9A85C8;
+  --text-label: #D8C7F5;
+  --accent: #FF4FD8;
+  --accent-text: #1A0620;
+  --danger: #FF5C7A;
+  --ok: #3DF5D0;
+  --tile-from: #3A2268;
+  --tile-to: #1B1033;
+  --tile-border: rgba(61, 245, 208, 0.28);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --wallpaper: radial-gradient(120% 55% at 50% 110%, #3B1070 0%, transparent 60%), linear-gradient(var(--bg), var(--bg));
+}

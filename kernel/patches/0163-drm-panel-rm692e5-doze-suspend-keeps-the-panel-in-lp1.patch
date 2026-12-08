@@ -1,0 +1,154 @@
+From: kernel lane <noreply@anthropic.com>
+Subject: [PATCH] drm/panel: rm692e5-oneplus: doze suspend keeps the panel in lp1
+
+issue #794009ad (spec: media-1103.md section 8). AOD today keeps the whole
+display path and the SoC awake (~1.9 W on USB). With the new sysfs knob
+"doze_suspend" set and the panel in AOD (aod 1), a suspend to idle leaves the
+panel powered and out of reset in its idle mode, showing the last frame from
+its own RAM, while the DSI host, the PHY, the DPU and the MDSS go down as for
+a screen off. The backlight blank before unprepare is skipped so the AOD level
+stays. prepare() after resume takes the panel back without reset or init; the
+next commit draws the next AOD frame, and aod 0 (nolp) wakes it as today.
+
+The suspend is told apart from a plain screen off with pm_suspend_target_state:
+msm turns the display off from its dev_pm_ops .prepare and back on from
+.complete, inside the window where it is PM_SUSPEND_TO_IDLE.
+
+Default off: nothing changes until userspace writes 1. Rollback at runtime:
+echo 0 > /sys/bus/mipi-dsi/devices/*/doze_suspend.
+---
+--- a/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c	2026-11-03 15:25:44
++++ b/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c	2026-11-03 15:26:04
+@@ -22,6 +22,7 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/suspend.h>
+ #include <linux/sysfs.h>
+ #include <linux/workqueue.h>
+ #include <video/mipi_display.h>
+@@ -71,6 +72,16 @@
+ 	bool touch_raise;
+ 	struct input_handler touch_handler;
+ 	struct work_struct raise_work;
++	/*
++	 * Doze suspend (sysfs "doze_suspend", default off, issue #794009ad). With it set and
++	 * the panel in AOD, a system suspend (s2idle) keeps the panel powered in its idle mode,
++	 * showing the last frame from its own RAM, while the DSI host, the PHY, the DPU and the
++	 * MDSS power down as for a screen off. retained marks a panel left on that way: the
++	 * next prepare() only takes it back (no reset, no init), so it stays in lp1 and the
++	 * next commit draws the next AOD frame. Both under aod_lock.
++	 */
++	bool doze_suspend;
++	bool retained;
+ };
+ 
+ /*
+@@ -102,6 +113,20 @@
+ }
+ 
+ /*
++ * True while a system suspend to idle takes the display down with the panel in AOD and
++ * doze_suspend set. msm turns the display off from its dev_pm_ops .prepare
++ * (drm_mode_config_helper_suspend), which runs after pm_suspend_target_state is set, and
++ * back on from .complete, before it is cleared. A plain screen off (DPMS) is not a suspend.
++ */
++static bool oneplus_boe_rm692e5_dozing(struct oneplus_boe_rm692e5 *ctx)
++{
++	lockdep_assert_held(&ctx->aod_lock);
++
++	return ctx->doze_suspend && ctx->aod &&
++	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
++}
++
++/*
+  * Downstream qcom,mdss-dsi-reset-sequence = <1 10  0 5  1 32> (level, ms
+  * pairs, level 1 = line high = released): high 10 ms, low 5 ms, high 32 ms.
+  */
+@@ -656,11 +681,36 @@
+ }
+ static DEVICE_ATTR_RW(touch_raise);
+ 
++static ssize_t doze_suspend_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct oneplus_boe_rm692e5 *ctx = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(ctx->doze_suspend));
++}
++
++static ssize_t doze_suspend_store(struct device *dev, struct device_attribute *attr,
++				  const char *buf, size_t len)
++{
++	struct oneplus_boe_rm692e5 *ctx = dev_get_drvdata(dev);
++	bool on;
++	int ret;
++
++	ret = kstrtobool(buf, &on);
++	if (ret)
++		return ret;
++	mutex_lock(&ctx->aod_lock);
++	ctx->doze_suspend = on;
++	mutex_unlock(&ctx->aod_lock);
++	return len;
++}
++static DEVICE_ATTR_RW(doze_suspend);
++
+ static struct attribute *oneplus_boe_rm692e5_attrs[] = {
+ 	&dev_attr_aod.attr,
+ 	&dev_attr_refresh.attr,
+ 	&dev_attr_refresh_max.attr,
+ 	&dev_attr_touch_raise.attr,
++	&dev_attr_doze_suspend.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(oneplus_boe_rm692e5);
+@@ -699,6 +749,21 @@
+ 	struct device *dev = &ctx->dsi->dev;
+ 	int ret;
+ 
++	/*
++	 * Doze suspend left the panel powered, out of reset and in lp1: the DSI host is up again
++	 * (prepare_prev_first), so take it back as it is. Its init, its PPS and the refresh
++	 * register are still in place; bd and aod_wait_ms were kept.
++	 */
++	mutex_lock(&ctx->aod_lock);
++	if (ctx->retained) {
++		ctx->retained = false;
++		ctx->prepared = true;
++		mutex_unlock(&ctx->aod_lock);
++		dev_dbg(dev, "doze: panel taken back in lp1\n");
++		return 0;
++	}
++	mutex_unlock(&ctx->aod_lock);
++
+ 	ret = regulator_bulk_enable(ARRAY_SIZE(oneplus_boe_rm692e5_supplies),
+ 				    ctx->supplies);
+ 	if (ret < 0) {
+@@ -740,6 +805,14 @@
+ 	int ret;
+ 
+ 	mutex_lock(&ctx->aod_lock);
++	if (oneplus_boe_rm692e5_dozing(ctx)) {
++		/* no display off, no sleep in, rails and reset left as they are */
++		ctx->prepared = false;
++		ctx->retained = true;
++		mutex_unlock(&ctx->aod_lock);
++		dev_dbg(dev, "doze: panel kept in lp1 across suspend\n");
++		return 0;
++	}
+ 	ctx->prepared = false;
+ 	ctx->aod = false;
+ 	ret = oneplus_boe_rm692e5_off(ctx);
+@@ -887,7 +960,11 @@
+ 	unsigned long lpm;
+ 
+ 	mutex_lock(&ctx->aod_lock);
+-	if (ctx->prepared) {
++	/*
++	 * drm_panel_disable() blanks the backlight before unprepare(): in a doze suspend the
++	 * AOD level stays, and drm_panel_enable() writes it again after resume.
++	 */
++	if (ctx->prepared && !(backlight_is_blank(bl) && oneplus_boe_rm692e5_dozing(ctx))) {
+ 		lpm = oneplus_boe_rm692e5_bl_begin(ctx, &dsi_ctx);
+ 		mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, dbv, sizeof(dbv));
+ 		oneplus_boe_rm692e5_bl_end(ctx, lpm);

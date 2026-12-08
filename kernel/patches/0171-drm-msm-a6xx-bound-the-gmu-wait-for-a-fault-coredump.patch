@@ -1,0 +1,74 @@
+From: gpu2 lane <draft>
+Subject: [PATCH] drm/msm/a6xx: bound the GMU wait for a fault coredump
+
+drm/msm/a6xx: bound the GMU wait for a fault coredump
+
+When an OOB request or an HFI message times out while fault_coredump_done
+is not done, a6xx_gmu_set_oob() and a6xx_hfi_wait_for_msg_interrupt() wait
+for it without a timeout. adreno_fault_handler() re-arms that completion
+and then takes gpu->lock in msm_gpu_fault_crashstate_capture(). If
+recover_worker() already holds gpu->lock, its runtime suspend reaches
+a6xx_gmu_shutdown(), whose GPU_SET handshake times out (the GPU needed a
+hw_init) and then waits for the completion forever. The fault handler
+waits for gpu->lock forever, and the GPU's SMMU context stays stalled on
+the fault.
+
+Seen on the OnePlus 10T (A730, 2026-11-04 15:10): a CP translation fault
+and hangcheck fired within 0.5 ms of each other. The recovery never
+finished suspending the GPU, the devcoredump reader hung, and the phone
+reset by watchdog three minutes later.
+
+Wait at most 2 s. On timeout the transaction fails as any other GMU
+timeout does, the caller's error path runs (force off, recovery),
+gpu->lock is released and the capture completes afterwards.
+---
+diff -ru a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c	2026-11-04 15:27:33
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c	2026-11-04 15:27:53
+@@ -612,7 +612,8 @@
+ 		 * pending faults from the GPU and we are taking a devcoredump.
+ 		 * Wait until the MMU is resumed and try again.
+ 		 */
+-		wait_for_completion(&a6xx_gpu->base.fault_coredump_done);
++		if (!a6xx_gmu_wait_fault_coredump(&a6xx_gpu->base.fault_coredump_done))
++			break;
+ 	} while (true);
+ 
+ 	if (ret) {
+diff -ru a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h	2026-11-04 15:27:45
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h	2026-11-04 15:30:40
+@@ -238,6 +238,20 @@
+ int a6xx_hfi_send_prep_slumber(struct a6xx_gmu *gmu);
+ int a6xx_hfi_set_freq(struct a6xx_gmu *gmu, u32 perf_index, u32 bw_index);
+ 
++/*
++ * A GMU transaction that times out while a GPU fault is being captured waits for
++ * the capture to finish, then retries. The capture takes gpu->lock, which the
++ * caller may hold (recover_worker -> runtime suspend -> GMU shutdown), so wait a
++ * bounded time: on timeout the transaction fails and the caller's error path
++ * (force off, recovery) runs, gpu->lock is released and the capture completes.
++ */
++#define A6XX_FAULT_COREDUMP_WAIT_MS	2000
++
++static inline bool a6xx_gmu_wait_fault_coredump(struct completion *done)
++{
++	return wait_for_completion_timeout(done, msecs_to_jiffies(A6XX_FAULT_COREDUMP_WAIT_MS));
++}
++
+ u64 a6xx_gmu_ifpc_counter(struct a6xx_gmu *gmu);
+ bool a6xx_gmu_gx_is_on(struct adreno_gpu *adreno_gpu);
+ void a6xx_gmu_dump_debug(struct a6xx_gmu *gmu, const char *why);
+diff -ru a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+--- a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c	2026-11-04 15:27:33
++++ b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c	2026-11-04 15:27:53
+@@ -149,7 +149,8 @@
+ 		 * pending faults from the GPU and we are taking a devcoredump.
+ 		 * Wait until the MMU is resumed and try again.
+ 		 */
+-		wait_for_completion(&a6xx_gpu->base.fault_coredump_done);
++		if (!a6xx_gmu_wait_fault_coredump(&a6xx_gpu->base.fault_coredump_done))
++			break;
+ 	} while (true);
+ 
+ 	if (ret) {

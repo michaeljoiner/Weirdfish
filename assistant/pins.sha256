@@ -1,0 +1,13 @@
+# sha256, size in bytes and file name (in dl/) of everything build.sh downloads (#347). build.sh checks each download
+# against its line and stops on a mismatch; ASSISTANT_REQUIRE_PINS=1 (the image build) also stops on a file with no line.
+# Pinned 2026-11-23. Upstream release assets can be replaced under the same name: a mismatch means look, then re-pin.
+4e3734f82bc1379fd91f219f5869c7e9d03b7a4f7561907d8abca4849c51a789  28091778  sherpa-onnx-v1.13.8-linux-aarch64-shared-cpu.tar.bz2
+2a1b95084be8fd1deb3228fcad2fd3f7f0258b64582f7402281ec174c7b7f4ce  167657  c-api.h
+c2206f572df2956c50b1ae3367eebce3853c663e890cba8048cd62b1e4dbe6c7  67259230  vits-piper-en_US-kristin-medium.tar.bz2
+f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a  17626723  sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2
+f4da7c7bd465f7b91e89191487fe90504396a51d6f0bcf94d0787633e2657293  98337865  sherpa-onnx-pocket-tts-int8-2026-01-26.tar.bz2
+7bd33a914e93370a1ba9c2066d9e841bdcad8613fa2a00537c1ae15d851a14d8  102813625  sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8.tar.bz2
+40c692c005a0268a7a5b6ebae348077d3dca6a86eb6b12bd36e343bbcd71b5f6  743528  caro_davy.src.wav
+fbb3920fda7ae26a5a8b317ffcae1d55c0bd5d89d075205f5a52b1e924b83f51  524448  peter_yearsley.src.wav
+00c7baeb2fb7a8c1c6198e045b5e853a7ccc04002a51a09b4be3dd7c96994f73  745776  stuart_bell.src.wav
+e8b55193435db043833dda62fb759ee2779ace195811340ee8d28c7c4a4ccc24  958542  announcer.src.wav

@@ -1,0 +1,32 @@
+[Unit]
+Description=Phone use for agents: the virtual finger, the agent cursor overlay and its Stop button (docs/AGENT-USE.md)
+PartOf=graphical-session.target
+StartLimitIntervalSec=0
+After=phone-shell.service
+
+[Service]
+Environment=LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so
+ExecStartPre=/usr/bin/env -u LD_PRELOAD /usr/local/bin/phone-wayland-wait 60
+ExecStart=/usr/bin/python3 %h/phone/shell/agentd.py
+# A stop or restart (a push) waits up to 30 s for a running phone-use run to end (agentd.py --wait-idle), then goes on.
+ExecStop=/usr/bin/env -u LD_PRELOAD /usr/bin/python3 %h/phone/shell/agentd.py --wait-idle 30
+TimeoutStopSec=45
+Restart=always
+RestartSec=2
+RestartSteps=5
+RestartMaxDelaySec=30
+# Idle it holds no device and no surface; a GTK process at rest. During a run the overlay's full-screen GPU surface
+# counts here (shmem: freedreno's buffers): 2026-11-17 a run reached 177 MB against the old MemoryHigh=160M and was
+# throttled (mem_cgroup_handle_over_high), which froze the pointer and slowed each scroll to 5-13 s. The stage
+# (port/tmp/agentfx/stage.py) peaks at 138 MB without the AT-SPI child, which shares this cgroup.
+MemoryHigh=288M
+MemoryMax=416M
+# Wayland, D-Bus (AT-SPI) and its own socket are all it talks to; uinput and evdev are device files.
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+# Nothing in this session activates graphical-session.target (hypr/hyprland.lua), so after a boot this unit
+# did not start (found 11-05 after the 15:17 reboot). phone-shell is started by bin/session-start every session:
+# wanted by it, the finger and the Stop pill come up with the home window.
+WantedBy=graphical-session.target phone-shell.service

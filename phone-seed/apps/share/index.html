@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Share</title>
+<link rel="stylesheet" href="/theme/fonts.css">
+<link rel="stylesheet" href="/theme/theme.css">
+<link rel="stylesheet" href="/theme/app-kit.css">
+<style>
+  /* Share: the kit (theme/app-kit.css) gives the page, header, lists, segmented controls, sheet and buttons.
+     Kept here: transfer cards, the QR card, the file grid and the device rows. */
+  .sub { color: var(--text-dim); font-size: var(--pk-t-foot); }
+  .fine { margin: 8px 4px 6px; line-height: 1.4; }
+  .card { background: var(--pk-raised); border-radius: var(--radius); padding: 14px 16px; margin: 10px 0; }
+  .card .row { display: flex; align-items: center; gap: 12px; min-height: 44px; }
+  .card .row .t { flex: 1; min-width: 0; }
+  .card .row .t b { display: block; font-weight: 600; }
+  .pk-row .pk-detail.wrap { white-space: normal; line-height: 1.35; }
+  .h2row { display: flex; align-items: flex-end; justify-content: space-between; }
+  .h2row .pk-section-h { margin-bottom: 6px; }
+  .h2row .pk-link { height: 36px; padding: 0 6px; font-size: var(--pk-t-sub); }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+  .ph { position: relative; aspect-ratio: 1; border-radius: 8px; overflow: hidden; background: var(--pk-raised); }
+  .ph img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .ph.sel { outline: 3px solid var(--accent); outline-offset: -3px; }
+  .ph .ck, .fl .ck { position: absolute; top: 6px; right: 6px; width: 24px; height: 24px; border-radius: 50%; border: 2px solid #fff; background: rgba(0,0,0,.25); }
+  .sel .ck { background: var(--accent); border-color: var(--accent); }
+  .ph .nm { position: absolute; inset: auto 0 0 0; padding: 4px 6px; font-size: 11px; background: rgba(0,0,0,.45); color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fl { padding-right: 44px; }
+  .fl .ck { top: 50%; margin-top: -12px; right: 14px; border-color: var(--text-dim); background: none; }
+  .fl .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sendbar { flex: none; padding: 10px var(--pk-gutter) 12px; background: var(--bg); border-top: 1px solid var(--pk-hair); }
+  .av { width: 40px; height: 40px; border-radius: 50%; background: var(--bg); display: grid; place-items: center; font-weight: 600; flex: none; }
+  .scan { display: flex; align-items: center; gap: 10px; color: var(--text-dim); font-size: 14px; padding: 12px 4px 4px; }
+  .scan .pk-spin { width: 16px; height: 16px; margin: 0; border-width: 2px; }
+  .prog { height: 4px; border-radius: 2px; background: var(--track, var(--border)); margin-top: 8px; overflow: hidden; }
+  .prog b { display: block; height: 100%; background: var(--accent); transform-origin: 0 50%; }
+  .pin { font-family: var(--font-mono); font-size: 15px; }
+  .btns { display: flex; gap: 10px; margin-top: 10px; }
+  .btns .pk-btn { flex: 1; height: 44px; font-size: var(--pk-t-sub); }
+  .btns .pk-btn:not(.pk-primary) { background: var(--bg); }
+  .qr { width: 220px; height: 220px; margin: 4px auto 12px; background: #fff; border-radius: 12px; padding: 8px; }
+  .qr svg { width: 100%; height: 100%; display: block; }
+  #qrcard { text-align: center; }
+  #qrcard b { display: block; margin-bottom: 4px; }
+  .url { font-family: var(--font-mono); font-size: 14px; margin: 6px 0 10px; word-break: break-all; user-select: all; -webkit-user-select: all; }
+  .flist { margin-top: 8px; border-top: 1px solid var(--border); }
+  .fi { display: flex; align-items: center; gap: 10px; min-height: 40px; font-size: 14px; }
+  .fi .ext { width: 36px; height: 28px; border-radius: 6px; background: var(--bg); display: grid; place-items: center; font-size: 10px; font-weight: 700; color: var(--text-dim); flex: none; }
+  .fi .n { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hrow .bad { color: var(--danger); }
+  .dev.recent .pk-detail::after { content: " · sent before"; }
+  .pk-sheet .pk-group { background: var(--bg); }
+  #devsheet .lead { margin: -4px 4px 10px; text-align: center; }
+  #rescan { margin-top: 10px; }
+  #hint { margin: 10px 4px 4px; line-height: 1.4; }
+</style>
+</head><body>
+<div class="pk-app">
+  <header class="pk-header" id="hdr">
+    <div class="pk-nav"><span class="pk-ib" aria-hidden="true"></span><span class="pk-nav-title">Share</span><span class="pk-ib" aria-hidden="true"></span></div>
+    <h1 class="pk-title">Share</h1>
+    <div class="pk-subtitle" id="me"></div>
+  </header>
+  <main class="pk-scroll" id="main">
+    <div class="pk-group">
+      <div class="pk-row" id="visrow">
+        <div class="pk-main"><div class="pk-label">Visible to nearby devices</div><div class="pk-detail wrap" id="vissub">Off</div></div>
+        <input type="checkbox" class="pk-switch" id="vis" aria-label="Visible to nearby devices">
+      </div>
+    </div>
+    <div class="pk-seg" id="durs" aria-label="Stay visible for">
+      <button data-m="10" class="pk-on">10 minutes</button><button data-m="30">30 minutes</button><button data-m="60">1 hour</button>
+    </div>
+    <p class="sub fine" id="visnote">Everyone nearby can see this phone while it is on, then it turns itself off. Every transfer still needs your Accept. A contacts-only mode is not possible: Quick Share's needs a Google account, and LocalSend has no accounts.</p>
+    <div class="card" id="qrcard" hidden>
+      <div class="qr" id="qr"></div>
+      <b>iPhone or any phone without an app</b>
+      <span class="sub">Same Wi-Fi. Scan with the camera, or open this link in the browser:</span>
+      <div class="url" id="url"></div>
+      <span class="sub">With the LocalSend app (iPhone, Android, Mac, PC) or Quick Share (Android) this phone shows up by itself.</span>
+    </div>
+    <div id="xfers"></div>
+    <div id="histwrap" hidden>
+      <div class="h2row"><h2 class="pk-section-h">Recent</h2><button class="pk-link" id="histclear">Clear</button></div>
+      <div id="hist" class="pk-group"></div>
+    </div>
+    <h2 class="pk-section-h">Send</h2>
+    <div class="pk-seg" id="tabs">
+      <button data-d="pictures" class="pk-on">Photos</button><button data-d="downloads">Downloads</button><button data-d="videos">Videos</button>
+    </div>
+    <div id="files"></div>
+  </main>
+  <div class="sendbar"><button class="pk-btn pk-primary pk-block" id="send" disabled>Select files to send</button></div>
+</div>
+<div hidden>
+  <div id="devsheet">
+    <p class="sub lead">Devices on the same Wi-Fi</p>
+    <div class="pk-group">
+      <button class="pk-row dev" id="viaqr"><span class="av">QR</span><span class="pk-main"><span class="pk-label" style="display:block">Browser link</span><span class="pk-detail" style="display:block">Any phone, no app: show a QR code to scan</span></span></button>
+    </div>
+    <div id="devs" class="pk-group" style="margin-top:10px"></div>
+    <div class="scan" id="scanning"><span class="pk-spin"></span>Looking for nearby devices</div>
+    <button class="pk-btn pk-block" id="rescan" hidden>Look again</button>
+    <p class="sub" id="hint">Nothing showing? Android: open Quick Share, set it to Everyone, keep the screen on. iPhone: open the LocalSend app.</p>
+  </div>
+</div>
+<script src="/theme/app-kit.js"></script>
+<script type="module" src="app.js"></script>
+</body></html>

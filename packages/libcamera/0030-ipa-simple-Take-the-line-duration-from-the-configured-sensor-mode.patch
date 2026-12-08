@@ -1,0 +1,69 @@
+From: camera lane (board #107), 2026-11-07
+Subject: [PATCH] ipa: simple: Take the line duration from the configured sensor mode
+
+The soft IPA computed its line duration from the IPACameraSensorInfo passed at init, which describes whatever mode
+the sensor was left in when the camera was created. The IMX766's 4096x3072 mode has 10.52 us lines (15616 pixels at
+1484.8 MHz), the 2048x1536 mode 4.94 us (11136 at 2252.8 MHz). A 2048x1536 capture started after the 4096x3072 PDAF
+preview therefore converted ExposureTime requests to half the lines asked for (night bursts 2.13 times darker than
+their seed, 1.1 stops) and reported 2.13 times too long an ExposureTime (a 324 ms frame read as 688 ms; the "about
+70 ms" maximum quoted in 0029 for 2048x1536 was this error, the real default is 33 ms).
+
+The pipeline now fills IPAConfigInfo.sensorInfo at configure, after the sensor format and frame length are set, and
+the IPA takes the line duration from it. Applies after 0029.
+
+diff --git a/include/libcamera/ipa/soft.mojom b/include/libcamera/ipa/soft.mojom
+index 77328c5..9978826 100644
+--- a/include/libcamera/ipa/soft.mojom
++++ b/include/libcamera/ipa/soft.mojom
+@@ -10,6 +10,7 @@ import "include/libcamera/ipa/core.mojom";
+ 
+ struct IPAConfigInfo {
+ 	libcamera.ControlInfoMap sensorControls;
++	libcamera.IPACameraSensorInfo sensorInfo;
+ };
+ 
+ interface IPASoftInterface {
+diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
+index 629e1a3..3945da6 100644
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -211,8 +211,19 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+ 	context_.activeState = {};
+ 	context_.frameContexts.clear();
+ 
++	/*
++	 * The sensor information given at init describes the mode the sensor was
++	 * in when the camera was created; the configured mode can have another
++	 * line length and pixel rate (IMX766: 10.52 us per line at 4096x3072,
++	 * 4.94 us at 2048x1536).
++	 */
++	if (configInfo.sensorInfo.pixelRate && configInfo.sensorInfo.minLineLength)
++		context_.sensorInfo = configInfo.sensorInfo;
++
+ 	context_.configuration.agc.lineDuration =
+ 		context_.sensorInfo.minLineLength * 1.0s / context_.sensorInfo.pixelRate;
++	LOG(IPASoft, Debug) << "Line duration "
++			    << context_.configuration.agc.lineDuration.get<std::micro>() << " us";
+ 	context_.configuration.agc.exposureMin = exposureInfo.min().get<int32_t>();
+ 	context_.configuration.agc.exposureMax = exposureInfo.max().get<int32_t>();
+ 	if (!context_.configuration.agc.exposureMin) {
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index ccd1194..2f9fdbb 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -2106,6 +2106,7 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 		if (data->hwIsp_ && !data->useConversion_) {
+ 			ipa::soft::IPAConfigInfo configInfo;
+ 			configInfo.sensorControls = data->sensor_->controls();
++			data->sensor_->sensorInfo(&configInfo.sensorInfo);
+ 			return data->swIsp_->configureIpa(configInfo);
+ 		}
+ 		return 0;
+@@ -2122,6 +2123,7 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	} else {
+ 		ipa::soft::IPAConfigInfo configInfo;
+ 		configInfo.sensorControls = data->sensor_->controls();
++		data->sensor_->sensorInfo(&configInfo.sensorInfo);
+ 		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo);
+ 	}
+ }

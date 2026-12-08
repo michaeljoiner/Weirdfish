@@ -1,0 +1,8 @@
+[Unit]
+Description=Gamepad Home button opens Steam Big Picture (%i)
+# Docs: ~/phone/docs/STEAM.md
+
+[Service]
+# Started by udev (/etc/udev/rules.d/89-phone-pad-home.rules) when a gamepad appears; ends when it goes.
+ExecStart=%h/phone/bin/phone-pad home %i
+Restart=no

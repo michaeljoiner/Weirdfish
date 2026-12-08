@@ -1,0 +1,187 @@
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+:root { --top: 46px; --skytop: #0b1a3a; --card-bg: rgba(255,255,255,.14); --cloud: 255,255,255;
+  /* Settings > Text size (theme.css --text-scale): reading text follows it up to 130%, the dense rows (hours, days,
+     tile numbers) up to 115%, the big temperature not at all, so nothing overflows at 320 px wide (Largest display). */
+  --ts: min(var(--text-scale, 1), 1.3); --ts2: min(var(--text-scale, 1), 1.15); }
+html, body, .pk, .pk body { margin: 0; height: 100%; overflow: hidden; background: #0b1a3a; color: #fff; font-family: var(--font, "Geist", sans-serif); }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; }
+body { text-shadow: 0 1px 8px rgba(0,0,0,.16); }
+
+/* sky */
+#sky { position: fixed; inset: 0; overflow: hidden; }
+.sk { position: absolute; inset: 0; opacity: 0; transition: opacity 1.2s ease; }
+.sk.on { opacity: 1; }
+#glow { position: absolute; top: -140px; right: -120px; width: 480px; height: 480px; border-radius: 50%; opacity: 0; transition: opacity 1.2s;
+  background: radial-gradient(circle, rgba(255,240,190,.85) 0, rgba(255,214,120,.38) 22%, rgba(255,190,90,0) 62%); }
+body[data-glow="1"] #glow { opacity: 1; }
+#clouds { position: absolute; inset: 0; opacity: 0; transition: opacity 1.2s; }
+body[data-clouds="1"] #clouds { opacity: .55; } body[data-clouds="2"] #clouds { opacity: .9; }
+#clouds i { position: absolute; left: -60%; width: 90%; height: 170px; border-radius: 50%; background: radial-gradient(closest-side, rgba(var(--cloud), .55), rgba(var(--cloud), 0));
+  animation: drift 70s linear infinite; will-change: transform; }
+#clouds i:nth-child(1) { top: 8%; } #clouds i:nth-child(2) { top: 26%; width: 120%; height: 220px; animation-duration: 110s; animation-delay: -40s; }
+#clouds i:nth-child(3) { top: 46%; animation-duration: 90s; animation-delay: -70s; }
+@keyframes drift { to { transform: translate3d(240%, 0, 0); } }
+#fx { position: absolute; inset: 0; width: 100%; height: 100%; }
+#flash { position: absolute; inset: 0; background: #dfe8ff; opacity: 0; pointer-events: none; }
+#flash.on { animation: flash .7s ease-out; }
+@keyframes flash { 0% { opacity: 0 } 8% { opacity: .75 } 18% { opacity: .1 } 28% { opacity: .55 } 100% { opacity: 0 } }
+
+/* pager and pages */
+#pager { position: fixed; inset: 0; display: flex; overflow-x: auto; overflow-y: hidden; scroll-snap-type: x mandatory; scrollbar-width: none; overscroll-behavior: contain; }
+#pager::-webkit-scrollbar { display: none; }
+/* the app is moving the pager (a sideways drag, or its landing: app.js swipe, #203): no native pan and no snap meanwhile */
+#pager.drive { overflow-x: hidden; scroll-snap-type: none; }
+/* overscroll-behavior on y only: "contain" on both axes kept a sideways pan that starts on a page from reaching the
+   pager, so the cities would not swipe on the phone (owner, 2026-11-07) */
+.page { position: relative; flex: 0 0 100%; width: 100%; height: 100%; overflow-y: auto; overflow-x: hidden; scroll-snap-align: start; scroll-snap-stop: always; scrollbar-width: none; overscroll-behavior-y: contain; }
+.page::-webkit-scrollbar { display: none; }
+.in { padding: calc(var(--top) + 6px) 14px 96px; will-change: transform; }
+/* pull to refresh: a ring above the hero that follows the pull and spins while the page loads */
+.ptr { position: absolute; top: calc(var(--top) + 4px); left: 50%; width: 26px; height: 26px; margin-left: -13px; border-radius: 50%; z-index: 2; opacity: 0;
+  border: 2.5px solid rgba(255,255,255,.3); border-top-color: #fff; transform: translate3d(0,-40px,0); pointer-events: none; }
+.ptr.spin { animation: ptrspin .8s linear infinite; }
+@keyframes ptrspin { from { rotate: 0deg; } to { rotate: 360deg; } }
+/* Collapsed header: a solid, blurred bar in the sky's top colour with a hairline under it; content scrolls beneath it. */
+.mini { position: sticky; top: 0; z-index: 3; height: var(--top); margin-bottom: calc(var(--top) * -1); opacity: 0; display: flex; align-items: center; justify-content: center; gap: 8px; font-size: calc(17px * var(--ts2)); white-space: nowrap; overflow: hidden; padding: 0 12px; font-weight: 600;
+  background: color-mix(in srgb, var(--skytop) 88%, transparent); -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px); box-shadow: 0 1px 0 rgba(255,255,255,.16), 0 6px 14px rgba(0,0,0,.14); pointer-events: none; text-shadow: none; }
+.mini span { opacity: .8; font-weight: 400; }
+.hero { text-align: center; padding: 18px 0 26px; will-change: transform, opacity; transform-origin: 50% 0; }
+.hero { text-shadow: 0 1px 10px rgba(0,0,0,.24); }     /* the sky's gradient under the big lines (the particles give way, #85) */
+.hero .name { font-size: calc(34px * var(--ts2)); font-weight: 400; line-height: 1.1; overflow-wrap: anywhere; }
+.hero .temp { font-size: clamp(88px, 30vw, 112px); font-weight: 200; line-height: 1; letter-spacing: -.035em; margin: 6px 0 0 .1em; font-variant-numeric: tabular-nums; }
+.hero .cond { font-size: calc(21px * var(--ts2)); font-weight: 500; opacity: .95; }
+.hero .hl { font-size: calc(20px * var(--ts2)); font-weight: 500; margin-top: 2px; }
+.hero .fl { font-size: calc(15px * var(--ts)); opacity: .82; margin-top: 2px; }
+.hero .reg { font-size: calc(14px * var(--ts)); opacity: .75; margin-top: 2px; min-height: 1.3em; }
+.hero .loc { font-size: calc(13px * var(--ts)); opacity: .7; margin-top: 2px; min-height: 0; }
+/* old data (offline, or not refreshed for an hour): a quiet pill under the hero */
+.hero .stale { display: inline-flex; align-items: center; gap: 6px; margin-top: 10px; padding: 4px 12px; border-radius: 99px; background: rgba(0,0,0,.22);
+  font-size: calc(13px * var(--ts)); font-weight: 500; text-shadow: none; }
+.hero .stale b { width: 7px; height: 7px; border-radius: 50%; background: #ffd60a; }
+.sk-hero .name { opacity: .5; } .sk-hero .skl { display: inline-block; height: .8em; border-radius: .4em; background: rgba(255,255,255,.16); vertical-align: middle; }
+.hero .loc:empty { display: none; }
+
+.card { background: var(--card-bg); border: 1px solid rgba(255,255,255,.14); border-radius: 22px; padding: 12px 14px 14px; margin-bottom: 12px; box-shadow: inset 0 1px 0 rgba(255,255,255,.12); }
+.lbl { margin: 0 0 8px; font-size: calc(12px * var(--ts)); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; opacity: .7; }
+.sum { font-size: calc(15px * var(--ts)); line-height: 1.35; padding-bottom: 10px; margin-bottom: 8px; border-bottom: 1px solid rgba(255,255,255,.18); }
+.hours { display: flex; gap: 2px; overflow-x: auto; margin: 0 -8px; padding: 0 4px; scrollbar-width: none; touch-action: pan-x; }
+.hours::-webkit-scrollbar { display: none; }
+.h { flex: 0 0 auto; min-width: calc(58px * var(--ts2)); padding: 0 2px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: calc(16px * var(--ts2)); font-weight: 500; white-space: nowrap; }
+.h small { font-size: calc(13px * var(--ts2)); opacity: .8; font-weight: 400; } .h .pp { font-size: calc(12px * var(--ts2)); font-weight: 600; color: #8fd0ff; height: 1.2em; }
+.h.sunev > span:last-child { font-size: calc(13px * var(--ts2)); font-weight: 500; line-height: calc(16px * var(--ts2) * 1.2); }
+/* 10-day rows: day, glyph with the rain chance under it (as iOS stacks them), the range bar, low, high. A tap opens the
+   day's details (.dd). Columns in em follow the text size. */
+.day { display: grid; grid-template-columns: 3em 34px 1fr 2.2em 2.2em; column-gap: 4px; align-items: center; min-height: 52px; border-top: 1px solid rgba(255,255,255,.14);
+  font-size: calc(18px * var(--ts2)); font-weight: 500; cursor: pointer; font-variant-numeric: tabular-nums; }
+.card > .day:first-of-type { border-top: 0; }
+.day .dn { white-space: nowrap; }
+.day .dg { display: flex; flex-direction: column; align-items: center; line-height: 1; }
+.day .pp { font-size: calc(11px * var(--ts2)); font-weight: 600; color: #8fd0ff; margin-top: -2px; }
+.day .pp:empty { display: none; }
+.day .lo { opacity: .6; text-align: right; } .day .hi { text-align: right; }
+.day[aria-expanded="true"] { border-bottom: 0; }
+.dd { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; margin: 0 0 12px; padding: 10px 12px; border-radius: 14px; background: rgba(0,0,0,.14); font-size: calc(14px * var(--ts)); }
+.dd[hidden] { display: none; }
+.dd div { min-width: 0; } .dd dt { font-size: calc(11px * var(--ts)); opacity: .7; text-transform: uppercase; letter-spacing: .05em; font-weight: 600; } .dd dd { margin: 1px 0 0; font-weight: 500; overflow-wrap: anywhere; }
+.rng { position: relative; height: 5px; border-radius: 3px; background: rgba(0,0,0,.22); margin: 0 4px; }
+.rng b { position: absolute; top: 0; bottom: 0; border-radius: 3px; background-image: linear-gradient(90deg, #5ac8fa, #a3e068 30%, #ffd60a 55%, #ff9f0a 78%, #ff453a); }
+.rng u { position: absolute; top: -2px; width: 9px; height: 9px; margin-left: -4px; border-radius: 50%; background: #fff; border: 2px solid rgba(0,0,0,.35); }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.grid .card { margin: 0; min-height: 168px; display: flex; flex-direction: column; min-width: 0; }
+/* the number never breaks; its unit may drop to the next line in a narrow tile (29.76 inHg at 320 px) */
+.big { font-size: calc(34px * var(--ts2)); font-weight: 300; line-height: 1.1; overflow-wrap: normal; } .big .n { white-space: nowrap; }
+.big.tm { font-size: calc(30px * var(--ts2)); } .big small { font-size: calc(17px * var(--ts2)); font-weight: 400; }
+.sub { font-size: calc(14px * var(--ts)); line-height: 1.3; opacity: .85; margin-top: auto; padding-top: 6px; overflow-wrap: anywhere; }
+/* moon: the phase drawn as an SVG, the lit share beside it */
+.mn { display: flex; align-items: center; gap: 8px; } .mn .big { font-size: calc(30px * var(--ts2)); } .moonsvg { width: 36px; height: 36px; flex: none; filter: drop-shadow(0 0 6px rgba(255,250,220,.25)); }
+.meter { height: 5px; border-radius: 3px; margin: 12px 0 8px; position: relative; background: linear-gradient(90deg, #5fd18a, #ffd60a, #ff9f0a, #ff453a, #b04fff); }
+.meter u { position: absolute; top: -2px; width: 9px; height: 9px; margin-left: -4px; border-radius: 50%; background: #fff; border: 2px solid rgba(0,0,0,.35); }
+.arc { width: 100%; height: 70px; display: block; margin-top: 4px; }
+.cmp { position: relative; width: 104px; height: 104px; margin: 2px auto auto; border-radius: 50%;
+  background: repeating-conic-gradient(rgba(255,255,255,.55) 0 1deg, transparent 1deg 10deg); -webkit-mask: radial-gradient(circle, transparent 41px, #000 42px, #000 50px, transparent 51px); }
+.cw { position: relative; width: 104px; height: 104px; margin: 2px auto auto; }
+.cw .cmp { position: absolute; inset: 0; margin: 0; }
+.cw em { position: absolute; font-style: normal; font-size: 11px; font-weight: 600; opacity: .8; } .cw .n { top: 6px; left: 50%; margin-left: -4px; } .cw .s { bottom: 6px; left: 50%; margin-left: -4px; } .cw .e { right: 8px; top: 50%; margin-top: -7px; } .cw .w { left: 8px; top: 50%; margin-top: -7px; }
+.cw .ar { position: absolute; left: 50%; top: 50%; width: 3px; height: 74px; margin: -37px 0 0 -1.5px; transition: transform .6s; }
+.cw .ar::before { content: ""; position: absolute; top: 0; left: -4px; border: 5.5px solid transparent; border-bottom: 12px solid #fff; border-top: 0; }
+.cw .ar::after { content: ""; position: absolute; height: 9px; bottom: 0; left: 0; right: 0; background: rgba(255,255,255,.7); border-radius: 2px; }   /* the tail; no shaft across the speed */
+.cw .v { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; font-size: 22px; font-weight: 500; line-height: 1; background: radial-gradient(circle, rgba(0,0,0,.28) 0 27px, transparent 28px); border-radius: 50%; } .cw .v small { font-size: 11px; font-weight: 500; opacity: .85; margin-top: 2px; }
+.foot { text-align: center; font-size: calc(13px * var(--ts)); opacity: .75; padding: 14px 0 4px; min-height: 44px; }
+.foot .pk-tb { margin-top: 8px; background: rgba(255,255,255,.18); color: #fff; text-shadow: none; }
+
+/* glyphs (CSS drawn; img/<kind>.png replaces them when present) */
+.g .sun.hz { left: .2em; top: .3em; width: .6em; height: .6em; clip-path: inset(0 0 50% 0); }
+.g .hzl { left: .08em; top: .6em; width: .84em; height: .05em; border-radius: .03em; background: rgba(255,255,255,.85); }
+.g .hza { left: .44em; top: .7em; width: .12em; height: .18em; background: #fff; clip-path: polygon(0 0, 100% 0, 50% 100%); }
+.g .hza.up { clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.g { position: relative; display: inline-block; width: 1em; height: 1em; text-shadow: none; vertical-align: middle; flex: none; }
+img.g { object-fit: contain; }
+.g b, .g s, .g i { position: absolute; display: block; text-decoration: none; }
+.g .sun { left: .19em; top: .19em; width: .62em; height: .62em; border-radius: 50%; background: radial-gradient(circle at 35% 35%, #ffeb8a, #ffb400); box-shadow: 0 0 .22em rgba(255,190,40,.7); }
+.g .moon { left: .22em; top: .2em; width: .56em; height: .56em; border-radius: 50%; box-shadow: inset -.16em -.03em 0 0 #f4f0dc; transform: rotate(-20deg); }
+.g .sm { left: .05em; top: .04em; width: .48em; height: .48em; } .g .moon.sm { left: .1em; top: .1em; }
+.g .cl { left: .1em; top: .4em; width: .82em; height: .32em; border-radius: .16em; background: #f3f6fa; }
+.g .cl::before, .g .cl::after { content: ""; position: absolute; border-radius: 50%; background: inherit; }
+.g .cl::before { left: .1em; top: -.15em; width: .3em; height: .3em; } .g .cl::after { left: .3em; top: -.26em; width: .42em; height: .42em; }
+.g .cl.bk { left: -.02em; top: .3em; width: .62em; background: #c7d0da; } .g .dk { background: #aab6c4; } .g .dd { background: #7e8b9b; }
+.g .d { top: .76em; width: .05em; height: .16em; border-radius: .03em; background: #62b4ff; transform: rotate(14deg); }
+.g .f { top: .8em; width: .07em; height: .07em; border-radius: 50%; background: #fff; }
+.g .bolt { left: .4em; top: .66em; width: .22em; height: .32em; background: #ffd60a; clip-path: polygon(55% 0, 0 58%, 42% 58%, 30% 100%, 100% 38%, 56% 38%); }
+.g .fl { left: .16em; height: .045em; border-radius: .03em; background: rgba(255,255,255,.8); } .g .wl { left: .12em; height: .05em; border-radius: .03em; background: #fff; }
+
+/* bar and list */
+#bar { position: fixed; left: 0; right: 0; bottom: 0; height: 58px; padding: 0 8px; display: flex; align-items: center; justify-content: space-between; background: linear-gradient(0deg, rgba(0,0,0,.5) 35%, rgba(0,0,0,0)); z-index: 5; }
+#bar .sp { width: 44px; height: 44px; }
+#dots { display: flex; gap: 8px; } #dots i { width: 7px; height: 7px; border-radius: 50%; background: rgba(255,255,255,.35); transition: background .2s, transform .2s; } #dots i.on { background: #fff; transform: scale(1.25); }
+#listBtn { color: #fff; }
+#listBtn b { width: 22px; height: 2px; background: #fff; border-radius: 1px; box-shadow: 0 -7px #fff, 0 7px #fff; }
+/* Places list: a kit screen (theme colours) over the sky; the city cards keep their sky gradients */
+#list { position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column; background: var(--bg); color: var(--text); text-shadow: none;
+  transform: translateY(102%); transition: transform var(--pk-med) var(--pk-ease); visibility: hidden; }
+#list.open { transform: none; visibility: visible; }
+#units { width: 112px; margin: 0 0 0 8px; }
+#lscroll { padding-top: 6px; }
+#gpsBtn { height: 44px; font-size: var(--pk-t-sub); margin: 0 0 12px; }
+.row { position: relative; display: flex; align-items: center; min-height: 84px; border-radius: 20px; padding: 12px 8px 12px 16px; margin-bottom: 10px; overflow: hidden; text-align: left; width: 100%;
+  color: #fff; text-shadow: 0 1px 8px rgba(0,0,0,.16); }
+.row .t { flex: 1; min-width: 0; } .row .t b { display: block; font-size: calc(21px * var(--ts2)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; } .row .t span { font-size: calc(14px * var(--ts)); opacity: .85; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row .tp { font-size: calc(40px * var(--ts2)); font-weight: 300; margin-right: 50px; }
+.row-wrap { position: relative; }
+.row-wrap .pk-ib { position: absolute; top: 20px; color: #fff; }
+.row-wrap .rm { right: 6px; } .row-wrap .up { right: 50px; }
+#rows .pk-group { margin-bottom: 10px; }
+#rows .pk-row .add { color: var(--accent); }
+.note { text-align: center; color: var(--text-dim); padding: 24px 0; font-size: var(--pk-t-sub); }
+
+/* skeleton and errors */
+.sk1 { border-radius: 22px; background: rgba(255,255,255,.12); margin-bottom: 12px; animation: pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .5; } }
+.err { text-align: center; padding: 120px 24px; font-size: calc(17px * var(--ts)); line-height: 1.4; } .err .pk-btn { margin-top: 18px; }
+/* kit buttons on the sky: white on translucent white in every theme */
+.pk-btn.on-sky { background: rgba(255,255,255,.2); color: #fff; text-shadow: none; }
+
+
+.pbars { display: flex; align-items: flex-end; gap: 4px; height: 64px; }
+.pbars i { flex: 1; background: rgba(150,200,255,.85); border-radius: 3px 3px 0 0; min-height: 2px; }
+.pax { display: flex; justify-content: space-between; font-size: calc(12px * var(--ts2)); opacity: .75; margin-top: 4px; }
+@media (prefers-reduced-motion: reduce) { #clouds i, #glow, .sk, .sk1 { animation: none !important; transition: none !important; } }
+/* Severe weather alerts (board #80) */
+.card.alert { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; width: 100%; text-align: left; color: inherit; font: inherit; cursor: pointer; }
+.card.alert .ev { font-size: calc(17px * var(--ts2)); font-weight: 700; display: flex; align-items: center; gap: 8px; }
+.card.alert .ev::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--sev); flex: none; }
+.card.alert .hd { font-size: calc(14px * var(--ts)); line-height: 1.35; }
+.card.alert .by { font-size: calc(12px * var(--ts)); opacity: .75; }
+.card.alert .more { display: none; font-size: calc(14px * var(--ts)); line-height: 1.45; white-space: pre-line; }
+.card.alert.open .more { display: block; }
+.card.alert .more p { margin: 8px 0 0; }
+.card.alert .more .ar { opacity: .75; font-size: 12px; }
+.sev-x { --sev: #ff453a; border-color: rgba(255,69,58,.7); background: color-mix(in srgb, #ff453a 22%, var(--card-bg)); }
+.sev-s { --sev: #ff9f0a; border-color: rgba(255,159,10,.6); background: color-mix(in srgb, #ff9f0a 18%, var(--card-bg)); }
+.sev-m { --sev: #ffd60a; }
+.sev-n { --sev: rgba(255,255,255,.6); }
+.alerts-set { margin-top: 16px; }
+/* the app's settings under the places: details wrap (they explain the rules); rows that need alerts on dim without them */
+.set .pk-detail { white-space: normal; }
+.set.off .nrow { opacity: .45; pointer-events: none; }
+.err [data-usehere], .err [data-search] { display: block; margin: 14px auto 0; min-width: 240px; }
+.err .why { display: block; font-size: var(--pk-t-sub); opacity: .85; margin-top: 8px; }

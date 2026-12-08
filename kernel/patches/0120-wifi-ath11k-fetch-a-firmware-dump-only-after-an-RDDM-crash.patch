@@ -1,0 +1,61 @@
+From: wifi lane <wifi@ovaltine>
+Subject: [PATCH] wifi: ath11k: fetch a firmware dump only after an RDDM crash
+
+ath11k_core_reset() always calls the coredump download, which waits
+mhi_ctrl->timeout_ms (20 s for ath11k) for the device to hand over an
+RDDM image. Only an MHI_CB_EE_RDDM crash produces one; a reset queued for
+any other reason (a WMI command timeout, a PCI link down) spends 20 s in
+that wait before the device is even powered down.
+
+Mark the RDDM case in the MHI status callback before the reset work is
+queued, and skip the download otherwise.
+
+Draft (wifi lane, 2026-10-18). Applies after 0005 (context). Not compiled.
+---
+diff --git a/drivers/net/wireless/ath/ath11k/mhi.c b/drivers/net/wireless/ath/ath11k/mhi.c
+index 6b10a81..0b8ecb8 100644
+--- a/drivers/net/wireless/ath/ath11k/mhi.c
++++ b/drivers/net/wireless/ath/ath11k/mhi.c
+@@ -282,6 +282,9 @@ static void ath11k_mhi_op_status_cb(struct mhi_controller *mhi_cntrl,
+ 			break;
+ 		}
+ 
++		/* Before the reset work runs: it fetches the dump only then */
++		set_bit(ATH11K_PCI_RDDM_PENDING, &ab_pci->flags);
++
+ 		spin_lock_bh(&ab->base_lock);
+ 		if (!(test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags)))
+ 			queue_work(ab->workqueue_aux, &ab->reset_work);
+diff --git a/drivers/net/wireless/ath/ath11k/pci.c b/drivers/net/wireless/ath/ath11k/pci.c
+index eb7030d..ba02665 100644
+--- a/drivers/net/wireless/ath/ath11k/pci.c
++++ b/drivers/net/wireless/ath/ath11k/pci.c
+@@ -716,6 +716,16 @@ static void ath11k_pci_coredump_download(struct ath11k_base *ab)
+ 	void *buf;
+ 	u32 dump_seg_sz[FW_CRASH_DUMP_TYPE_MAX] = {};
+ 
++	/* Only a device that entered RDDM has a dump to hand over. For any
++	 * other reset (a WMI command timeout, a PCI link down) the download
++	 * below would wait mhi_ctrl->timeout_ms (20 s) for an image that never
++	 * comes, before the device is even powered down.
++	 */
++	if (!test_and_clear_bit(ATH11K_PCI_RDDM_PENDING, &ab_pci->flags)) {
++		ath11k_dbg(ab, ATH11K_DBG_BOOT, "no RDDM crash, skipping coredump\n");
++		return;
++	}
++
+ 	ath11k_mhi_coredump(mhi_ctrl, false);
+ 
+ 	len = ath11k_pci_coredump_calculate_size(ab, dump_seg_sz);
+diff --git a/drivers/net/wireless/ath/ath11k/pci.h b/drivers/net/wireless/ath/ath11k/pci.h
+index 1e3005a..9aa7821 100644
+--- a/drivers/net/wireless/ath/ath11k/pci.h
++++ b/drivers/net/wireless/ath/ath11k/pci.h
+@@ -55,6 +55,7 @@
+ 
+ enum ath11k_pci_flags {
+ 	ATH11K_PCI_ASPM_RESTORE,
++	ATH11K_PCI_RDDM_PENDING,
+ };
+ 
+ struct ath11k_pci {

@@ -1,0 +1,109 @@
+From: camera lane (board #92, #97), 2026-11-07
+Subject: [PATCH] pipeline: simple: LIBCAMERA_SIMPLE_MAX_FRAME_US sets the sensor frame length
+
+The simple pipeline and IPA never touch V4L2_CID_VBLANK, so the auto exposure range is the driver's default frame
+length: 32.8 ms on the IMX766 at 4096x3072, 33 ms at 2048x1536. Night bursts stopped there (64x gain and
+noise in a dim room) although the IMX766 allows 62463 lines of blanking, frames up to about 0.69 s.
+
+At configure, after the sensor format: with LIBCAMERA_SIMPLE_MAX_FRAME_US the blanking is set for that frame time
+(clamped to the control's range) and the control information is refreshed, so the IPA reads the wider exposure
+range; without it the blanking goes back to the driver default, because the control keeps its value between
+processes and a preview must not inherit a night burst's frame rate. The IPA's AGC fills the exposure up to its
+maximum before raising the gain, so a night burst with 333000 runs at about 3 fps with long exposures and low gain.
+Applies after 0022.
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index c9af86e..ccd1194 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <cmath>
+ #include <iterator>
+ #include <list>
+@@ -294,6 +295,7 @@ public:
+ 	int init();
+ 	int setupLinks();
+ 	void restorePadFormats();
++	void setFrameLength(const V4L2SubdeviceFormat &format);
+ 	int setupFormats(V4L2SubdeviceFormat *format,
+ 			 V4L2Subdevice::Whence whence,
+ 			 Transform transform = Transform::Identity);
+@@ -1893,6 +1895,65 @@ SimplePipelineHandler::generateConfiguration(Camera *camera, Span<const StreamRo
+ 	return config;
+ }
+ 
++/*
++ * Set the sensor's frame length (vertical blanking) for this configuration.
++ *
++ * The simple IPA never changes the blanking: its exposure range is the one the
++ * sensor reports at configure time, which is the driver's default frame length
++ * (about 33 ms on the IMX766 at 4096x3072, 70 ms at 2048x1536). Night bursts
++ * need longer frames, so LIBCAMERA_SIMPLE_MAX_FRAME_US (microseconds) asks for a
++ * longer one; the driver then widens the exposure range and the IPA's auto
++ * exposure can use it. Without the variable the frame length goes back to the
++ * driver default, as the control keeps its value between processes and a
++ * preview must not inherit a night burst's frame rate.
++ */
++void SimpleCameraData::setFrameLength(const V4L2SubdeviceFormat &format)
++{
++	V4L2Subdevice *sd = sensor_->device();
++	if (!sd)
++		return;
++
++	/* the format may have changed the ranges */
++	sd->updateControlInfo();
++
++	const ControlInfoMap &info = sensor_->controls();
++	auto vb = info.find(V4L2_CID_VBLANK);
++	if (vb == info.end() || vb->second.def().isNone())
++		return;
++
++	const int32_t vmin = vb->second.min().get<int32_t>();
++	const int32_t vmax = vb->second.max().get<int32_t>();
++	int32_t vblank = vb->second.def().get<int32_t>();
++
++	const char *env = utils::secure_getenv("LIBCAMERA_SIMPLE_MAX_FRAME_US");
++	if (env && *env && info.find(V4L2_CID_HBLANK) != info.end() &&
++	    info.find(V4L2_CID_PIXEL_RATE) != info.end()) {
++		const uint64_t us = std::strtoull(env, nullptr, 10);
++		const std::vector<uint32_t> ids{ V4L2_CID_HBLANK, V4L2_CID_PIXEL_RATE };
++		ControlList cur = sd->getControls(ids);
++		const int64_t rate = cur.get(V4L2_CID_PIXEL_RATE).get<int64_t>();
++		const int64_t line = format.size.width + cur.get(V4L2_CID_HBLANK).get<int32_t>();
++		if (us && rate > 0 && line > 0) {
++			const int64_t lines = static_cast<int64_t>(us * static_cast<uint64_t>(rate) /
++								   (static_cast<uint64_t>(line) * 1000000));
++			vblank = static_cast<int32_t>(std::clamp<int64_t>(lines - format.size.height,
++									  vmin, vmax));
++		}
++	}
++
++	ControlList ctrls(info);
++	ctrls.set(V4L2_CID_VBLANK, vblank);
++	if (sensor_->setControls(&ctrls)) {
++		LOG(SimplePipeline, Warning) << "Cannot set the sensor frame length";
++		return;
++	}
++	sd->updateControlInfo();
++
++	LOG(SimplePipeline, Info)
++		<< "Sensor frame length: vertical blanking " << vblank
++		<< (env && *env ? " (LIBCAMERA_SIMPLE_MAX_FRAME_US)" : " (default)");
++}
++
+ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ {
+ 	SimpleCameraConfiguration *config =
+@@ -1919,6 +1980,8 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	if (ret < 0)
+ 		return ret;
+ 
++	data->setFrameLength(format);
++
+ 	/*
+ 	 * Configure the video node, taking into account any Bayer pattern
+ 	 * change. A pipeline that ends in a processed format (an ISP output,

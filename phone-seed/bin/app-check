@@ -1,0 +1,65 @@
+#!/usr/bin/env node
+// app-check: the checks an agent runs before it says an app or widget is done (board #117).
+//   app-check DIR... [--render] [--json]
+// Runs design-lint's static app checks (manifest, icons on the grid, theme and kit links, no network loads, no
+// alert/confirm/prompt, no SVG, theme colours and type) and appmake.mjs's own (no em dash, no direct network calls,
+// widget page and tap, touch targets set under 44 px, hover-only and right-click controls).
+// --render (board #59) also opens each app in headless Chromium with phone-server's token (shell/apprender.mjs) and
+// prints the screenshot's path, the page's errors and failed loads, and the text it shows: the one look an agent
+// needs, in about 10 s, and it works while the phone is locked. Uncaught page errors and missing app files are errors.
+// If it cannot render here (no Chromium, server down) that is a warning: look on screen instead. Agents never
+// hand-roll their own headless browser or CDP scripts.
+// Exit 0: no errors (warnings print but pass), 1: errors to fix, 2: the tool failed.
+// Without --render it reads files only: then still look at the app once (AGENTS.md rule 3).
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SEED = path.resolve(HERE, "..");
+const args = process.argv.slice(2), json = args.includes("--json"), render = args.includes("--render");
+const dirs = args.filter((x) => !x.startsWith("--"));
+if (!dirs.length) { console.error("usage: app-check DIR... [--render] [--json]"); process.exit(2); }
+const { checkApp } = await import(path.join(SEED, "shell/appmake.mjs"));
+// design-lint: on the Mac port/tools/design-lint (the original), on the phone ~/phone/lib/design-lint (a copy of it)
+const lintAt = [process.env.DESIGN_LINT, path.join(SEED, "../tools/design-lint/lint.mjs"), path.join(SEED, "lib/design-lint/lint.mjs"), path.join(os.homedir(), "phone/lib/design-lint/lint.mjs")]
+  .find((p) => p && fs.existsSync(p));
+let lint = null;
+if (lintAt) { process.env.SEED ||= SEED; try { lint = await import(pathToFileURL(lintAt).href); } catch (e) { console.error("app-check: design-lint did not load: " + e.message); } }
+let errors = 0;
+const all = [], renders = [];
+
+// The render pass: its findings join the static ones; the screenshot and text go in renders.
+let renderApp = null;
+async function renderOne(d, found) {
+  const id = path.basename(path.resolve(d));
+  renderApp ||= (await import(pathToFileURL(path.join(SEED, "shell/apprender.mjs")).href)).renderApp;
+  const r = await renderApp(id);
+  const add = (level, rid, msg) => found.push({ where: id, id: rid, level, msg });
+  if (!r.ok) add("warn", "render", `not rendered: ${r.error}; look at it on screen instead`);
+  else {
+    for (const e of r.pageErrors) add("error", "render-error", "uncaught page error: " + e);
+    for (const f of r.failed) add(f.includes(`/apps/${id}/`) ? "error" : "warn", "render-load", "failed load: " + f);
+    for (const c of r.console) add("warn", "render-console", `console.${c.level}: ${c.text}`);
+    if (r.overflow) add("warn", "render-overflow", "the page is wider than the screen (it scrolls sideways)");
+    if (!r.text) add("warn", "render-blank", "the page shows no text after loading: check the screenshot");
+  }
+  return { app: id, ...r };
+}
+
+for (const d of dirs) {
+  if (!fs.existsSync(path.join(d, "manifest.json")) && !fs.existsSync(d)) { console.error(`app-check: ${d} does not exist`); process.exit(2); }
+  const found = checkApp(d).map((f) => ({ where: path.basename(path.resolve(d)), ...f }));
+  if (lint) for (const f of lint.lintApp(d)) if (!(lint.accepted && lint.accepted(f))) found.push(f);
+  else if (!lint) found.push({ where: path.basename(path.resolve(d)), id: "lint", level: "warn", msg: "design-lint not found: only the basic checks ran" });
+  if (render) renders.push(await renderOne(d, found));
+  all.push(...found);
+}
+for (const f of all) if (f.level === "error") errors++;
+if (json) console.log(JSON.stringify({ ok: errors === 0, errors, findings: all, ...(render ? { renders } : {}) }, null, 1));
+else {
+  for (const f of all) console.log(`${f.level === "error" ? "ERROR" : "warn "} ${f.where} ${f.id}: ${f.msg}`);
+  for (const r of renders) if (r.ok) console.log(`render ${r.app}: ${r.screenshot} (${r.size} CSS px, ${r.ms} ms) shows: ${JSON.stringify(r.text.slice(0, 240))}`);
+  console.log(errors ? `${errors} error(s): fix them and run app-check again` : `ok${all.length ? ` (${all.length} warning(s))` : ""}`);
+}
+process.exit(errors ? 1 : 0);

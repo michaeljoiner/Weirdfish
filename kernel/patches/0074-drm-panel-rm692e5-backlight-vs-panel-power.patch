@@ -1,0 +1,218 @@
+From: panel lane (2026-10-18)
+Subject: [PATCH] drm/panel: rm692e5 (OnePlus 10T): serialize the backlight with panel power
+
+DRAFT. Applies after kernel/patches 0004, 0014, 0020 and 0071 (#128 tree). geminianalysis.md Part 1 bug 1.
+
+The backlight ops sent DCS 0x51/0x52 whenever userspace wrote the brightness, with no regard for
+the panel's power state and without the lock the other command sequences take:
+
+* With the panel off (dpms off; bin/power-key and phone-idled restore the pre-dim level right
+  after it) the write reaches dsi_host_transfer() on a powered-down host and fails with -EINVAL,
+  so userspace gets an error and actual_brightness cannot be read at all with the screen off
+  (seen on #128: "cat actual_brightness: Invalid argument"). Racing the off sequence, it can also
+  slip in while the host is powering down (power_on is checked outside cmd_mutex).
+* The error path returned with MIPI_DSI_MODE_LPM cleared (prepare() sets it again, so the damage
+  lasted until the next screen on, not for good).
+* A brightness write could land between the page selects of the AOD sequence ("fe 74", "fe 40")
+  or the init sequence, where 0x51 is another register.
+* 0071 avoided the last problem for the refresh switch by taking bl->update_lock inside aod_lock,
+  which would have become an ABBA deadlock as soon as the backlight took aod_lock.
+
+Now aod_lock serializes every command sequence including the backlight ops, with one lock order
+(update_lock, then aod_lock; the refresh switch no longer touches update_lock). While the panel is
+off the backlight ops send nothing: update_status succeeds and the level stays in
+bl->props.brightness, which drm_panel_enable() applies through backlight_enable() after prepare();
+get_brightness reports 0. The brightness write selects page 0x00 first (as stock's bl_ctrl_dcs
+does) and puts the LPM flag back as it was on every path.
+
+Not changed: the 0x51 write still goes in HS mode as before (stock's qcom,bl-dsc-cmd-state says
+dsi_lp_mode); switching is a separate, testable change.
+
+Test after boot (main; owner idle, screen use through systemd-run as in LANE-BRIEF):
+  B=/sys/class/backlight/ae94000.dsi.0
+  # screen off: the write succeeds and is kept
+  hypr dpms off; echo 900 > $B/brightness; echo rc=$?; cat $B/brightness $B/actual_brightness  # rc=0, 900, 0
+  hypr dpms on; sleep 1; cat $B/actual_brightness                                              # 900
+  # screen on: the write and the readback agree; refresh and AOD still switch
+  echo 1638 > $B/brightness; cat $B/actual_brightness                                          # 1638
+  dmesg | grep -iE "dsi|backlight|lockdep|possible circular"                                   # nothing new
+---
+--- a/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
++++ b/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
+@@ -41,7 +41,12 @@
+ 	struct gpio_desc *reset_gpio;
+ 	/* Downstream qcom,platform-panel-vout-gpio (tlmm 90), purpose unconfirmed */
+ 	struct gpio_desc *vout_gpio;
+-	/* AOD (sysfs "aod"): serializes prepare/unprepare against the sysfs write */
++	/*
++	 * Serializes every command sequence sent to the panel (prepare/unprepare, the
++	 * sysfs "aod" and "refresh" writes, the backlight ops) and guards prepared, aod,
++	 * bd and aod_wait_ms. Each sequence leaves the panel on register page 0x00.
++	 * Lock order: the backlight core's update_lock, then this one.
++	 */
+ 	struct mutex aod_lock;
+ 	bool prepared;
+ 	bool aod;
+@@ -408,9 +413,8 @@
+  * touch (phone-idled); prepare() (screen on, modeset) goes back to the DRM mode's rate. Refused in
+  * AOD (the idle mode has its own timing) and while the panel is off.
+  *
+- * The page select (fe 40 ... fe 00) must not interleave with a brightness write (0x51 on page 0),
+- * so the backlight's update_lock is held around it (the backlight core takes it around
+- * update_status, and nothing here takes aod_lock under it: no lock order problem).
++ * The page select (fe 40 ... fe 00) must not interleave with a brightness write (0x51 on page 0):
++ * the caller holds aod_lock, which the backlight ops take as well.
+  */
+ static u8 oneplus_boe_rm692e5_hz_to_bd(unsigned int hz)
+ {
+@@ -425,12 +429,11 @@
+ static int oneplus_boe_rm692e5_set_refresh(struct oneplus_boe_rm692e5 *ctx, u8 bd)
+ {
+ 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+-	struct backlight_device *bl = ctx->panel.backlight;
+ 	const u8 page0[] = { 0xfe, 0x00 };
+ 	unsigned long flags = ctx->dsi->mode_flags;
+ 
+-	if (bl)
+-		mutex_lock(&bl->update_lock);
++	lockdep_assert_held(&ctx->aod_lock);
++
+ 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;	/* stock: dsi_lp_mode */
+ 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x40);
+ 	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, (const u8[]){ 0xbd, bd }, 2);
+@@ -439,8 +442,6 @@
+ 		mipi_dsi_dcs_write_buffer(ctx->dsi, page0, sizeof(page0));
+ 	ctx->dsi->mode_flags = (ctx->dsi->mode_flags & ~MIPI_DSI_MODE_LPM) |
+ 			       (flags & MIPI_DSI_MODE_LPM);
+-	if (bl)
+-		mutex_unlock(&bl->update_lock);
+ 
+ 	return dsi_ctx.accum_err;
+ }
+@@ -686,38 +687,77 @@
+ #define OBR_BL_NORMAL_MAX	0xdbb
+ #define OBR_BL_DEFAULT		0x666
+ 
+-static int oneplus_boe_rm692e5_bl_update_status(struct backlight_device *bl)
++/*
++ * The backlight core calls these with bl->update_lock held; aod_lock nests inside it.
++ *
++ * While the panel is off (before prepare(), after unprepare()) nothing is sent: the DSI
++ * host may be powered down or powering down, and a write racing the off sequence would
++ * land between its commands. The level userspace set stays in bl->props.brightness and
++ * drm_panel_enable() applies it through backlight_enable() once the panel is on again.
++ *
++ * DCS 0x51/0x52 are page 0x00 registers. Every sequence in this driver ends on page 0x00
++ * under aod_lock, but one that failed half way (AOD, init) can leave another page
++ * selected, so the page is selected here too, as stock's bl_ctrl_dcs path does. The
++ * mode flags are put back as they were, also when a write fails.
++ */
++static unsigned long oneplus_boe_rm692e5_bl_begin(struct oneplus_boe_rm692e5 *ctx,
++						  struct mipi_dsi_multi_context *dsi_ctx)
+ {
+-	struct mipi_dsi_device *dsi = bl_get_data(bl);
+-	u16 brightness = backlight_get_brightness(bl);
+-	int ret;
++	unsigned long lpm = ctx->dsi->mode_flags & MIPI_DSI_MODE_LPM;
+ 
+-	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
++	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0x00);
+ 
+-	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
+-	if (ret < 0)
+-		return ret;
++	return lpm;
++}
+ 
+-	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++static void oneplus_boe_rm692e5_bl_end(struct oneplus_boe_rm692e5 *ctx, unsigned long lpm)
++{
++	ctx->dsi->mode_flags = (ctx->dsi->mode_flags & ~MIPI_DSI_MODE_LPM) | lpm;
++}
+ 
+-	return 0;
++static int oneplus_boe_rm692e5_bl_update_status(struct backlight_device *bl)
++{
++	struct oneplus_boe_rm692e5 *ctx = bl_get_data(bl);
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++	u16 brightness = backlight_get_brightness(bl);
++	/* 16 bit DBV, high byte first (qcom,mdss-bl-high2bit) */
++	const u8 dbv[] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, brightness >> 8, brightness & 0xff };
++	unsigned long lpm;
++
++	mutex_lock(&ctx->aod_lock);
++	if (ctx->prepared) {
++		lpm = oneplus_boe_rm692e5_bl_begin(ctx, &dsi_ctx);
++		mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, dbv, sizeof(dbv));
++		oneplus_boe_rm692e5_bl_end(ctx, lpm);
++	}
++	mutex_unlock(&ctx->aod_lock);
++
++	return dsi_ctx.accum_err;
+ }
+ 
+ static int oneplus_boe_rm692e5_bl_get_brightness(struct backlight_device *bl)
+ {
+-	struct mipi_dsi_device *dsi = bl_get_data(bl);
+-	u16 brightness;
++	struct oneplus_boe_rm692e5 *ctx = bl_get_data(bl);
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++	u16 brightness = 0;
++	unsigned long lpm;
+ 	int ret;
+ 
+-	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
++	mutex_lock(&ctx->aod_lock);
++	if (ctx->prepared) {
++		lpm = oneplus_boe_rm692e5_bl_begin(ctx, &dsi_ctx);
++		if (!dsi_ctx.accum_err) {
++			ret = mipi_dsi_dcs_get_display_brightness_large(ctx->dsi, &brightness);
++			if (ret < 0)
++				dsi_ctx.accum_err = ret;
++		}
++		oneplus_boe_rm692e5_bl_end(ctx, lpm);
++	}
++	mutex_unlock(&ctx->aod_lock);
+ 
+-	ret = mipi_dsi_dcs_get_display_brightness_large(dsi, &brightness);
+-	if (ret < 0)
+-		return ret;
+-
+-	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+-
+-	return brightness;
++	/* panel off: it emits no light, report 0 rather than an error */
++	return dsi_ctx.accum_err ?: brightness;
+ }
+ 
+ static const struct backlight_ops oneplus_boe_rm692e5_bl_ops = {
+@@ -726,16 +766,16 @@
+ };
+ 
+ static struct backlight_device *
+-oneplus_boe_rm692e5_create_backlight(struct mipi_dsi_device *dsi)
++oneplus_boe_rm692e5_create_backlight(struct oneplus_boe_rm692e5 *ctx)
+ {
+-	struct device *dev = &dsi->dev;
++	struct device *dev = &ctx->dsi->dev;
+ 	const struct backlight_properties props = {
+ 		.type = BACKLIGHT_RAW,
+ 		.brightness = OBR_BL_DEFAULT,
+ 		.max_brightness = OBR_BL_NORMAL_MAX,
+ 	};
+ 
+-	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
++	return devm_backlight_device_register(dev, dev_name(dev), dev, ctx,
+ 					      &oneplus_boe_rm692e5_bl_ops,
+ 					      &props);
+ }
+@@ -784,7 +824,7 @@
+ 
+ 	ctx->panel.prepare_prev_first = true;
+ 
+-	ctx->panel.backlight = oneplus_boe_rm692e5_create_backlight(dsi);
++	ctx->panel.backlight = oneplus_boe_rm692e5_create_backlight(ctx);
+ 	if (IS_ERR(ctx->panel.backlight))
+ 		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
+ 				     "Failed to create backlight\n");

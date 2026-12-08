@@ -1,0 +1,97 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Wed, 4 Nov 2026 01:35:00 -0800
+Subject: [PATCH] mm: khugepaged: skip mTHP ranges already backed by a folio of
+ that order before collapsing
+
+issue #895. With hugepages-64kB=madvise, an idle OnePlus 10T (7.3-rc7)
+ran 9 to 13 order-4 collapse attempts a second. hugepages-64kB
+collapse_alloc grew by 10+/s while nr_anon stayed flat, and
+mm_collapse_huge_page reported status=pte_mapped_hugepage, order=4 for
+nearly all of them. max_ptes_none=0 changed nothing, so the ranges are
+full: they are already 64 KB folios.
+
+mthp_collapse() picks candidates from the present-PTE bitmap alone. The
+check that refuses a range already mapped by a folio of the target order
+or larger sits in __collapse_huge_page_isolate(), which
+collapse_huge_page() runs only after it has allocated and charged a new
+folio, taken mmap_lock for write, flushed the PMD (pmdp_collapse_flush)
+and called tlb_remove_table_sync_one(), an IPI to every CPU. The attempt
+then fails, puts the PMD back and frees the folio, and the next scan of
+the same mm does it all again. On this phone that was about 70 IPIs/s at
+rest.
+
+collapse_scan_pmd() already looks at each page's folio under the PTE lock.
+Remember the folio order next to the present bit, and in mthp_collapse()
+move on to the next range when a page in the candidate range belonged to
+a folio of at least the target order, without calling collapse_huge_page().
+This mirrors the isolate check (same condition, same "next offset"
+handling). The isolate check stays as the authority, since the scan's
+view can go stale once the PTE lock is dropped. PMD-order collapse is
+unchanged.
+
+Not run yet. Check on the phone with khugepaged/scan_sleep_millisecs
+back at 10000: hugepages-64kB/stats/collapse_alloc should stop climbing at
+rest, and the khugepaged tlb_remove_table_sync_one() IPIs should go away
+(tmp/kernel/1103/idle/ipitrace.sh).
+---
+diff --git a/mm/khugepaged.c b/mm/khugepaged.c
+--- a/mm/khugepaged.c
++++ b/mm/khugepaged.c
+@@ -117,6 +117,9 @@
+ 
+ 	/* Each bit represents a single occupied (!none/zero) page. */
+ 	DECLARE_BITMAP(mthp_present_ptes, MAX_PTRS_PER_PTE);
++
++	/* Order of the folio each occupied page belonged to at scan time. */
++	u8 mthp_folio_order[MAX_PTRS_PER_PTE];
+ };
+ 
+ /**
+@@ -1467,6 +1470,25 @@
+ 		folio_put(folio);
+ 	trace_mm_collapse_huge_page(mm, result == SCAN_SUCCEED, result, order);
+ 	return result;
++}
++
++/*
++ * Whether a page in [@offset, @offset + @nr_ptes) belonged to a folio of at
++ * least @order when collapse_scan_pmd() looked. __collapse_huge_page_isolate()
++ * refuses such a range for an mTHP order (SCAN_PTE_MAPPED_HUGEPAGE), but only
++ * after collapse_huge_page() has allocated a folio, taken mmap_lock for write,
++ * flushed the PMD and sent tlb_remove_table_sync_one() to every CPU. A range
++ * that is already one folio of the target order fails there on every rescan.
++ */
++static bool mthp_range_has_folio_order(struct collapse_control *cc,
++		unsigned int offset, unsigned int nr_ptes, unsigned int order)
++{
++	unsigned int i = offset;
++
++	for_each_set_bit_from(i, cc->mthp_present_ptes, offset + nr_ptes)
++		if (cc->mthp_folio_order[i] >= order)
++			return true;
++	return false;
+ }
+ 
+ /* Return the highest naturally aligned order that fits at @offset within a PMD. */
+@@ -1528,6 +1550,11 @@
+ 		if (nr_occupied_ptes >= nr_ptes - max_ptes_none) {
+ 			enum scan_result ret;
+ 
++			/* Already a folio of this order or larger: next range. */
++			if (!is_pmd_order(order) &&
++			    mthp_range_has_folio_order(cc, offset, nr_ptes, order))
++				goto next_offset;
++
+ 			collapse_address = address + offset * PAGE_SIZE;
+ 			ret = collapse_huge_page(mm, collapse_address, referenced,
+ 						 unmapped, cc, order);
+@@ -1729,6 +1756,7 @@
+ 
+ 		/* Set bit for occupied pages */
+ 		__set_bit(i, cc->mthp_present_ptes);
++		cc->mthp_folio_order[i] = folio_order(folio);
+ 		/*
+ 		 * Record which node the original page is from and save this
+ 		 * information to cc->node_load[].
+-- 
+2.47.0

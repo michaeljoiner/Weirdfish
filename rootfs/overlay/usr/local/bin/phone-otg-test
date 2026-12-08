@@ -1,0 +1,34 @@
+#!/bin/bash
+# phone-otg-test [SECONDS]: one-command USB host (OTG) test (issue #266). Unplug the cable from the Mac or charger,
+# run this (from the phone's own terminal, or over Wi-Fi ssh), then plug an OTG cable/adapter with a USB stick,
+# keyboard or mouse into the phone within the time. It waits for the host role, reports what enumerated, tells you
+# what to do next, and saves the report to /var/tmp/otg-test.txt. Safe: it only reads. Run as root (sudo) for dmesg.
+# Over USB ssh the link dies when you unplug the cable: use Wi-Fi, or read /var/tmp/otg-test.txt afterwards.
+T=${1:-90}
+R=/sys/class/usb_role/a600000.usb-role-switch/role
+O=/var/tmp/otg-test.txt
+exec > >(tee "$O") 2>&1
+echo "OTG test $(date '+%F %T'): plug the USB device into the phone now (waiting up to $T s)"
+echo "start: role=$(cat $R) udc=$(cat /sys/class/udc/a600000.usb/state 2>/dev/null) otg_vbus=$(cat /sys/module/qcom_battmgr/parameters/otg_vbus 2>/dev/null)"
+mark=$(date +%s)
+for i in $(seq "$T"); do
+  [ "$(cat $R)" = host ] && break
+  sleep 1
+done
+if [ "$(cat $R)" != host ]; then
+  echo "RESULT: role never became host in $T s. typec: $(cat /sys/class/typec/port0/data_role 2>/dev/null) / $(cat /sys/class/typec/port0/power_role 2>/dev/null); partner: $(ls /sys/class/typec | tr '\n' ' ')"
+  dmesg --since "@$mark" 2>/dev/null | grep -i -E "otg|typec|ucsi|dwc3" | tail -15
+  echo "Check: a USB-C to USB-A OTG adapter (not a charge-only cable); try the other way up of the plug."
+  exit 1
+fi
+echo "host role after ${i}s, otg_vbus=$(cat /sys/module/qcom_battmgr/parameters/otg_vbus)"
+sleep 4
+echo "--- usb devices"
+lsusb 2>/dev/null | grep -v "root hub" || echo "(none listed)"
+echo "--- block devices"
+lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL 2>/dev/null | grep -E "usb|sd[a-z]" || echo "(none)"
+echo "--- input devices"
+grep -E "Name=" /proc/bus/input/devices | grep -v -i -E "pmic|gpio|touch|qcom|haptic|ssc|goodix|fts|synaptics|Power|Volume|uinput" || echo "(none)"
+echo "--- kernel"
+dmesg --since "@$mark" 2>/dev/null | grep -i -E "otg|usb [0-9]|new .*usb|mass storage|input:" | tail -15
+if lsusb 2>/dev/null | grep -v "root hub" | grep -q .; then echo "RESULT: PASS (a device enumerated)"; else echo "RESULT: host role ok, but no device enumerated (see kernel lines)"; fi

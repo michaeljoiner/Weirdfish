@@ -1,0 +1,66 @@
+/* name: Tron, mode: dark, accent: #2EE6FF */
+/* Pure black OLED, electric cyan, orange kept for danger (the rival color).
+   Borders are translucent cyan hairlines. --glow-on / --elev are optional extras that
+   style.css and overlay.css read with a fallback of none, so other themes do not need them. */
+:root {
+  --bg: #000000;
+  --bg-outer: #000000;
+  --surface: #050B0E;
+  --surface-2: #0C171C;
+  --surface-3: #07100F;
+  --card: #03080A;
+  --border: rgba(46, 230, 255, 0.16);
+  --border-2: rgba(46, 230, 255, 0.28);
+  --track: #0F2229;
+  --dot-off: #1F4D59;
+  --text: #E3FAFF;
+  --text-dim: #84B8C4;
+  --text-dim-2: #9CCBD6;
+  --text-dim-3: #7DB0BC;
+  --text-dim-4: #7AADB9;
+  --text-dim-5: #86B9C5;
+  --text-label: #A9DBE6;
+  --accent: #2EE6FF;
+  --accent-text: #001317;
+  --danger: #FF7A1A;
+  --ok: #3DFFB4;
+  --tile-from: #0E2A31;
+  --tile-to: #03080A;
+  --tile-border: rgba(46, 230, 255, 0.30);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 12px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 20px;
+  --radius-card: 16px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: uppercase;
+  --label-tracking: 0.1em;
+  --shadow-pop: 0 0 0 1px rgba(46, 230, 255, 0.30), 0 12px 40px rgba(0, 0, 0, 0.9), 0 0 24px rgba(46, 230, 255, 0.08);
+  --shadow-card: 0 0 0 1px rgba(46, 230, 255, 0.22), 0 10px 30px rgba(0, 0, 0, 0.8);
+  --scrim: rgba(0, 0, 0, 0.72);
+  --glow-on: 0 0 0 1px rgba(46, 230, 255, 0.55), 0 0 12px rgba(46, 230, 255, 0.38);
+  --elev: 0 0 8px rgba(46, 230, 255, 0.22);
+  /* Static: a faint horizon glow, a fan of grid lines from a vanishing point at 62% height,
+     a few horizontal grid lines that bunch up toward the horizon, and a black cover above the
+     horizon so the fan only shows on the floor, and a fade that hides the aliasing near the horizon. */
+  --wallpaper:
+    linear-gradient(to bottom, transparent calc(62% - 1px), rgba(46, 230, 255, 0.55) 62%, transparent calc(62% + 1.5px)),
+    radial-gradient(70% 9% at 50% 62%, rgba(46, 230, 255, 0.16), transparent 70%),
+    linear-gradient(to bottom, #000 0, #000 62%, transparent 62.1%),
+    linear-gradient(to bottom,
+      transparent 0 64%, rgba(46, 230, 255, 0.14) 64% calc(64% + 1px),
+      transparent calc(64% + 1px) 67%, rgba(46, 230, 255, 0.16) 67% calc(67% + 1px),
+      transparent calc(67% + 1px) 72%, rgba(46, 230, 255, 0.18) 72% calc(72% + 1px),
+      transparent calc(72% + 1px) 80%, rgba(46, 230, 255, 0.22) 80% calc(80% + 1px),
+      transparent calc(80% + 1px) 91%, rgba(46, 230, 255, 0.26) 91% calc(91% + 1px),
+      transparent calc(91% + 1px)),
+    linear-gradient(to bottom, rgba(0, 0, 0, 0.9) 62%, transparent 71%),
+    repeating-conic-gradient(from 90deg at 50% 62%, rgba(46, 230, 255, 0.28) 0deg 0.07deg, transparent 0.07deg 7.5deg),
+    linear-gradient(var(--bg), var(--bg));
+}

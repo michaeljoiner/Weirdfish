@@ -1,0 +1,207 @@
+From: dsi lane (2026-10-18)
+Subject: [PATCH] drm/msm/dpu: let command mode idle power collapse reach the DPU
+
+DRAFT (dsi lane, issue #280). Applies after 0078 (dsi 0004, same hunk area in dpu_encoder.c).
+v2 (display lane, 2026-10-18 18:5x): behind msm.dpu_idle_pc (0644, default off), latched at each CRTC
+enable, so a kernel can carry it inert and the A/B runs in one boot (flip with the screen off, then
+dpms on). With the knob off every path is the #129 code.
+
+Measured on #128 (2026-10-18 17:55, lit home screen, no commit and no MDSS/DSI interrupt for 21 s;
+the same in AOD): ae01000.display-controller runtime "active", its MMCX vote 192 (svs_l1, from the
+375 MHz MDP OPP), disp_cc_mdss_mdp_clk enable count 2, and the MDP DDR votes held
+(ebi_disp avg 1555200 / peak 800000 kB/s from mdp0-mem and mdp1-mem). The encoder's ENTER_IDLE did
+run its pm_runtime_put_sync() on the DPU device, but dpu_crtc_enable() holds another reference on
+crtc->dev->dev for the whole time the CRTC is on, and the drm device is the DPU itself
+(dpu_dev_probe() -> msm_drv_probe(&pdev->dev, ...)). So the DPU never suspends while the screen is
+lit and the idle state only switches interrupts off.
+
+1. dpu_crtc_enable/disable: hold the MDSS (the DPU's parent device) instead; that keeps the GDSC
+   and the MDSS clocks on for the CRTC, and lets the DPU follow the encoder.
+2. vblank: with a DPU that really suspends, a vblank waiter needs it back. drm's vblank enable
+   (dpu_encoder_toggle_vblank_for_crtc) now does a KICKOFF resource event before registering the
+   TE interrupt, ENTER_IDLE does nothing while drm holds vblank on, and the idle timer is armed
+   again when drm turns vblank off. (This is the reference counting 0044 fixed; test with
+   /var/tmp/vbrate.py and sleep/wake cycles as in issue #197.)
+3. dpu_runtime_suspend: the MDSS keeps DISP_CC_MDSS_MDP_CLK enabled (sm8450.dtsi lists it as an
+   MDSS clock) while genpd drops the DPU's MMCX vote. Park the core clock at the lowest OPP before
+   that, and restore dpu_core_perf's last rate on resume.
+
+4. msm.dpu_idle_pc: the CRTC records the device it holds (dpu_crtc->pm_dev); the vblank parts
+   run only when it holds the MDSS (dpu_crtc_dpu_may_idle()); the clock is parked only with the
+   knob on and restored only when it was parked. Drop the knob once the A/B is in.
+
+Signed-off-by: (dsi lane draft, not for submission as is)
+---
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -1263,7 +1263,7 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
+ 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+ 	}
+ 
+-	pm_runtime_put_sync(crtc->dev->dev);
++	pm_runtime_put_sync(dpu_crtc->pm_dev);
+ }
+ 
+ static void dpu_crtc_enable(struct drm_crtc *crtc,
+@@ -1276,7 +1276,16 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
+ 
+ 	old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
+ 
+-	pm_runtime_get_sync(crtc->dev->dev);
++	/*
++	 * With dpu_idle_pc, hold the MDSS (the DPU's parent) while the CRTC is
++	 * on, not the DPU itself: the drm device is the DPU since msm_drv_probe()
++	 * moved to dpu_kms, and a reference on it here keeps the DPU powered for
++	 * as long as the CRTC is on, so the encoder's command mode idle power
++	 * collapse (dpu_encoder_resource_control(), ENTER_IDLE) never gets the
++	 * DPU to suspend.
++	 */
++	dpu_crtc->pm_dev = READ_ONCE(dpu_idle_pc) ? crtc->dev->dev->parent : crtc->dev->dev;
++	pm_runtime_get_sync(dpu_crtc->pm_dev);
+ 
+ 	DRM_DEBUG_KMS("crtc%d\n", crtc->base.id);
+ 
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
+@@ -183,6 +183,9 @@ struct dpu_crtc {
+ 	struct dpu_core_perf_params cur_perf;
+ 
+ 	struct dpu_crtc_smmu_state_data smmu_state;
++
++	/* the device held while the CRTC is on: the DPU, or the MDSS with dpu_idle_pc */
++	struct device *pm_dev;
+ };
+ 
+ #define to_dpu_crtc(x) container_of(x, struct dpu_crtc, base)
+@@ -268,5 +271,15 @@ unsigned int dpu_crtc_get_num_lm(const struct drm_crtc
+ void dpu_crtc_frame_event_cb(struct drm_crtc *crtc, u32 event);
+ 
+ unsigned int dpu_crtc_get_num_lm(const struct drm_crtc_state *state);
++
++/**
++ * dpu_crtc_dpu_may_idle - true when this CRTC holds the MDSS, not the DPU, so the
++ * DPU can suspend while the CRTC is on (dpu_idle_pc was set at its last enable)
++ * @crtc: Pointer to drm crtc structure
++ */
++static inline bool dpu_crtc_dpu_may_idle(struct drm_crtc *crtc)
++{
++	return crtc && to_dpu_crtc(crtc)->pm_dev == crtc->dev->dev->parent;
++}
+ 
+ #endif /* _DPU_CRTC_H_ */
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -1090,6 +1090,12 @@ static int dpu_encoder_resource_control(struct drm_enc
+ 			return 0;
+ 		}
+ 
++		/* a vblank waiter needs the TE interrupt: stay on */
++		if (READ_ONCE(dpu_enc->vblank_crtc) && dpu_crtc_dpu_may_idle(dpu_enc->crtc)) {
++			mutex_unlock(&dpu_enc->rc_lock);
++			return 0;
++		}
++
+ 		/*
+ 		 * if we are in ON but a frame was just kicked off,
+ 		 * ignore the IDLE event, it's probably a stale timer event
+@@ -1587,11 +1593,29 @@ void dpu_encoder_toggle_vblank_for_crtc(struct drm_enc
+ 	dpu_enc->vblank_crtc = enable ? crtc : NULL;
+ 	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
+ 
++	/*
++	 * Command mode idle: a vblank waiter needs the TE interrupt, so bring the
++	 * DPU back (the same as a kickoff) before registering it, and hold off the
++	 * idle state while drm keeps vblank on. Once vblank is off again and no
++	 * frame comes, the idle timer runs as after a frame.
++	 */
++	if (enable && dpu_enc->idle_pc_supported && dpu_enc->disp_info.is_cmd_mode &&
++	    dpu_crtc_dpu_may_idle(dpu_enc->crtc))
++		dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_KICKOFF);
++
+ 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+ 		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+ 
+ 		if (phys->ops.control_vblank_irq)
+ 			phys->ops.control_vblank_irq(phys, enable);
++	}
++
++	if (!enable && dpu_enc->idle_pc_supported && dpu_enc->disp_info.is_cmd_mode &&
++	    dpu_crtc_dpu_may_idle(dpu_enc->crtc) && dpu_enc->rc_state == DPU_ENC_RC_STATE_ON) {
++		struct msm_drm_private *priv = drm_enc->dev->dev_private;
++
++		queue_delayed_work(priv->kms->wq, &dpu_enc->delayed_off_work,
++				   msecs_to_jiffies(dpu_enc->idle_timeout));
+ 	}
+ }
+ 
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -55,6 +55,16 @@ module_param(dpu_use_virtual_planes, bool, 0);
+ bool dpu_use_virtual_planes = true;
+ module_param(dpu_use_virtual_planes, bool, 0);
+ 
++/*
++ * Command mode idle power collapse of the DPU itself: while set, a lit CRTC
++ * holds the MDSS instead of the DPU, so the encoder's idle state can suspend
++ * the DPU. Latched at each CRTC enable (screen on): change it with the screen
++ * off. Off by default until it is measured.
++ */
++bool dpu_idle_pc;
++module_param(dpu_idle_pc, bool, 0644);
++MODULE_PARM_DESC(dpu_idle_pc, "Let a command mode DPU suspend while the CRTC is on and idle (applies at the next screen on)");
++
+ static int dpu_kms_hw_init(struct msm_kms *kms);
+ static void _dpu_kms_mmu_destroy(struct dpu_kms *dpu_kms);
+ 
+@@ -1437,7 +1447,25 @@ static int __maybe_unused dpu_runtime_suspend(struct d
+ 	struct platform_device *pdev = to_platform_device(dev);
+ 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
+ 	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
++	unsigned long freq = 0;
++	struct dev_pm_opp *opp;
+ 
++	/*
++	 * The MDSS lists the MDP core clock among its own clocks and keeps it
++	 * enabled while the DPU is suspended, and genpd drops the DPU's MMCX
++	 * vote now: park the clock at the lowest OPP first, so it never runs
++	 * above what the remaining votes hold. dpu_runtime_resume() restores
++	 * the rate dpu_core_perf last set.
++	 */
++	if (READ_ONCE(dpu_idle_pc)) {
++		opp = dev_pm_opp_find_freq_ceil(dev, &freq);
++		if (!IS_ERR(opp)) {
++			dev_pm_opp_put(opp);
++			dev_pm_opp_set_rate(dev, freq);
++			dpu_kms->core_clk_parked = true;
++		}
++	}
++
+ 	clk_bulk_disable_unprepare(dpu_kms->num_clocks, dpu_kms->clocks);
+ 
+ 	for (i = 0; i < dpu_kms->num_paths; i++)
+@@ -1461,6 +1489,12 @@ static int __maybe_unused dpu_runtime_resume(struct de
+ 	if (rc) {
+ 		DPU_ERROR("clock enable failed rc:%d\n", rc);
+ 		return rc;
++	}
++
++	if (dpu_kms->core_clk_parked) {
++		dpu_kms->core_clk_parked = false;
++		if (dpu_kms->perf.core_clk_rate)
++			dev_pm_opp_set_rate(dev, dpu_kms->perf.core_clk_rate);
+ 	}
+ 
+ 	dpu_vbif_init_memtypes(dpu_kms);
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.h
+@@ -55,8 +55,10 @@ extern bool dpu_use_virtual_planes;
+ 	ktime_compare(ktime_sub((A), (B)), ktime_set(0, 0))
+ 
+ extern bool dpu_use_virtual_planes;
++extern bool dpu_idle_pc;
+ 
+ struct dpu_kms {
++	bool core_clk_parked;	/* dpu_runtime_suspend() parked the MDP clock */
+ 	struct msm_kms base;
+ 	struct drm_device *dev;
+ 	const struct dpu_mdss_cfg *catalog;

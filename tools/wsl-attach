@@ -1,0 +1,155 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# wsl-attach: hand the 10T to WSL with usbipd-win, in whatever mode it is in (Android, fastboot or Weirdfish), and
+# again after each mode change. Run it in WSL (or Git Bash); it calls Windows' usbipd.exe. Board task #44, from #7.
+#
+#   tools/wsl-attach               attach the phone once (it must be bound already, see below)
+#   tools/wsl-attach --wait SECS   keep attaching it for SECS seconds: across `fastboot reboot`, `adb reboot bootloader`
+#                                  and the first boot, where the phone comes back as a new USB device each time
+#   tools/wsl-attach --list        show what it would pick, change nothing
+#   tools/wsl-attach --parse FILE  read a saved `usbipd list` output instead of running usbipd (tests)
+#
+# The phone is found by its USB ids: 22d9:* (OnePlus, Android), 18d1:d00d (the bootloader's fastboot),
+# 1d6b:0104 (Weirdfish's USB gadget). Exactly one must be connected. Qualcomm's EDL mode (05c6:9008) is never touched.
+# The fastboot and gadget ids are generic (every Pixel in fastboot is 18d1:d00d, any Linux gadget can be 1d6b:0104),
+# so after attaching one of those it checks from WSL that it is a 10T (fastboot: product taro; gadget: the product
+# string "OnePlus 10T mainline") and gives anything else straight back to Windows (usbipd detach), as #204 asks.
+# usbipd needs each id bound once from an administrator terminal: `usbipd bind --busid <BUSID>`; this script says so
+# when that is missing and prints the command, and never asks for administrator rights itself.
+# Windows can't use a device while WSL has it: run `usbipd detach --busid <BUSID>` (or unplug) to give it back, for
+# example to use Windows' adb for the pushes that stall in WSL (docs/INSTALL.md, "Using Windows (WSL)").
+set -uo pipefail
+WAIT=0 LIST=0 PARSE=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --wait) WAIT=${2:-}; shift ;;
+    --list) LIST=1 ;;
+    --parse) PARSE=${2:-}; LIST=1; shift ;;
+    -h|--help) sed -n '3,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "wsl-attach: unknown option $1 (--help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+case "$WAIT" in ''|*[!0-9]*) echo "wsl-attach: --wait needs a number of seconds" >&2; exit 2 ;; esac
+
+USBIPD=${USBIPD:-}
+if [ -z "$PARSE" ] && [ -z "$USBIPD" ]; then
+  for c in usbipd.exe "/mnt/c/Program Files/usbipd-win/usbipd.exe" "/c/Program Files/usbipd-win/usbipd.exe"; do
+    command -v "$c" >/dev/null 2>&1 && { USBIPD=$c; break; }
+    [ -x "$c" ] && { USBIPD=$c; break; }
+  done
+  [ -n "$USBIPD" ] || { echo "wsl-attach: usbipd.exe not found. Install usbipd-win on Windows: winget install usbipd" >&2; exit 2; }
+fi
+
+# The "Connected:" rows of `usbipd list` that are this phone, as "BUSID VID:PID MODE STATE" (STATE: shared,
+# attached or not-shared). Columns: BUSID VID:PID DEVICE... STATE, where STATE is the last one or two words.
+phones() {
+  tr -d '\r' | awk '
+    /^Connected:/ { on = 1; next }
+    /^Persisted:/ { on = 0 }
+    !on || $1 == "BUSID" || NF < 3 { next }
+    {
+      id = tolower($2); mode = ""
+      if (id ~ /^22d9:/) mode = "android"
+      else if (id == "18d1:d00d") mode = "fastboot"
+      else if (id == "1d6b:0104") mode = "weirdfish"
+      if (mode == "") next
+      st = "not-shared"
+      if ($0 ~ /Attached( - [^ ].*)? *$/) st = "attached"
+      else if ($0 ~ /Not shared *$/) st = "not-shared"
+      else if ($0 ~ /Shared( \(forced\))? *$/) st = "shared"
+      print $1, id, mode, st
+    }'
+}
+
+snapshot() { if [ -n "$PARSE" ]; then cat "$PARSE"; else "$USBIPD" list 2>&1; fi; }
+
+# After attaching a generic id: is it a 10T? 0 yes (or nothing in WSL to check with: said), 1 no.
+FASTBOOT=${FASTBOOT:-fastboot} SYSFS=${SYSFS:-/sys/bus/usb/devices} TRIES=${WSL_ATTACH_TRIES:-10}
+is_10t() { # mode
+  local i s p f d
+  case "$1" in
+    fastboot)
+      command -v "$FASTBOOT" >/dev/null 2>&1 || { echo "wsl-attach: no fastboot in WSL to check that this is a 10T (apt install fastboot)" >&2; return 0; }
+      for i in $(seq "$TRIES"); do
+        for s in $("$FASTBOOT" devices 2>/dev/null | awk '$2 == "fastboot" {print $1}'); do
+          p=$("$FASTBOOT" -s "$s" getvar product 2>&1 | awk -F': *' '/^product:/ {print $2; exit}')
+          [ "$p" = taro ] && return 0
+        done
+        [ "$i" -lt "$TRIES" ] && sleep 1
+      done
+      return 1 ;;
+    weirdfish)
+      [ -d "$SYSFS" ] || { echo "wsl-attach: no $SYSFS to check that this is a 10T" >&2; return 0; }
+      for i in $(seq "$TRIES"); do
+        for d in "$SYSFS"/*; do
+          [ "$(cat "$d/idVendor" 2>/dev/null):$(cat "$d/idProduct" 2>/dev/null)" = 1d6b:0104 ] || continue
+          [ "$(cat "$d/product" 2>/dev/null)" = "OnePlus 10T mainline" ] && return 0
+        done
+        [ "$i" -lt "$TRIES" ] && sleep 1
+      done
+      return 1 ;;
+  esac
+  return 0
+}
+
+# One pass: 0 attached (or already), 1 no phone, 2 a problem the user must fix (printed), 3 the attach itself failed
+# (often a device still settling after a mode change: --wait tries again).
+attach_once() {
+  local rows n busid id mode st
+  rows=$(snapshot | phones)
+  n=$(printf '%s' "$rows" | grep -c . || true)
+  [ "$n" -eq 0 ] && return 1
+  if [ "$n" -gt 1 ]; then
+    echo "wsl-attach: more than one phone connected; unplug the others:" >&2
+    printf '  %s\n' "$rows" >&2
+    return 2
+  fi
+  read -r busid id mode st <<<"$rows"
+  case "$st" in
+    attached) echo "phone $busid ($id, $mode): attached to WSL" ;;
+    not-shared)
+      echo "phone $busid ($id, $mode): not bound. Once, in an administrator terminal on Windows:" >&2
+      echo "  usbipd bind --busid $busid" >&2
+      echo "then run this again. Each mode (Android, fastboot, Weirdfish) is its own device and needs its own bind." >&2
+      return 2 ;;
+    shared)
+      if [ "$LIST" = 1 ]; then echo "phone $busid ($id, $mode): would attach"; return 0; fi
+      if ! "$USBIPD" attach --wsl --busid "$busid" >/dev/null 2>&1; then
+        echo "wsl-attach: usbipd attach --wsl --busid $busid failed; is WSL running and the device free on Windows?" >&2
+        return 3
+      fi
+      if ! is_10t "$mode"; then
+        "$USBIPD" detach --busid "$busid" >/dev/null 2>&1
+        echo "wsl-attach: $busid ($id) is not a OnePlus 10T in $mode mode; given back to Windows. Unplug other phones and gadgets." >&2
+        return 2
+      fi
+      echo "phone $busid ($id, $mode): attached to WSL" ;;
+  esac
+  return 0
+}
+
+if [ "$WAIT" -eq 0 ]; then
+  attach_once; rc=$?
+  [ $rc -eq 1 ] && { echo "wsl-attach: no 10T connected (Android, fastboot or Weirdfish). Check the cable; usbipd list shows what Windows sees." >&2; exit 1; }
+  [ $rc -eq 3 ] && exit 2
+  exit $rc
+fi
+
+# --wait: attach each time the phone shows up as a new device, until the time is up.
+# A failed attach is tried again on the next pass; "not bound", "two phones" and "not a 10T" stop it.
+end=$(( $(date +%s) + WAIT )) last= seen=0
+while [ "$(date +%s)" -lt "$end" ]; do
+  cur=$(snapshot | phones | tr '\n' ' ')
+  if [ -n "$cur" ] && [ "$cur" != "$last" ]; then
+    attach_once; rc=$?
+    [ $rc -eq 2 ] && [ "$LIST" = 0 ] && exit 2
+    [ $rc -eq 0 ] && seen=1
+    if [ $rc -eq 3 ]; then last=; else last=$(snapshot | phones | tr '\n' ' '); fi
+  fi
+  [ -n "$PARSE" ] && break
+  sleep 1
+done
+[ "$seen" = 1 ] && exit 0
+echo "wsl-attach: no 10T was attached in ${WAIT}s. Check the cable; usbipd list shows what Windows sees." >&2
+exit 1

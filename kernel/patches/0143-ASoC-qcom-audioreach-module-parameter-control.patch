@@ -1,0 +1,487 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 19:46:00 -0700
+Subject: [PATCH] ASoC: qcom: audioreach: module parameter control
+
+Userspace has no way to set or read an arbitrary parameter of a DSP module.
+A speaker protection supervisor needs both: the measured speaker resistance
+goes in at calibration, and the module's state has to be read back while
+the speaker plays (NXP TFA SpeakerBoost on the OnePlus 10T).
+
+Add a TLV bytes control type for module widgets (ext ops id
+SND_SOC_AR_TPLG_MODULE_PARAM_CTL, 258). A write carries u32 param id, u32
+size and the payload: it goes to the module at once with APM_CMD_SET_CFG
+when the module's graph is open, and is kept per module and sent again
+after the module's media format at every prepare (size 0 forgets it). A
+read carries u32 param id and u32 room and returns the id, the size and the
+payload, from the DSP with APM_CMD_GET_CFG while the graph is open, else the
+kept value. apm_callback learns APM_CMD_RSP_GET_CFG (in-band answer, matched
+by token) and the basic result of APM_CMD_GET_CFG.
+
+Nothing changes for a topology without such a control.
+
+---
+diff --git a/include/uapi/sound/snd_ar_tokens.h b/include/uapi/sound/snd_ar_tokens.h
+--- a/include/uapi/sound/snd_ar_tokens.h
++++ b/include/uapi/sound/snd_ar_tokens.h
+@@ -57,6 +57,11 @@
+  */
+ #define SND_SOC_AR_TPLG_FE_BE_GRAPH_CTL_MIX	256
+ #define SND_SOC_AR_TPLG_VOL_CTL			257
++/*
++ * Module parameter control: TLV bytes on a module widget. Write u32 param id, u32 size and
++ * the payload; read with u32 param id and u32 room first, get the id, size and payload back.
++ */
++#define SND_SOC_AR_TPLG_MODULE_PARAM_CTL	258
+ 
+ /*
+  * %AR_TKN_U32_SUB_GRAPH_INSTANCE_ID:		Sub Graph Instance Id
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -1353,7 +1353,151 @@
+ 	return q6apm_send_cmd_sync(apm, pkt, 0);
+ }
+ EXPORT_SYMBOL_GPL(audioreach_gain_set_vol_ctrl);
++
++/*
++ * Module parameters set from userspace through a module parameter control. They are kept per
++ * module and sent again after the module's media format at every prepare.
++ */
++static DEFINE_MUTEX(ar_params_lock);
++
++int audioreach_module_set_param(struct q6apm *apm, const struct audioreach_module *module,
++				u32 param_id, const void *data, u32 size)
++{
++	struct apm_module_param_data *param_data;
++	int psize = APM_MODULE_PARAM_DATA_SIZE + ALIGN(size, 8);
++	void *p;
++
++	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(psize, APM_CMD_SET_CFG, 0);
++	if (IS_ERR(pkt))
++		return PTR_ERR(pkt);
++
++	p = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
++	param_data = p;
++	param_data->module_instance_id = module->instance_id;
++	param_data->param_id = param_id;
++	param_data->param_size = size;
++	memcpy(p + APM_MODULE_PARAM_DATA_SIZE, data, size);
+ 
++	return q6apm_send_cmd_sync(apm, pkt, 0);
++}
++EXPORT_SYMBOL_GPL(audioreach_module_set_param);
++
++int audioreach_module_get_param(struct q6apm *apm, const struct audioreach_module *module,
++				u32 param_id, void *data, u32 *size)
++{
++	struct apm_module_param_data *param_data;
++	u32 room = min_t(u32, *size, AR_MODULE_PARAM_MAX_SIZE);
++	int psize = APM_MODULE_PARAM_DATA_SIZE + ALIGN(room, 8);
++	struct gpr_pkt *pkt;
++	size_t len;
++	int ret;
++
++	mutex_lock(&apm->get_cfg_lock);
++	apm->get_cfg_token++;
++	pkt = audioreach_alloc_apm_cmd_pkt(psize, APM_CMD_GET_CFG, apm->get_cfg_token);
++	if (IS_ERR(pkt)) {
++		ret = PTR_ERR(pkt);
++		goto out;
++	}
++
++	param_data = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
++	param_data->module_instance_id = module->instance_id;
++	param_data->param_id = param_id;
++	param_data->param_size = room;
++
++	apm->get_cfg_len = 0;
++	ret = q6apm_send_cmd_sync(apm, pkt, APM_CMD_RSP_GET_CFG);
++	kfree(pkt);
++	if (ret)
++		goto out;
++
++	len = apm->get_cfg_len;
++	param_data = apm->get_cfg_rsp;
++	if (len < APM_MODULE_PARAM_DATA_SIZE || param_data->error_code) {
++		ret = -EIO;
++		goto out;
++	}
++
++	*size = min3(param_data->param_size, (u32)(len - APM_MODULE_PARAM_DATA_SIZE), room);
++	memcpy(data, apm->get_cfg_rsp + APM_MODULE_PARAM_DATA_SIZE, *size);
++out:
++	mutex_unlock(&apm->get_cfg_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(audioreach_module_get_param);
++
++/* Takes over @param; one with size 0 only drops the kept value of its param id */
++void audioreach_module_keep_param(struct audioreach_module *module,
++				  struct audioreach_module_param *param)
++{
++	struct audioreach_module_param *p, *tmp;
++
++	mutex_lock(&ar_params_lock);
++	list_for_each_entry_safe(p, tmp, &module->params, node) {
++		if (p->param_id == param->param_id) {
++			list_del(&p->node);
++			kfree(p);
++		}
++	}
++	if (param->size)
++		list_add_tail(&param->node, &module->params);
++	else
++		kfree(param);
++	mutex_unlock(&ar_params_lock);
++}
++EXPORT_SYMBOL_GPL(audioreach_module_keep_param);
++
++int audioreach_module_kept_param(struct audioreach_module *module, u32 param_id,
++				 void *data, u32 *size)
++{
++	struct audioreach_module_param *p;
++	int ret = -ENODATA;
++
++	mutex_lock(&ar_params_lock);
++	list_for_each_entry(p, &module->params, node) {
++		if (p->param_id == param_id) {
++			*size = min(*size, p->size);
++			memcpy(data, p->data, *size);
++			ret = 0;
++			break;
++		}
++	}
++	mutex_unlock(&ar_params_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(audioreach_module_kept_param);
++
++void audioreach_module_free_params(struct audioreach_module *module)
++{
++	struct audioreach_module_param *p, *tmp;
++
++	mutex_lock(&ar_params_lock);
++	list_for_each_entry_safe(p, tmp, &module->params, node) {
++		list_del(&p->node);
++		kfree(p);
++	}
++	mutex_unlock(&ar_params_lock);
++}
++EXPORT_SYMBOL_GPL(audioreach_module_free_params);
++
++static int audioreach_module_send_params(struct q6apm *apm,
++					 const struct audioreach_module *module)
++{
++	struct audioreach_module_param *p;
++	int ret = 0;
++
++	mutex_lock(&ar_params_lock);
++	list_for_each_entry(p, &module->params, node) {
++		ret = audioreach_module_set_param(apm, module, p->param_id, p->data, p->size);
++		if (ret)
++			break;
++	}
++	mutex_unlock(&ar_params_lock);
++
++	return ret;
++}
++
+ static int audioreach_gain_set(struct q6apm_graph *graph,
+ 			       const struct audioreach_module *module)
+ {
+@@ -1546,6 +1690,9 @@
+ 		rc = audioreach_set_module_config(graph, module, cfg);
+ 	}
+ 
++	if (!rc && !list_empty(&module->params))
++		rc = audioreach_module_send_params(graph->apm, module);
++
+ 	return rc;
+ }
+ EXPORT_SYMBOL_GPL(audioreach_set_media_format);
+diff --git a/sound/soc/qcom/qdsp6/audioreach.h b/sound/soc/qcom/qdsp6/audioreach.h
+--- a/sound/soc/qcom/qdsp6/audioreach.h
++++ b/sound/soc/qcom/qdsp6/audioreach.h
+@@ -428,6 +428,17 @@
+ 
+ #define APM_MODULE_PARAM_DATA_SIZE	sizeof(struct apm_module_param_data)
+ 
++/* Largest payload of one parameter set or read through a module parameter control */
++#define AR_MODULE_PARAM_MAX_SIZE	4096
++
++/* A parameter set from userspace, sent again with the module's media format at every prepare */
++struct audioreach_module_param {
++	struct list_head node;
++	u32 param_id;
++	u32 size;
++	u8 data[] __counted_by(size);
++};
++
+ struct apm_module_param_shared_data  {
+ 	uint32_t param_id;
+ 	uint32_t param_size;
+@@ -975,6 +986,9 @@
+ 	uint32_t log_tap_point_id;
+ 	uint32_t log_mode;
+ 
++	/* Parameters from the module parameter control (struct audioreach_module_param) */
++	struct list_head params;
++
+ 	/* bookkeeping */
+ 	struct list_head node;
+ 	struct audioreach_container *container;
+@@ -1034,6 +1048,15 @@
+ int audioreach_send_u32_param(struct q6apm_graph *graph,
+ 			      const struct audioreach_module *module,
+ 			      uint32_t param_id, uint32_t param_val);
++int audioreach_module_set_param(struct q6apm *apm, const struct audioreach_module *module,
++				u32 param_id, const void *data, u32 size);
++int audioreach_module_get_param(struct q6apm *apm, const struct audioreach_module *module,
++				u32 param_id, void *data, u32 *size);
++void audioreach_module_keep_param(struct audioreach_module *module,
++				  struct audioreach_module_param *param);
++int audioreach_module_kept_param(struct audioreach_module *module, u32 param_id,
++				 void *data, u32 *size);
++void audioreach_module_free_params(struct audioreach_module *module);
+ int audioreach_compr_set_param(struct q6apm_graph *graph,
+ 			       const struct audioreach_module_config *mcfg);
+ int audioreach_setup_push_pull(struct q6apm_graph *graph, phys_addr_t bphys,
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -152,6 +152,18 @@
+ 	return apm->state;
+ }
+ 
++bool q6apm_graph_is_open(struct q6apm *apm, int graph_id)
++{
++	bool open;
++
++	mutex_lock(&apm->lock);
++	open = idr_find(&apm->graph_idr, graph_id) != NULL;
++	mutex_unlock(&apm->lock);
++
++	return open;
++}
++EXPORT_SYMBOL_GPL(q6apm_graph_is_open);
++
+ bool q6apm_is_adsp_ready(void)
+ {
+ 	if (g_apm)
+@@ -870,9 +882,15 @@
+ 	dev_set_drvdata(dev, apm);
+ 
+ 	mutex_init(&apm->lock);
++	mutex_init(&apm->get_cfg_lock);
+ 	apm->dev = dev;
+ 	apm->gdev = gdev;
+ 	init_waitqueue_head(&apm->wait);
++
++	apm->get_cfg_rsp = devm_kzalloc(dev, APM_MODULE_PARAM_DATA_SIZE + AR_MODULE_PARAM_MAX_SIZE,
++					GFP_KERNEL);
++	if (!apm->get_cfg_rsp)
++		return -ENOMEM;
+ 
+ 	INIT_LIST_HEAD(&apm->widget_list);
+ 	idr_init(&apm->graph_idr);
+@@ -935,9 +953,21 @@
+ 		apm->state = result->opcode;
+ 		wake_up(&apm->wait);
+ 		break;
++	case APM_CMD_RSP_GET_CFG:
++		/* status word, then the module's param data; a stale answer has an old token */
++		if (hdr->token != apm->get_cfg_token || data->payload_size < sizeof(u32))
++			break;
++		apm->get_cfg_len = min_t(size_t, data->payload_size - sizeof(u32),
++					 APM_MODULE_PARAM_DATA_SIZE + AR_MODULE_PARAM_MAX_SIZE);
++		memcpy(apm->get_cfg_rsp, data->payload + sizeof(u32), apm->get_cfg_len);
++		apm->result.opcode = hdr->opcode;
++		apm->result.status = *(u32 *)data->payload;
++		wake_up(&apm->wait);
++		break;
+ 	case GPR_BASIC_RSP_RESULT:
+ 		switch (result->opcode) {
+ 		case APM_CMD_SHARED_MEM_MAP_REGIONS:
++		case APM_CMD_GET_CFG:
+ 		case APM_CMD_GRAPH_START:
+ 		case APM_CMD_GRAPH_OPEN:
+ 		case APM_CMD_GRAPH_PREPARE:
+diff --git a/sound/soc/qcom/qdsp6/q6apm.h b/sound/soc/qcom/qdsp6/q6apm.h
+--- a/sound/soc/qcom/qdsp6/q6apm.h
++++ b/sound/soc/qcom/qdsp6/q6apm.h
+@@ -68,6 +68,12 @@
+ 	struct idr sub_graphs_idr;
+ 	struct idr containers_idr;
+ 	struct idr modules_idr;
++
++	/* APM_CMD_GET_CFG: one request at a time, the answer copied here by apm_callback */
++	struct mutex get_cfg_lock;
++	u32 get_cfg_token;
++	void *get_cfg_rsp;
++	size_t get_cfg_len;
+ };
+ 
+ struct audio_buffer {
+@@ -154,6 +160,7 @@
+ struct audioreach_module *q6apm_find_module_by_mid(struct q6apm_graph *graph,
+ 						    uint32_t mid);
+ bool q6apm_is_adsp_ready(void);
++bool q6apm_graph_is_open(struct q6apm *apm, int graph_id);
+ 
+ int q6apm_enable_compress_module(struct device *dev, struct q6apm_graph *graph, bool en);
+ int q6apm_remove_initial_silence(struct device *dev, struct q6apm_graph *graph, uint32_t samples);
+diff --git a/sound/soc/qcom/qdsp6/topology.c b/sound/soc/qcom/qdsp6/topology.c
+--- a/sound/soc/qcom/qdsp6/topology.c
++++ b/sound/soc/qcom/qdsp6/topology.c
+@@ -180,6 +180,8 @@
+ 	if (!mod)
+ 		return ERR_PTR(-ENOMEM);
+ 
++	INIT_LIST_HEAD(&mod->params);
++
+ 	mutex_lock(&apm->lock);
+ 	if (!module_id) { /* alloc module id dynamically */
+ 		ret = idr_alloc_cyclic(&apm->modules_idr, mod,
+@@ -1068,6 +1070,8 @@
+ 		return 0;
+ 
+ 	cont = mod->container;
++	/* before apm->lock: sending kept params takes the params lock, then apm->lock */
++	audioreach_module_free_params(mod);
+ 
+ 	mutex_lock(&apm->lock);
+ 	idr_remove(&apm->modules_idr, mod->instance_id);
+@@ -1306,8 +1310,104 @@
+ 	mod->gain = ucontrol->value.integer.value[0];
+ 
+ 	return 1;
++}
++
++/*
++ * Module parameter control (SND_SOC_AR_TPLG_MODULE_PARAM_CTL, TLV bytes on a module widget).
++ * Write: u32 param id, u32 size, payload. Sent at once when the module's graph is open, and kept
++ * to be sent again at every prepare; size 0 forgets the param id.
++ * Read: the caller puts u32 param id and u32 room first and gets back the id, the size and the
++ * payload: from the DSP (APM_CMD_GET_CFG) while the graph is open, else the kept value.
++ */
++static struct audioreach_module *audioreach_param_kcontrol_module(struct snd_kcontrol *kcontrol,
++								   struct q6apm **apm)
++{
++	struct snd_soc_dapm_widget *dw = snd_soc_dapm_kcontrol_to_widget(kcontrol);
++
++	*apm = dev_get_drvdata(snd_soc_dapm_to_component(dw->dapm)->dev);
++
++	return dw->dobj.private;
++}
++
++static bool audioreach_module_is_open(struct q6apm *apm, const struct audioreach_module *mod)
++{
++	return mod->container && mod->container->sub_graph && mod->container->sub_graph->info &&
++	       q6apm_graph_is_open(apm, mod->container->sub_graph->info->id);
++}
++
++static int audioreach_module_param_put(struct snd_kcontrol *kcontrol,
++				       const unsigned int __user *bytes, unsigned int size)
++{
++	struct audioreach_module_param *param;
++	struct audioreach_module *mod;
++	struct q6apm *apm;
++	u32 hdr[2];
++	int ret;
++
++	mod = audioreach_param_kcontrol_module(kcontrol, &apm);
++	if (!mod || size < sizeof(hdr))
++		return -EINVAL;
++	if (copy_from_user(hdr, bytes, sizeof(hdr)))
++		return -EFAULT;
++	if (hdr[1] > size - sizeof(hdr) || hdr[1] > AR_MODULE_PARAM_MAX_SIZE || hdr[1] % 4)
++		return -EINVAL;
++
++	param = kzalloc_flex(*param, data, hdr[1]);
++	if (!param)
++		return -ENOMEM;
++	param->param_id = hdr[0];
++	param->size = hdr[1];
++	if (copy_from_user(param->data, bytes + 2, param->size)) {
++		kfree(param);
++		return -EFAULT;
++	}
++
++	if (param->size && audioreach_module_is_open(apm, mod)) {
++		ret = audioreach_module_set_param(apm, mod, param->param_id, param->data,
++						  param->size);
++		if (ret) {
++			kfree(param);
++			return ret;
++		}
++	}
++
++	audioreach_module_keep_param(mod, param);
++
++	return 0;
+ }
+ 
++static int audioreach_module_param_get(struct snd_kcontrol *kcontrol,
++				       unsigned int __user *bytes, unsigned int size)
++{
++	struct audioreach_module *mod;
++	struct q6apm *apm;
++	u32 hdr[2];
++	int ret;
++
++	mod = audioreach_param_kcontrol_module(kcontrol, &apm);
++	if (!mod || size < sizeof(hdr))
++		return -EINVAL;
++	if (copy_from_user(hdr, bytes, sizeof(hdr)))
++		return -EFAULT;
++
++	hdr[1] = min3(hdr[1], (u32)(size - sizeof(hdr)), (u32)AR_MODULE_PARAM_MAX_SIZE) & ~3;
++	void *data __free(kfree) = kzalloc(max(hdr[1], 4U), GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++
++	if (audioreach_module_is_open(apm, mod))
++		ret = audioreach_module_get_param(apm, mod, hdr[0], data, &hdr[1]);
++	else
++		ret = audioreach_module_kept_param(mod, hdr[0], data, &hdr[1]);
++	if (ret)
++		return ret;
++
++	if (copy_to_user(bytes, hdr, sizeof(hdr)) || copy_to_user(bytes + 2, data, hdr[1]))
++		return -EFAULT;
++
++	return 0;
++}
++
+ static int audioreach_control_load_mix(struct snd_soc_component *scomp,
+ 				       struct snd_ar_control *scontrol,
+ 				       struct snd_kcontrol_new *kc,
+@@ -1367,6 +1467,9 @@
+ 		sm = (struct soc_mixer_control *)kc->private_value;
+ 		dobj = &sm->dobj;
+ 		break;
++	case SND_SOC_AR_TPLG_MODULE_PARAM_CTL:
++		dobj = &((struct soc_bytes_ext *)kc->private_value)->dobj;
++		break;
+ 	default:
+ 		dev_warn(scomp->dev, "control type not supported %d:%d:%d\n",
+ 			 hdr->ops.get, hdr->ops.put, hdr->ops.info);
+@@ -1395,9 +1498,16 @@
+ 		audioreach_put_vol_ctrl_audio_mixer, snd_soc_info_volsw},
+ };
+ 
++static const struct snd_soc_tplg_bytes_ext_ops audioreach_bytes_ext_ops[] = {
++	{SND_SOC_AR_TPLG_MODULE_PARAM_CTL, audioreach_module_param_get,
++		audioreach_module_param_put},
++};
++
+ static const struct snd_soc_tplg_ops audioreach_tplg_ops = {
+ 	.io_ops = audioreach_io_ops,
+ 	.io_ops_count = ARRAY_SIZE(audioreach_io_ops),
++	.bytes_ext_ops = audioreach_bytes_ext_ops,
++	.bytes_ext_ops_count = ARRAY_SIZE(audioreach_bytes_ext_ops),
+ 
+ 	.control_load	= audioreach_control_load,
+ 	.control_unload	= audioreach_control_unload,

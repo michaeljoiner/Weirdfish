@@ -1,0 +1,182 @@
+From 95347da8c81b164413a9be7969e851fc32e70556 Mon Sep 17 00:00:00 2001
+From: 10t port <port@localhost>
+Date: Sat, 17 Oct 2026 09:24:55 -0700
+Subject: [PATCH] software_isp: debayer_egl: Lens shading correction
+
+Upload the LensShading grid as a small RGBA texture and multiply it in the
+packed Bayer shader before the colour correction, so the GPU debayer matches
+the CPU one and can be used for photos.
+---
+ src/libcamera/shaders/bayer_1x_packed.frag | 14 +++++
+ src/libcamera/software_isp/debayer_egl.cpp | 69 ++++++++++++++++++++++
+ src/libcamera/software_isp/debayer_egl.h   | 11 ++++
+ 3 files changed, 94 insertions(+)
+
+diff --git a/src/libcamera/shaders/bayer_1x_packed.frag b/src/libcamera/shaders/bayer_1x_packed.frag
+index 0b641a5..ba4442b 100644
+--- a/src/libcamera/shaders/bayer_1x_packed.frag
++++ b/src/libcamera/shaders/bayer_1x_packed.frag
+@@ -70,6 +70,9 @@ uniform mat3 ccm;
+ uniform vec3 blacklevel;
+ uniform float gamma;
+ uniform float contrastExp;
++/* lens shading gains on a coarse grid, gain = 1 + 7 * value; lsc_on 0 or 1 */
++uniform sampler2D lsc;
++uniform float lsc_on;
+ 
+ float apply_contrast(float value)
+ {
+@@ -232,6 +235,17 @@ void main(void)
+ 	 */
+ 	rgb = (rgb - blacklevel) / (1.0 - blacklevel);
+ 
++	/*
++	 * Lens shading. The grid nodes span the whole frame; with linear
++	 * filtering node i sits at texture coordinate (i + 0.5) / n.
++	 */
++	if (lsc_on > 0.5) {
++		vec2 lscSize = vec2(17.0, 13.0);
++		vec2 pos = (center_pixel + 0.5) / tex_size;
++		vec2 lscCoord = (pos * (lscSize - 1.0) + 0.5) / lscSize;
++		rgb *= 1.0 + 7.0 * texture2D(lsc, lscCoord).rgb;
++	}
++
+ 	/* Apply AWB gains, and saturate each channel at sensor range */
+ 	rgb = clamp(rgb * awb, vec3(0.0), vec3(1.0));
+ 
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index a262523..bbcf972 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -121,6 +121,8 @@ int DebayerEGL::getShaderVariableLocations(void)
+ 	blackLevelUniformDataIn_ = glGetUniformLocation(programId_, "blacklevel");
+ 	gammaUniformDataIn_ = glGetUniformLocation(programId_, "gamma");
+ 	contrastExpUniformDataIn_ = glGetUniformLocation(programId_, "contrastExp");
++	lscUniformDataIn_ = glGetUniformLocation(programId_, "lsc");
++	lscOnUniformDataIn_ = glGetUniformLocation(programId_, "lsc_on");
+ 
+ 	textureUniformStep_ = glGetUniformLocation(programId_, "tex_step");
+ 	textureUniformSize_ = glGetUniformLocation(programId_, "tex_size");
+@@ -504,9 +506,66 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	glUniform1f(contrastExpUniformDataIn_, params.contrastExp);
+ 	LOG(Debayer, Debug) << " contrastExpUniformDataIn_ " << contrastExpUniformDataIn_ << " data " << params.contrastExp;
+ 
++	/*
++	 * Lens shading, in the linear domain before the colour correction (the
++	 * CPU debayer approximates it after gamma).
++	 */
++	if (lscUniformDataIn_ >= 0 && lscOnUniformDataIn_ >= 0) {
++		if (params.lscEnabled) {
++			updateLscTexture(params);
++			glActiveTexture(GL_TEXTURE2);
++			glBindTexture(GL_TEXTURE_2D, lscTexture_);
++			glUniform1i(lscUniformDataIn_, 2);
++		}
++		glUniform1f(lscOnUniformDataIn_, params.lscEnabled && lscTexture_ ? 1.0f : 0.0f);
++	}
++
+ 	return;
+ }
+ 
++void DebayerEGL::updateLscTexture(const DebayerParams &params)
++{
++	constexpr unsigned int gw = DebayerParams::kLscGridWidth;
++	constexpr unsigned int gh = DebayerParams::kLscGridHeight;
++
++	if (lscUploaded_ && lscTexture_ && params.lscR == lscR_ &&
++	    params.lscG == lscG_ && params.lscB == lscB_)
++		return;
++
++	if (!lscTexture_) {
++		glGenTextures(1, &lscTexture_);
++		glActiveTexture(GL_TEXTURE2);
++		glBindTexture(GL_TEXTURE_2D, lscTexture_);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++	}
++
++	std::array<uint8_t, gw * gh * 4> data;
++	auto enc = [](float g) {
++		float v = (std::clamp(g, 1.0f, 8.0f) - 1.0f) / 7.0f;
++		return static_cast<uint8_t>(v * 255.0f + 0.5f);
++	};
++	for (unsigned int i = 0; i < gw * gh; i++) {
++		data[i * 4 + 0] = enc(params.lscR[i]);
++		data[i * 4 + 1] = enc(params.lscG[i]);
++		data[i * 4 + 2] = enc(params.lscB[i]);
++		data[i * 4 + 3] = 255;
++	}
++
++	glActiveTexture(GL_TEXTURE2);
++	glBindTexture(GL_TEXTURE_2D, lscTexture_);
++	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, gw, gh, 0, GL_RGBA,
++		     GL_UNSIGNED_BYTE, data.data());
++
++	lscR_ = params.lscR;
++	lscG_ = params.lscG;
++	lscB_ = params.lscB;
++	lscUploaded_ = true;
++}
++
+ eGLImage *DebayerEGL::getCachedInputFrameBuffer(FrameBuffer *input, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer)
+ {
+ 	const SharedFD &fd = input->planes()[0].fd;
+@@ -701,6 +760,10 @@ int DebayerEGL::start()
+ 
+ 	LOG(Debayer, Debug) << "Available fragment shader texture units " << maxTextureImageUnits;
+ 
++	/* A new context: the old lens shading texture went with the old one */
++	lscTexture_ = 0;
++	lscUploaded_ = false;
++
+ 	if (initBayerShaders(inputPixelFormat_, outputPixelFormat_))
+ 		return -EINVAL;
+ 
+@@ -712,6 +775,12 @@ void DebayerEGL::stop()
+ 	eglImageOutCache_.clear();
+ 	eglImageInCache_.clear();
+ 
++	if (lscTexture_) {
++		glDeleteTextures(1, &lscTexture_);
++		lscTexture_ = 0;
++		lscUploaded_ = false;
++	}
++
+ 	if (programId_)
+ 		glDeleteProgram(programId_);
+ }
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index d6223f3..412d0f4 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -10,6 +10,7 @@
+ #pragma once
+ 
+ #include <deque>
++#include <array>
+ #include <memory>
+ #include <stdint.h>
+ #include <tuple>
+@@ -111,6 +112,16 @@ private:
+ 	/* Contrast */
+ 	GLint contrastExpUniformDataIn_;
+ 
++	/* Lens shading: a kLscGridWidth x kLscGridHeight RGBA texture, gain = 1 + 7 * value */
++	GLint lscUniformDataIn_ = -1;
++	GLint lscOnUniformDataIn_ = -1;
++	GLuint lscTexture_ = 0;
++	bool lscUploaded_ = false;
++	std::array<float, DebayerParams::kLscGridSize> lscR_{};
++	std::array<float, DebayerParams::kLscGridSize> lscG_{};
++	std::array<float, DebayerParams::kLscGridSize> lscB_{};
++	void updateLscTexture(const DebayerParams &params);
++
+ 	Size nativeOutputSize_;
+ 	Rectangle window_;
+ 	std::unique_ptr<SwStatsCpu> stats_;
+-- 
+2.50.1 (Apple Git-155)
+

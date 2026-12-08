@@ -1,0 +1,92 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] net: qrtr: smd: wake the system for data from a wakeup-enabled edge
+
+The glink interrupts are IRQF_NO_SUSPEND, so in s2idle a QRTR packet from
+the modem is received and queued on its socket, but nothing reports a
+wakeup event and user space stays frozen. Measured on the OnePlus 10T
+(board #228, 2026-11-18): a NAS network scan started before `systemctl
+suspend` was answered by the modem during the sleep, and the phone woke
+only at the 120 s RTC backstop, with the answer waiting in the socket. An
+incoming call or text would sit there the same way.
+
+Make the IPCRTR rpmsg device wakeup capable, off by default. When user
+space enables it (power/wakeup, one udev rule for the modem edge), every
+QRTR data packet from that edge reports a hard wakeup event and keeps the
+system awake for wake_ms (2 s by default), long enough for the receiver to
+thaw and take its own sleep inhibitor. Control packets (HELLO, NEW_SERVER,
+RESUME_TX and so on) do not wake. The other edges (ADSP, CDSP, SLPI) keep
+today's behaviour unless enabled.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+--- a/net/qrtr/smd.c
++++ b/net/qrtr/smd.c
+@@ -5,17 +5,40 @@
+  */
+ 
++#include <linux/device.h>
+ #include <linux/module.h>
++#include <linux/qrtr.h>
+ #include <linux/skbuff.h>
+ #include <linux/rpmsg.h>
++#include <linux/unaligned.h>
+ 
+ #include "qrtr.h"
+ 
++static unsigned int wake_ms = 2000;
++module_param(wake_ms, uint, 0644);
++MODULE_PARM_DESC(wake_ms,
++		 "Time to stay awake after a data packet from a wakeup-enabled edge (ms)");
++
+ struct qrtr_smd_dev {
+ 	struct qrtr_endpoint ep;
+ 	struct rpmsg_endpoint *channel;
+ 	struct device *dev;
+ };
+ 
++/*
++ * QRTR_TYPE_DATA in either header version: v1 starts with le32 version and
++ * le32 type, later versions with u8 version and u8 type.
++ */
++static bool qcom_smd_qrtr_is_data(const void *data, int len)
++{
++	const u8 *p = data;
++
++	if (len < 8)
++		return false;
++	if (p[0] == 1)
++		return get_unaligned_le32(p + 4) == QRTR_TYPE_DATA;
++	return p[1] == QRTR_TYPE_DATA;
++}
++
+ /* from smd to qrtr */
+ static int qcom_smd_qrtr_callback(struct rpmsg_device *rpdev,
+ 				  void *data, int len, void *priv, u32 addr)
+@@ -26,6 +49,9 @@
+ 	if (!qdev)
+ 		return -EAGAIN;
+ 
++	if (device_may_wakeup(qdev->dev) && qcom_smd_qrtr_is_data(data, len))
++		pm_wakeup_dev_event(qdev->dev, wake_ms, true);
++
+ 	rc = qrtr_endpoint_post(&qdev->ep, data, len);
+ 	if (rc == -EINVAL) {
+ 		dev_err(qdev->dev, "invalid ipcrouter packet\n");
+@@ -74,6 +100,7 @@
+ 		return rc;
+ 
+ 	dev_set_drvdata(&rpdev->dev, qdev);
++	device_set_wakeup_capable(&rpdev->dev, true);
+ 
+ 	dev_dbg(&rpdev->dev, "Qualcomm SMD QRTR driver probed\n");
+ 
+@@ -84,6 +111,9 @@
+ {
+ 	struct qrtr_smd_dev *qdev = dev_get_drvdata(&rpdev->dev);
+ 
++	device_wakeup_disable(&rpdev->dev);
++	device_set_wakeup_capable(&rpdev->dev, false);
++
+ 	qrtr_endpoint_unregister(&qdev->ep);
+ 
+ 	dev_set_drvdata(&rpdev->dev, NULL);

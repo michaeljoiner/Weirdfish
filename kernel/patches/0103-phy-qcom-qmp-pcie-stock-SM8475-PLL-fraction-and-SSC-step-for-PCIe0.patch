@@ -1,0 +1,59 @@
+From: wifi lane <wifi@ovaltine>
+Subject: [PATCH] phy: qcom: qmp-pcie: stock SM8475 PLL fraction and SSC step for the PCIe0 PHY
+
+The OnePlus 10T's PCIe0 PHY (the WCN6855 Wi-Fi link) is driven by the
+"qcom,sm8550-qmp-gen3x2-pcie-phy" config, as set in this tree's sm8475.dtsi.
+Compared with the stock SM8475 init sequence (msm_pcie qcom,phy-sequence of
+pcie0 in the stock device tree, decoded with the QSERDES v6 COM map, which is
+the only map it decodes cleanly with), 73 of the 79 table writes match. Five
+of the six that differ are in mode 0:
+
+  DIV_FRAC_START1..3_MODE0  stock 0x55 0x55 0x03, here 0xab 0xea 0x02
+  SSC_STEP_SIZE1..2_MODE0   stock 0xde 0x07,      here 0xff 0x06
+
+With DEC_START_MODE0 0x82 and the 38.4 MHz reference, the stock fraction gives
+a 5000.0 MHz VCO and this table's gives 4999.0 MHz (200 ppm low); the SSC step
+is the one stock pairs with its fraction. Mode 1 (4000.0 MHz) matches stock.
+Use the stock values. The sixth difference (TX RES_CODE_LANE_OFFSET_TX, stock
+0x17, here 0x18) is in a table sar2130p shares and is left alone.
+
+Not tested yet. Expected: no visible change in L0 (the link already trains at
+8 GT/s x1); the reason to take it is that ASPM L1.2 exits on this link end in
+"Link Down" (twice so far), and every L1.2 exit brings this PHY back
+from its powered-down state.
+---
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c	2026-10-18 19:55:43
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c	2026-10-18 19:55:43
+@@ -2776,11 +2776,17 @@
+ };
+ 
+ static const struct qmp_phy_init_tbl sm8550_qmp_gen3x2_pcie_serdes_tbl[] = {
++	/*
++	 * The SM8475 PCIe0 PHY (sm8475.dtsi uses this config for it) runs mode 0 with the
++	 * stock SM8475 values: DEC_START_MODE0 0x82 and DIV_FRAC 0x035555 give a 5000.0 MHz
++	 * VCO from the 38.4 MHz reference (0x02eaab gave 4999.0 MHz, 200 ppm low), and the
++	 * SSC step that goes with it.
++	 */
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_EN_CENTER, 0x01),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_PER1, 0x31),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_PER2, 0x01),
+-	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_STEP_SIZE1_MODE0, 0xff),
+-	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_STEP_SIZE2_MODE0, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_STEP_SIZE1_MODE0, 0xde),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_STEP_SIZE2_MODE0, 0x07),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_STEP_SIZE1_MODE1, 0x4c),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SSC_STEP_SIZE2_MODE1, 0x06),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CLK_ENABLE1, 0x90),
+@@ -2801,9 +2807,9 @@
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP2_MODE1, 0x34),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DEC_START_MODE0, 0x82),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DEC_START_MODE1, 0x68),
+-	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DIV_FRAC_START1_MODE0, 0xab),
+-	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DIV_FRAC_START2_MODE0, 0xea),
+-	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DIV_FRAC_START3_MODE0, 0x02),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DIV_FRAC_START1_MODE0, 0x55),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DIV_FRAC_START2_MODE0, 0x55),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DIV_FRAC_START3_MODE0, 0x03),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DIV_FRAC_START1_MODE1, 0xab),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DIV_FRAC_START2_MODE1, 0xaa),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DIV_FRAC_START3_MODE1, 0x02),

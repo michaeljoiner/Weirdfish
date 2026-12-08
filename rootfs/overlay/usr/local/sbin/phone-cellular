@@ -1,0 +1,288 @@
+#!/bin/bash
+# phone-cellular: bring cellular service up or down through ModemManager (issue #664, #258, #301).
+#
+#   phone-cellular up [APN]     start the modem and ModemManager, wait for the SIM, register, connect data
+#   phone-cellular status       short sanitized state (no IMEI, IMSI, ICCID, phone number)
+#   phone-cellular down         stop ModemManager and park the modem (the idle state)
+#   phone-cellular sms list | send NUMBER TEXT | read N | delete N
+#   phone-cellular check        what `up` would see right now, without starting data
+#   phone-cellular pin          unlock the SIM: asks for the PIN on the terminal, never echoes or logs it
+#   phone-cellular roaming on|off   allow or refuse data while roaming (off by default)
+#   phone-cellular report       everything a tester's "Cellular test report" issue needs, IDs removed (#227, docs/SIM-TESTING.md)
+#   phone-cellular resume-check after a resume: restart ModemManager if it lost the modem (sleep hook, #1531)
+#   phone-cellular daemon       phone-cellular.service at boot: boot the modem parked, start ModemManager, keep the
+#                               "mobile" connection ready, and watch the SIM tray (2026-11-18, modem2 lane)
+#
+# Automatic since 2026-11-18: the modem boots parked at every boot and ModemManager runs (measured with no SIM: 0 CPU,
+# 0 wakeups in 60 s, the modem stays in low-power). A SIM in the tray makes ModemManager's modem leave failed/sim-missing;
+# NetworkManager then enables it (online) and connects "mobile" by itself (autoconnect, APN from
+# mobile-broadband-provider-info). The WWAN radio switch (`nmcli radio wwan`, Settings > Mobile network, the Cellular
+# tile, airplane mode) turns all of it off and on. `up` is still the manual path and prints what it sees.
+#
+# Needs root (the owner's `sudo phone-cellular up`). With no SIM the modem reports state failed, reason
+# sim-missing; `up` says so and exits 2, and `down` puts everything back. ModemManager picks up a SIM that is
+# inserted later (SIM hot swap), so a second `up` is all that is needed.
+# APN: by default NetworkManager's gsm.auto-config looks the carrier up in mobile-broadband-provider-info
+# (/usr/share/mobile-broadband-provider-info). Pass an APN only for a carrier that is not in that list.
+# Emergency calling is not available on this phone in any case (docs/MODEM.md).
+set -u
+CON=mobile
+mm() { mmcli -m any "$@" 2>&1; }
+have_modem() { mmcli -L 2>/dev/null | grep -q /Modem/; }
+field() { mm -K | sed -n "s/^$1 *: *//p" | head -1; }
+
+bc() { sed -n "s/^androidboot.$1 = \"\\(.*\\)\"/\\1/p" /proc/bootconfig 2>/dev/null; }
+wait_modem() { for _ in $(seq "${1:-90}"); do have_modem && return 0; sleep 1; done; return 1; }
+
+# The "mobile" connection: APN by lookup (gsm.auto-config) unless one is given, autoconnect so NetworkManager brings
+# data up whenever a usable SIM is there, metered, no data roaming until `roaming on`, IPv4 and IPv6.
+ensure_con() {
+  nmcli -t -f NAME con show 2>/dev/null | grep -qx "$CON" && return 0
+  nmcli con add type gsm ifname '*' con-name "$CON" gsm.apn "" gsm.auto-config yes connection.autoconnect yes \
+    connection.autoconnect-retries 0 connection.metered yes gsm.home-only yes ipv4.method auto ipv6.method auto >/dev/null
+}
+
+# Carrier profile (board #222): once the SIM's MCC/MNC is known, make the modem's active MCFG profile the one the
+# firmware has for that network (phone-carrier-profile apply; RAM only, rmtfs runs -r, so this runs again every
+# boot). It waits up to 90 s for the operator code, exits quietly without a SIM, and logs names and MCC/MNC only.
+# Switch it off with: touch /etc/phone/carrier-profile.off. UNTESTED with a real card.
+carrier_profile() {
+  command -v phone-carrier-profile >/dev/null || return 0
+  phone-carrier-profile apply 2>&1 | logger -t phone-cellular
+  ims_start
+}
+
+# VoLTE groundwork (board #223): 81voltd answers the modem's IMS Data requests (QMI service 770) and brings up the
+# "ims" bearer through ModemManager. Started only when there is a SIM, after the carrier profile is settled, because
+# the profile decides whether the modem wants IMS at all. Without the package this does nothing.
+# touch /etc/phone/ims.off to keep it from starting. UNTESTED with a real card.
+ims_start() {
+  [ -e /etc/phone/ims.off ] && return 0
+  systemctl cat 81voltd.service >/dev/null 2>&1 || return 0
+  sim=$(field modem.generic.sim)
+  [ -n "$sim" ] && [ "$sim" != "--" ] || return 0
+  systemctl is-active -q 81voltd || { logger -t phone-cellular "SIM ready: starting 81voltd (IMS data service)"; systemctl start 81voltd; }
+}
+
+# The SIM tray: the modem reports card insert and removal over QMI UIM slot status indications (no AP GPIO, docs/MODEM.md).
+# ModemManager handles hot swap itself; this is the fallback when it does not: a card that shows up while
+# ModemManager's modem still says sim-missing 20 s later restarts ModemManager. qmicli sleeps in poll() between
+# indications. UNTESTED with a real card (none in this phone).
+# Two slots (#226): EU (CPH2415) and India (CPH2413) 10Ts may report two physical slots, only one of them active for
+# ModemManager. Each indication lists every slot ("Physical slot N:", "Card status:", "Slot status:", then the ICCID,
+# which is never logged). A card in the active slot gets the restart fallback and the carrier profile; a card in an
+# inactive slot while the active one is empty makes ModemManager switch its primary slot to it. One slot: as before.
+watch_tray() {
+  while :; do
+    qmicli -d qrtr://0 --uim-monitor-slot-status 2>/dev/null | {
+      declare -A card=() act=() seen=()
+      n=0 dirty=0
+      check() {
+        local s a=0 moved=0
+        for s in "${!act[@]}"; do [ "${act[$s]}" = active ] && a=$s; done
+        for s in $(printf '%s\n' "${!card[@]}" | sort -n); do
+          [ "${card[$s]}" = "${seen[$s]:-}" ] && continue
+          seen[$s]=${card[$s]}
+          logger -t phone-cellular "SIM tray: slot $s card ${card[$s]} (${act[$s]:-unknown})"
+          [ "${card[$s]}" = present ] || continue
+          if [ "$s" = "$a" ]; then
+            sleep 20
+            if [ "$(field modem.generic.state-failed-reason)" = sim-missing ] || ! have_modem; then
+              logger -t phone-cellular "ModemManager missed the new card, restarting it"
+              systemctl restart ModemManager
+            fi
+            carrier_profile &
+          elif [ "$a" != 0 ] && [ "${card[$a]:-}" != present ] && [ $moved = 0 ]; then
+            moved=1
+            logger -t phone-cellular "SIM tray: card only in slot $s, making it ModemManager's primary slot"
+            if mmcli -m any --set-primary-sim-slot="$s" >/dev/null 2>&1; then carrier_profile &
+            else logger -t phone-cellular "SIM tray: switching to slot $s failed"; fi
+          fi
+        done
+        dirty=0
+      }
+      while :; do
+        read -r -t 2 line; rc=$?
+        if [ $rc != 0 ]; then
+          [ $rc -gt 128 ] || break     # EOF: qmicli ended. Timeout: the indication is complete
+          [ $dirty = 1 ] && check
+          continue
+        fi
+        case "$line" in
+          "Physical slot "*) n=${line#Physical slot }; n=${n%:}; dirty=1 ;;
+          "Card status:"*) card[$n]=${line#Card status: } ;;
+          "Slot status:"*) act[$n]=${line#Slot status: } ;;
+        esac
+      done
+    }
+    sleep 30     # the modem restarted or qmicli failed; try again
+  done
+}
+
+status() {
+  if ! systemctl is-active -q ModemManager; then echo "ModemManager is not running (idle). Run: sudo phone-cellular up"; return 0; fi
+  if ! have_modem; then echo "ModemManager is starting the modem (takes up to 60 s)"; return 0; fi
+  echo "state:        $(field modem.generic.state)"
+  r=$(field modem.generic.state-failed-reason); [ "$r" != "--" ] && [ -n "$r" ] && echo "reason:       $r"
+  echo "access tech:  $(field modem.generic.access-technologies)"
+  echo "signal:       $(field modem.generic.signal-quality.value) percent"
+  echo "operator:     $(field modem.3gpp.operator-name)"
+  echo "registration: $(field modem.3gpp.registration-state)"
+  echo "sim:          $(field modem.generic.sim)"
+  nmcli -t -f GENERAL.STATE,IP4.ADDRESS dev show qrtr0 2>/dev/null | sed 's/^/data:         /'
+}
+
+# report (#227): state, configuration and this boot's cellular journal for a tester's issue. Every line goes through
+# phone-cellular-redact, which removes IMEI, IMSI, ICCID, EID, phone numbers, cell IDs, LAC/TAC and IP addresses
+# (tools/test-phone-cellular-report.sh checks it with fake IDs). Without the filter nothing is printed. Read only:
+# it starts nothing and changes nothing.
+report() {
+  local r bearer
+  r=$(command -v phone-cellular-redact) && command -v python3 >/dev/null || { echo "phone-cellular-redact or python3 is missing; not printing an unredacted report" >&2; return 1; }
+  [ "$(id -u)" = 0 ] || { echo "run it as root: sudo phone-cellular report" >&2; return 1; }
+  sec() { printf '\n=== %s\n' "$*"; }
+  run() { printf -- '$ %s\n' "$*"; timeout 15 "$@" 2>&1; }
+  {
+    echo "phone-cellular report $(date '+%F %H:%M %Z')"
+    echo "kernel $(uname -r)"
+    echo "bootloader: project $(bc prjname) region $(bc hw_region_id) sim $(bc radio.multisim.config)"
+    echo "packages: $(pacman -Q modemmanager libqmi networkmanager mobile-broadband-provider-info 2>/dev/null | tr '\n' ' ')"
+    sec services
+    for u in ModemManager NetworkManager phone-cellular 81voltd; do echo "$u: $(systemctl is-active "$u" 2>&1)"; done
+    echo "wwan radio: $(nmcli radio wwan 2>&1)"
+    [ -e /etc/phone/ims.off ] && echo "ims.off is set"
+    sec ModemManager
+    run mmcli -L
+    if have_modem; then
+      run mmcli -m any
+      run mmcli -i any
+      run mmcli -m any --location-get
+      for bearer in $(mm -K | sed -n 's|^modem.generic.bearers.value\[[0-9]*\] *: */org/freedesktop/ModemManager1/Bearer/||p'); do
+        run mmcli -b "$bearer"
+      done
+    fi
+    sec "carrier profile"
+    if command -v phone-carrier-profile >/dev/null; then run phone-carrier-profile status; else echo "phone-carrier-profile not installed"; fi
+    sec "modem (QMI)"
+    run qmicli -d qrtr://0 --uim-get-slot-status
+    run qmicli -d qrtr://0 --nas-get-serving-system
+    run qmicli -d qrtr://0 --nas-get-system-info
+    run qmicli -d qrtr://0 --nas-get-rf-band-info
+    run qmicli -d qrtr://0 --nas-get-signal-info
+    run qmicli -d qrtr://0 --nas-get-system-selection-preference
+    run qmicli -d qrtr://0 --imsa-get-ims-registration-status
+    run qmicli -d qrtr://0 --imsa-get-ims-services-status
+    sec NetworkManager
+    run nmcli -f GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS,IP6.ADDRESS,IP4.DNS dev show qrtr0
+    run nmcli -g connection.autoconnect,gsm.apn,gsm.auto-config,gsm.home-only c show mobile
+    run nmcli -t -f DEVICE,TYPE,STATE dev
+    sec "journal, this boot"
+    journalctl -b --no-pager -o short-monotonic -t phone-cellular -t phone-carrier-profile -t phone-modem \
+      -u ModemManager -u phone-cellular -u 81voltd 2>&1 | tail -n 300
+  } | "$r"
+}
+
+case "${1:-status}" in
+  check|status) status ;;
+  report) report ;;
+  up)
+    apn=${2:-}
+    phone-modem start >/dev/null || { echo "phone-modem start failed"; exit 1; }
+    systemctl start ModemManager
+    echo "waiting for the modem..."
+    wait_modem 90 || { echo "ModemManager did not export the modem (journalctl -u ModemManager)"; exit 1; }
+    # a modem without a SIM goes unknown -> locked -> failed(sim-missing) after about 35 s
+    for _ in $(seq 60); do
+      s=$(field modem.generic.state)
+      case "$s" in failed|locked|disabled|registered|connected|enabled|searching) break ;; esac
+      sleep 1
+    done
+    s=$(field modem.generic.state)
+    if [ "$s" = failed ] && [ "$(field modem.generic.state-failed-reason)" = sim-missing ]; then
+      echo "No SIM card. Insert a nano-SIM and run this again."
+      echo "No SIM also means no emergency calling on this phone."
+      exit 2
+    fi
+    if [ "$s" = locked ]; then
+      echo "The SIM wants its PIN: sudo phone-cellular pin   then run this again."
+      echo "(Three wrong PINs lock the SIM until its PUK is entered: mmcli -i SIM --puk=PUK --pin=NEWPIN.)"
+      exit 3
+    fi
+    [ "$s" = disabled ] && mm -e >/dev/null
+    echo "waiting for the network..."
+    for _ in $(seq 90); do
+      case "$(field modem.generic.state)" in registered|connected) break ;; esac
+      sleep 1
+    done
+    status
+    nmcli radio wwan on
+    ensure_con
+    if [ -n "$apn" ]; then
+      nmcli con modify "$CON" gsm.apn "$apn" gsm.auto-config no
+    fi
+    nmcli con up "$CON" 2>&1 | sed 's/^/data: /'
+    ;;
+  pin)
+    # UNTESTED (staged 2026-11-15, board #152). The PIN goes to mmcli as an argument for an instant; it is not
+    # echoed, logged or stored. Stops when one try is left, so this command cannot PUK-lock the SIM.
+    have_modem || { echo "no modem (run: sudo phone-cellular up)"; exit 1; }
+    sim=$(field modem.generic.sim); [ -n "$sim" ] && [ "$sim" != "--" ] || { echo "no SIM"; exit 2; }
+    left=$(mm -K | sed -n 's/^modem.generic.unlock-retries.value\[[0-9]*\] *: *sim-pin (\([0-9]*\)).*/\1/p' | head -1)
+    [ -n "$left" ] && echo "PIN tries left: $left"
+    if [ -n "$left" ] && [ "$left" -le 1 ]; then echo "One try left: not asking. Enter it with care by hand, or use the PUK."; exit 3; fi
+    read -r -s -p "SIM PIN: " pin; echo
+    case "$pin" in ''|*[!0-9]*) echo "a PIN is 4 to 8 digits"; exit 1 ;; esac
+    mmcli -i "$sim" --pin="$pin" >/dev/null 2>&1 && echo "SIM unlocked" || { echo "the SIM refused that PIN"; exit 3; } ;;
+  roaming)
+    nmcli -t -f NAME con show | grep -qx "$CON" || { echo "no \"$CON\" connection yet (run: sudo phone-cellular up)"; exit 1; }
+    case "${2:-}" in
+      on) nmcli con modify "$CON" gsm.home-only no && echo "data roaming allowed" ;;
+      off) nmcli con modify "$CON" gsm.home-only yes && echo "data roaming off" ;;
+      *) echo "usage: roaming on|off"; exit 1 ;;
+    esac ;;
+  daemon)
+    # Which 10T this is, as the stock bootloader says (#226): project 21842 is CPH2413/CPH2415/CPH2417, sim ssss or
+    # dsds. No IDs. Testers' journals then show the variant.
+    logger -t phone-cellular "bootloader: project $(bc prjname) region $(bc hw_region_id) sim $(bc radio.multisim.config)"
+    phone-modem boot || logger -t phone-cellular "phone-modem boot failed"
+    systemctl start ModemManager
+    ensure_con
+    # Mobile call sound (docs/MODEM.md "Call audio"): the ADSP voice graph image, made from this phone's own ACDB once
+    # (and again if the ACDB changes). Vendor calibration: made here, never shipped.
+    if command -v phone-voice-image >/dev/null; then (phone-voice-image --if-missing 2>&1 | logger -t phone-cellular) & fi
+    carrier_profile &
+    watch_tray ;;
+  resume-check)
+    # Run by the sleep hook /usr/lib/systemd/system-sleep/phone-cellular after each resume (issue #1531).
+    # ModemManager keeps the modem (it runs with --test-no-suspend-resume). Look 45 s after the resume (so a modem
+    # restart or SIM re-probe in progress can finish); if there is still none 60 s later while
+    # ModemManager runs and the modem remoteproc is up, restart ModemManager, which finds the QRTR node at start.
+    sleep 45
+    systemctl is-active -q ModemManager || exit 0
+    rp=$(grep -lx modem /sys/class/remoteproc/*/name 2>/dev/null | head -1)
+    [ -n "$rp" ] && [ "$(cat "${rp%/name}/state" 2>/dev/null)" = running ] || exit 0
+    have_modem && exit 0
+    for _ in $(seq 30); do sleep 2; have_modem && exit 0; done
+    logger -t phone-cellular "no modem in ModemManager 105 s after resume, restarting ModemManager"
+    systemctl restart ModemManager
+    if wait_modem 60; then logger -t phone-cellular "modem back after the ModemManager restart"
+    else logger -t phone-cellular "still no modem after the ModemManager restart"; fi ;;
+  down)
+    nmcli con down "$CON" >/dev/null 2>&1
+    systemctl stop ModemManager
+    phone-modem stop ;;
+  sms)
+    shift
+    have_modem || { echo "no modem (run: sudo phone-cellular up)"; exit 1; }
+    case "${1:-list}" in
+      list) mm --messaging-list-sms ;;
+      send) [ $# -ge 3 ] || { echo "usage: sms send NUMBER TEXT"; exit 1; }
+            n=$2; shift 2
+            p=$(mmcli -m any --messaging-create-sms="number=$n,text=$*" | sed -n 's|.*/SMS/\([0-9]*\).*|\1|p')
+            mmcli -s "$p" --send ;;
+      read) mmcli -s "${2:?index}" ;;
+      delete) mm --messaging-delete-sms="${2:?index}" ;;
+      *) echo "usage: sms list | send NUMBER TEXT | read N | delete N"; exit 1 ;;
+    esac ;;
+  *) sed -n 2,25p "$0"; exit 1 ;;
+esac

@@ -1,0 +1,166 @@
+/* Liquid Glass (glass lane, 2026-10-18). One material for every theme, driven by Settings > Appearance >
+   Glass (0 to 100, /api/appearance "glass"). glass.js turns the level into the variables below on <html>
+   and sets html[data-glass="dark"|"light"] (from the theme's --bg); at 0 it removes both, so every rule
+   here is off and the page is exactly the theme as designed (no backdrop-filter, no extra layers).
+
+   Material, from back to front:
+   - fill: the element's own theme colour (--gb, set per surface below) mixed toward transparent by
+     --glass-fill (or --glass-fill-w over a wallpaper the harmony glass already tuned), so each theme
+     tints its own glass;
+   - frost: backdrop-filter blur (--glass-blur, capped in glass.js) plus a saturation boost, only on
+     surfaces that sit still while shown or are few on screen (hero card, folders, menus, sheets);
+     list rows, settings cards and tray cards get the look without the blur;
+   - sheen: a soft white gradient over the top 45 percent;
+   - rim: a 1px bright border plus a top specular line and a faint inner edge glow (inset shadows),
+     which read as the refraction edge of a thick pane;
+   - depth: one soft drop shadow.
+   Full screen pages (Settings, the thread sheet) do not blur live: they lay their tint over --wall-soft,
+   the wallpaper customize.js already blurred once on a canvas, so scrolling them costs nothing extra.
+   Motion: only a press highlight (opacity) and the sheen of a sheet that opens. Nothing animates at rest. */
+
+html[data-glass] {
+  --glass-tint: linear-gradient(180deg, rgba(255, 255, 255, var(--glass-sheen)) 0%, rgba(255, 255, 255, 0) 46%);
+  --glass-edge-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, var(--glass-spec)),
+    inset 0 -1px 0 0 rgba(255, 255, 255, var(--glass-spec-low)),
+    inset 0 0 calc(14px * var(--u)) 0 rgba(255, 255, 255, var(--glass-edge)),
+    0 calc(10px * var(--u)) calc(28px * var(--u)) calc(-6px * var(--u)) rgba(0, 0, 0, var(--glass-drop));
+  --glass-rim-color: rgba(255, 255, 255, var(--glass-rim));
+  --glass-r-card: max(var(--radius-card), calc(26px * var(--u) * var(--glass-k)));
+  --glass-r-md: max(var(--radius-md), calc(20px * var(--u) * var(--glass-k)));
+  --glass-r-sm: max(var(--radius-sm), calc(14px * var(--u) * var(--glass-k)));
+}
+
+/* ---------- surfaces: which theme colour each one tints ---------- */
+html[data-glass] :is(.card, .ln, .lock-media, .st-card, #agentbar.hero) { --gb: var(--card); }
+html[data-glass] :is(.ag-row, .ag-run, .composer:not(.steer), #search .sr-field) { --gb: var(--surface); }
+html[data-glass] .folder-icon { --gb: color-mix(in srgb, var(--text) 16%, var(--surface)); }
+html[data-glass] :is(.popup, .appmenu, .cs-panel, #confirm-sheet, .fo-panel, .toast-pill) { --gb: var(--surface-2); }
+
+/* The material itself. */
+html[data-glass] :is(.card, .ln, .lock-media, .st-card, #agentbar.hero, .ag-row, .ag-run, .folder-icon,
+  #search .sr-field, .popup, .appmenu, .cs-panel, #confirm-sheet, .fo-panel) {
+  background: var(--glass-tint), color-mix(in srgb, var(--gb) var(--glass-fill), transparent);
+  border-color: var(--glass-rim-color);
+  box-shadow: var(--glass-edge-shadow);
+}
+/* Over a wallpaper (harmony.js already made --surface and --card see-through and contrast-checked them):
+   take off less, so text keeps its measured contrast. */
+html[data-glass] :is(#page-main, #lock) :is(.card, .ln, .lock-media, #agentbar.hero, .ag-row, .ag-run) {
+  background: var(--glass-tint), color-mix(in srgb, var(--gb) var(--glass-fill-w), transparent);
+}
+
+/* Frost: real backdrop blur, only on these (see the header). Not on the folder tiles of the home grid: with a
+   blur on them the folder panel's open ran 20 to 37 frames with p95 24 to 123 ms at Glass 40, 39 to 47 frames
+   and p95 10 to 21 without (issue #456). Not on the search field or the lock's media card either (#147): both move
+   with the finger (the search pull, the lock's swipe up), so their backdrop was blurred again in every frame of the
+   motion. They keep the tinted fill above: the field sits on the search pane's frost snapshot, which is blurred
+   already, and the media card reads like the notifications under it, which never had a blur. */
+html[data-glass] :is(.fo-panel, .popup, .appmenu, .cs-panel, #confirm-sheet) {
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+}
+
+/* The Agents page's hero card blurs only while the pager rests on that page (#ag-hero.blur, app.js heroBlur): the
+   backdrop of a card on a neighbouring page still costs a re-blur in every frame of the folder and switcher
+   motion (switcher open at Glass 40: 41 frames with 17 over 12 ms, 55 and 4 without it, issue #456). */
+/* The blur is not on the card itself but on a pane of the card's size under it (#ag-hero::before, its own layer) that
+   fades in and out by opacity only, a compositor change; at 0 WebKit draws nothing for it, so no blur either. Switching
+   the card's own backdrop-filter at drag start repainted the whole card (396x333) and made the first frames of a drag
+   from Agents to Apps 1 14 to 23 ms (issue #577). The card keeps a layer of its own above the pane (will-change:
+   opacity, which does not change where fixed children sit). */
+html[data-glass] #agentbar.hero { will-change: opacity; }
+html[data-glass] #ag-hero::before {
+  content: ""; position: absolute; inset: 0; border-radius: var(--glass-r-card); pointer-events: none; opacity: 0; will-change: opacity;
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+}
+html[data-glass] #ag-hero.blur::before { opacity: 1; }
+
+/* A panel that is moving (folder open and close, the long press menu's spring in and fade out) draws without the
+   live blur (issue #456). The menu's blur on its first frame cost 13 ms more (25 against 12 ms, 2026-10-22). */
+html[data-glass] :is(.fo-panel, .appmenu).mv { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+
+/* Rounder corners at higher levels; themes with tighter radii (Bloomberg, Tron) round up too. */
+html[data-glass] :is(.card, .st-card, #agentbar.hero, .fo-panel, #confirm-sheet, .appmenu, .lock-media) { border-radius: var(--glass-r-card); }
+html[data-glass] :is(.ag-row, .ag-run, .ln, .popup) { border-radius: var(--glass-r-md); }
+html[data-glass] #ag-active .ag-run { border-radius: var(--glass-r-card); }
+html[data-glass] .cs-panel { border-radius: var(--glass-r-card) var(--glass-r-card) 0 0; }
+
+/* Chips and inner controls become clear glass beads: a lighter fill and the rim. */
+html[data-glass] :is(.chip, .st-btn:not(.primary):not(.danger):not(.link):not(.accent), .seg, .cz-chip, .round-ghost) {
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, var(--glass-spec)), inset 0 0 0 1px var(--glass-rim-color);
+}
+html[data-glass] #agentbar.hero .ag-chip:not(.dim):not(.sel) {
+  background: var(--glass-tint), color-mix(in srgb, var(--text) 8%, transparent);
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, var(--glass-spec)), inset 0 0 0 1px var(--glass-rim-color);
+}
+html[data-glass] :is(.round-accent, .st-btn.primary, .cs-go, .switch.on) {
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, calc(var(--glass-spec) * 1.4)), inset 0 -1px 0 0 rgba(0, 0, 0, 0.12), var(--glow-on, 0 0 0 0 transparent);
+}
+
+/* Press: the pane lights up a little while held (one inset layer, nothing at rest). */
+html[data-glass] :is(.ag-row, .st-row, .cs-row, .trow, .folder-icon):active {
+  box-shadow: var(--glass-edge-shadow), inset 0 0 0 100vmax rgba(255, 255, 255, var(--glass-press));
+}
+
+/* Sheen on open: one light sweep across a folder, the chats sheet or a confirm sheet as it opens
+   (background-position over 700 ms, once; at rest the layer is transparent and never repaints). */
+@keyframes glass-sheen { from { background-position: 130% 0; opacity: 1; } to { background-position: -30% 0; opacity: 0; } }
+html[data-glass] :is(.fo-panel, .cs-panel, #confirm-sheet)::before {
+  content: ""; position: absolute; inset: 0; z-index: 0; border-radius: inherit; pointer-events: none; opacity: 0;
+  background: linear-gradient(105deg, transparent 38%, rgba(255, 255, 255, var(--glass-press)) 50%, transparent 62%) 130% 0 / 250% 100% no-repeat;
+}
+/* Not on the folder panel: background-position repaints the whole panel in every frame of its open (issue #456). */
+html[data-glass] #csheet.open .cs-panel::before, html[data-glass] #confirm-sheet::before {
+  animation: glass-sheen 700ms cubic-bezier(0.2, 0.8, 0.2, 1) 120ms 1 both;
+}
+@media (prefers-reduced-motion: reduce) { html[data-glass] :is(.fo-panel, .cs-panel, #confirm-sheet)::before { animation: none; } }
+
+/* Full screen pages: tint over the pre-blurred wallpaper (no live blur). With no image wallpaper the
+   last layer is the theme's --bg, so the page looks as before plus the material on its cards. */
+html[data-glass] #transcript, html[data-glass] .st-page::before {
+  background: linear-gradient(color-mix(in srgb, var(--bg) var(--glass-page), transparent), color-mix(in srgb, var(--bg) var(--glass-page), transparent)),
+    var(--wall-soft, linear-gradient(var(--bg), var(--bg))) center / cover no-repeat, var(--bg);
+}
+/* Settings pages (jank2, 2026-11-17, issue #1439): the picture sits on a sticky pane the size of the page, not on
+   the page's own background. As the background of a scroller it was painted again in every frame the page moved (a
+   push, the back swipe, the fling bounce: 59 paints of 542x1108 css px in one back swipe, WebKit Timeline); on a layer
+   of its own it is painted once (1 paint). 100cqh is the page's height (container-type: size; the page's size comes
+   from its insets), and the equal negative margin keeps the pane out of the flow: the page scrolls exactly as before. */
+html[data-glass] .st-page { container-type: size; }
+html[data-glass] .st-page::before { content: ""; display: block; position: sticky; top: 0; height: 100cqh; margin-bottom: -100cqh;
+  z-index: -1; pointer-events: none; }
+/* #235: the picture covers the page plus the status bar above it (--st-over, Settings' top, set by app.js stSubBar),
+   so the status bar can show the same picture and the top of the screen is one surface. The part above the page is
+   cut off by the page itself. */
+html[data-glass] #settings .st-page::before { height: calc(100cqh + var(--st-over, 0px)); margin-bottom: calc(-100cqh - var(--st-over, 0px));
+  transform: translateY(calc(-1 * var(--st-over, 0px))); }
+html[data-glass] .st-nav { background: color-mix(in srgb, var(--bg) var(--glass-page), transparent); }
+html[data-glass] .st-card { background: var(--glass-tint), color-mix(in srgb, var(--gb) var(--glass-fill-card), transparent); }
+
+/* Text on the clearer panes: a faint halo in the glass's own tone, only on the Agents page and lock. */
+html[data-glass] :is(#page-main, #lock) :is(#agentbar.hero, .ag-row, .ag-run, .ln, .lock-media) { text-shadow: 0 0 calc(10px * var(--u)) var(--glass-halo); }
+
+/* ---------- Overlay (overlay.html: trays, banners, HUD). Nothing behind this surface can be blurred
+   from the page (the apps are another Wayland surface), so the trays are tinted panes with the same rim and
+   sheen; their cards and tiles are the material without blur. ---------- */
+html[data-glass] #scrim { background: color-mix(in srgb, var(--bg) var(--glass-scrim), transparent); }
+html[data-glass] .tray { background: color-mix(in srgb, var(--bg) var(--glass-tray), transparent); box-shadow: inset 0 -1px 0 0 var(--glass-rim-color); }
+html[data-glass] .tray::before { background: color-mix(in srgb, var(--bg) var(--glass-tray), transparent); }
+/* Tray tiles: flat fill and two crisp inset lines only (no gradient, no blurred shadow): the control center
+   has 10 to 20 of them and blurred inset shadows cost its close spring 10 to 20 ms frames (glass-1019.md). */
+html[data-glass] .tray :is(.tile:not(.on), .slider, .media, .round),
+html[data-glass] .tray .g-head button::before {      /* the group head's disc (a 44 px button draws a 34 px disc, overlay.css) */
+  background: color-mix(in srgb, var(--surface-2) var(--glass-fill), transparent);
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, var(--glass-spec)), inset 0 0 0 1px var(--glass-rim-color);
+}
+html[data-glass] .tray .tile.on { box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, calc(var(--glass-spec) * 1.4)), var(--glow-on, 0 0 0 0 transparent); }
+html[data-glass] :is(.banner, #hud-pill, #toast-pill) {
+  background: var(--glass-tint), color-mix(in srgb, var(--surface) var(--glass-banner), transparent);
+  border-color: var(--glass-rim-color);
+  box-shadow: var(--glass-edge-shadow);
+}
+html[data-glass] .grp:not(.open).multi .g-items::before, html[data-glass] .grp:not(.open).multi .g-items::after {
+  background: color-mix(in srgb, var(--card) var(--glass-fill), transparent); border-color: var(--glass-rim-color);
+}

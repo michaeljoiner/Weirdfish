@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Clock</title>
+<link rel="stylesheet" href="/theme/fonts.css">
+<link rel="stylesheet" href="/theme/theme.css">
+<link rel="stylesheet" href="/theme/app-kit.css">
+<link rel="stylesheet" href="style.css">
+</head><body>
+<div class="pk-app pk-has-tabs">
+  <header class="pk-header" id="hdr">
+    <div class="pk-nav">
+      <span class="pk-ib" aria-hidden="true"></span>
+      <span class="pk-nav-title" id="navtitle"></span>
+      <button id="gear" class="pk-ib" aria-label="Alarm settings"><svg class="pk-i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/></svg></button>
+      <button id="add" class="pk-ib pk-accent" aria-label="Add"><svg class="pk-i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+    </div>
+    <h1 class="pk-title" id="title">Alarms</h1>
+  </header>
+  <main id="main">
+    <section id="tab-alarms" class="tab pk-scroll">
+      <div id="warn" class="warn" hidden></div>
+      <p class="pk-section-h" id="bed-h">Sleep</p>
+      <div id="bed" class="pk-group bed"></div>
+      <p class="pk-section-h" id="al-h" hidden>Other alarms</p>
+      <div id="alarms" class="pk-group" hidden></div>
+      <div id="noalarms" class="pk-empty" hidden>
+        <svg class="pk-i" viewBox="0 0 24 24"><circle cx="12" cy="13" r="7"/><path d="M12 9.5V13l2.5 1.5M5 4L2.5 6.5M19 4l2.5 2.5"/></svg>
+        <b>No alarms</b>Alarms ring even with this app closed and the screen off.
+        <div><button class="pk-btn pk-primary" id="noalarms-add">Add alarm</button></div>
+      </div>
+    </section>
+    <section id="tab-world" class="tab pk-scroll" hidden>
+      <div id="world" class="pk-group"></div>
+      <p class="pk-section-h">Tap + to add a city.</p>
+    </section>
+    <section id="tab-timer" class="tab pk-scroll" hidden>
+      <div id="timers"></div>
+      <div id="newtimer">
+        <div class="wheels" id="twheels"></div>
+        <div class="chips" id="presets"></div>
+        <div class="pk-search plain"><input id="tlabel" placeholder="Label (optional)" maxlength="60" autocomplete="off"></div>
+        <button id="tstart" class="pk-btn pk-primary pk-block">Start</button>
+      </div>
+    </section>
+    <section id="tab-stopwatch" class="tab pk-scroll" hidden>
+      <div id="sw" class="sw">0:00.00</div>
+      <div class="row2"><button id="swl" class="round">Lap</button><button id="sws" class="round go">Start</button></div>
+      <div id="laps"></div>
+    </section>
+  </main>
+</div>
+<nav id="tabs" class="pk-tabbar">
+  <button data-tab="alarms"><svg class="pk-i" viewBox="0 0 24 24"><circle cx="12" cy="13" r="7"/><path d="M12 9.5V13l2.5 1.5M5 4L2.5 6.5M19 4l2.5 2.5"/></svg>Alarms</button>
+  <button data-tab="world"><svg class="pk-i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3z"/></svg>World</button>
+  <button data-tab="timer"><svg class="pk-i" viewBox="0 0 24 24"><path d="M6 3h12M6 21h12M7 3c0 5 5 6 5 9s-5 4-5 9M17 3c0 5-5 6-5 9s5 4 5 9"/></svg>Timer</button>
+  <button data-tab="stopwatch"><svg class="pk-i" viewBox="0 0 24 24"><circle cx="12" cy="14" r="7"/><path d="M12 14v-3.5M10 3h4M12 3v4M18.5 7.5L20 6"/></svg>Stopwatch</button>
+</nav>
+
+<!-- sheet bodies: kept here, handed to PK.sheet when opened -->
+<div hidden>
+  <div id="sheet">
+    <div class="wheels" id="awheels"></div>
+    <div class="days" id="days"></div>
+    <div class="pk-search plain"><input id="label" placeholder="Label" maxlength="60" autocomplete="off"></div>
+    <div class="pk-group">
+      <div class="pk-row"><span class="pk-main pk-label">Sound</span><select id="asound"></select><button id="aplay" class="pk-tb" aria-label="Preview sound">Play</button></div>
+    </div>
+    <div class="sbtns">
+      <button id="skip" class="pk-btn pk-block" hidden>Skip next ring</button>
+      <button id="del" class="pk-btn pk-danger pk-block">Delete alarm</button>
+    </div>
+  </div>
+  <div id="bsheet">
+    <div class="btimes">
+      <label><span>Bedtime</span><input type="time" id="b-sleep" aria-label="Bedtime"></label>
+      <label><span>Wake up</span><input type="time" id="b-wake" aria-label="Wake up"></label>
+    </div>
+    <p class="note" id="b-len"></p>
+    <div class="days" id="bdays"></div>
+    <p class="pk-section-h">Remind me before bedtime</p>
+    <div class="pk-seg" id="b-remind"></div>
+    <p class="note">The wake-up alarm rings the mornings after the nights you choose, with your alarm sound. Sleep Focus quiets notifications from bedtime to wake-up.</p>
+  </div>
+  <div id="wsheet">
+    <div class="pk-search"><input id="wq" type="search" placeholder="Search for a city" autocomplete="off" autocapitalize="words"></div>
+    <div id="wres" class="pk-group"></div>
+  </div>
+  <div id="ssheet">
+    <div class="pk-group">
+      <div class="pk-row"><span class="pk-main pk-label">Snooze</span><div class="step"><button id="sn-" aria-label="Shorter">&minus;</button><b id="sn-v"></b><button id="sn+" aria-label="Longer">+</button></div></div>
+      <div class="pk-row"><span class="pk-main pk-label">Volume</span><input id="s-vol" type="range" min="10" max="80" step="5"></div>
+      <div class="pk-row"><span class="pk-main pk-label">Sound</span><select id="s-sound"></select><button id="s-play" class="pk-tb" aria-label="Preview sound">Play</button></div>
+      <div class="pk-row"><span class="pk-main pk-label">Vibrate</span><input type="checkbox" id="s-vib" class="pk-switch" aria-label="Vibrate"></div>
+      <div class="pk-row"><span class="pk-main pk-label">Stops by itself after</span><div class="step"><button id="rg-" aria-label="Shorter">&minus;</button><b id="rg-v"></b><button id="rg+" aria-label="Longer">+</button></div></div>
+    </div>
+    <p class="note">The volume rises gently over the first 30 seconds. The power or a volume key snoozes.</p>
+  </div>
+</div>
+
+<div id="ring" aria-hidden="true">
+  <div class="ring-date" id="ring-date"></div>
+  <div class="ring-time" id="ring-time"></div>
+  <div class="ring-label" id="ring-label"></div>
+  <div class="ring-btns">
+    <button id="ring-snooze" class="pk-btn pk-block">Snooze</button>
+    <button id="ring-stop" class="pk-btn pk-primary pk-block">Stop</button>
+  </div>
+</div>
+<script src="/theme/app-kit.js"></script>
+<script src="app.js"></script>
+</body></html>

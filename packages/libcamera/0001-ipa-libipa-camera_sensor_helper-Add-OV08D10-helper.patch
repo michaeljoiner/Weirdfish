@@ -1,0 +1,37 @@
+From a1e9b1e43ea6cc2f5097234909a75db9d10ae495 Mon Sep 17 00:00:00 2001
+From: camera <camera@localhost>
+Date: Fri, 16 Oct 2026 02:01:19 -0700
+Subject: [PATCH] ipa: libipa: camera_sensor_helper: Add OV08D10 helper
+
+---
+ src/ipa/libipa/camera_sensor_helper.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 9457d62..f59bd1c 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -688,6 +688,20 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("ov08x40", CameraSensorHelperOv08x40)
+ 
++class CameraSensorHelperOv08d10 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperOv08d10()
++	{
++		/*
++		 * The ov08d10 driver exposes V4L2_CID_ANALOGUE_GAIN as 128..2047,
++		 * with 128 = 1x (OmniVision's usual 1/128 step).
++		 */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 128 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("ov08d10", CameraSensorHelperOv08d10)
++
+ class CameraSensorHelperOv2685 : public CameraSensorHelper
+ {
+ public:
+-- 
+2.50.1 (Apple Git-155)
+

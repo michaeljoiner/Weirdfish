@@ -1,0 +1,55 @@
+From: wifi lane <wifi@ovaltine>
+Subject: [PATCH] wifi: ath11k: reset the device when a WMI command times out
+
+When the firmware stops returning WMI credits (or copy engine descriptors)
+without reporting a crash through MHI, every later WMI command fails after
+WMI_SEND_TIMEOUT_HZ with "wmi command %d timeout", data frames fail with
+-ENOMEM once the TX ring is full, and the interface stays "connected" with
+no traffic until the system is rebooted. On a OnePlus 10T (WCN6855 hw2.1,
+WLAN.HSP.1.1-03125) this happened on five boots out of about sixty, minutes
+after an association, with ASPM off as well as on.
+
+ath10k recovers the same condition by restarting the hardware on a WMI
+command timeout (ath10k_wmi_cmd_send). Do the same here: queue the
+existing reset work, which powers the device down and up again and replays
+the configuration exactly as for an MHI RDDM crash. Only the error the
+send loop waited WMI_SEND_TIMEOUT_HZ for counts (-EAGAIN with credit flow,
+-ENOBUFS without); with credit flow a full copy engine ring returns
+-ENOBUFS at once and does not mean the firmware is gone.
+ath11k_core_reset() already ignores a second request while one runs and
+stops retrying after repeated failures.
+
+Not tested on a real wedge yet (it cannot be triggered on demand); the
+reset path itself is the one used for firmware crashes.
+---
+--- a/drivers/net/wireless/ath/ath11k/wmi.c	2026-10-18 17:42:26
++++ b/drivers/net/wireless/ath/ath11k/wmi.c	2026-10-18 18:35:56
+@@ -340,6 +340,28 @@
+ 	if (ret == -ENOBUFS)
+ 		ath11k_warn(wmi_ab->ab, "ce desc not available for wmi command %d\n",
+ 			    cmd_id);
++
++	/*
++	 * The firmware stopped returning WMI credits (credit flow) or copy
++	 * engine descriptors (no credit flow) for WMI_SEND_TIMEOUT_HZ without
++	 * reporting a crash through MHI: every later command and every data
++	 * frame fails the same way until the device is reset. Recover it as
++	 * for a firmware crash, as ath10k does on a WMI command timeout. Only
++	 * the error the wait above timed out on counts: with credit flow a
++	 * full copy engine ring returns -ENOBUFS at once and is not a wedge.
++	 * ath11k_core_reset() ignores a second request while one is running
++	 * and gives up after repeated failures.
++	 */
++	if (ret == (ab->hw_params.credit_flow ? -EAGAIN : -ENOBUFS) &&
++	    !test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags) &&
++	    !test_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags)) {
++		spin_lock_bh(&ab->base_lock);
++		if (!test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags)) {
++			ath11k_warn(ab, "firmware not responding, resetting the device\n");
++			queue_work(ab->workqueue_aux, &ab->reset_work);
++		}
++		spin_unlock_bh(&ab->base_lock);
++	}
+ 
+ 	return ret;
+ }

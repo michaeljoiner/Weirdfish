@@ -1,0 +1,558 @@
+#!/usr/bin/python3
+# phone-locd: the on-demand location engine. Socket-activated by systemd (phone-locd.socket),
+# so nothing runs while nobody wants a location.
+#
+# Sockets (both mode 0666, created by the socket unit):
+#   /run/phone-locd/ctl.sock   line commands: watch | state | fix | on | off | wifi on|off | hint LAT LON ACC [SRC]
+#       hint: a coarse position (Wi-Fi, last fix) the client knows; injected into the modem at the
+#              next session start (or at once if one runs) for a faster first fix. Kept 10 minutes.
+#       watch [nmea]: stream JSON lines (status, sv, progress, fix) until the client closes; the
+#              engine runs while at least one watcher or NMEA client is connected.
+#   /run/phone-locd/nmea.sock  raw NMEA sentences (what geoclue's nmea-socket reads); same rule.
+#
+# Engine: first client starts the modem (phone-modem start), waits for the LOC service,
+# clears the engine lock, injects time and XTRA orbits, starts a session. The last client
+# leaving starts a GRACE timer; when it ends the session stops, the modem is parked (phone-modem
+# stop: low-power mode, still booted; only if this daemon put it online) and the daemon exits.
+#
+# Files: /run/phone-locd/state.json (engine state, rewritten on change), and
+# /var/lib/phone-locd/last.json (last fix), /var/lib/phone-locd/disabled (exists = Location off).
+import json
+import os
+import selectors
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, "/usr/local/lib/phone-loc")
+import qmiloc as q  # noqa: E402
+
+RUN = "/run/phone-locd"
+LIB = "/var/lib/phone-locd"
+GRACE = 20          # seconds to keep the engine after the last client leaves
+IDLE_EXIT = 4       # seconds with nothing to do before the daemon exits
+LOC_WAIT = 60       # seconds to wait for the LOC service after the modem boots
+STATE_FILE = RUN + "/state.json"
+LAST_FILE = LIB + "/last.json"
+OFF_FILE = LIB + "/disabled"
+WIFI_CONF = "/etc/geoclue/conf.d/91-phone-wifi.conf"   # [wifi] enable=true|false, written by "wifi on|off"
+MODEM = ["/usr/local/sbin/phone-modem"]
+
+sel = selectors.DefaultSelector()
+clients = {}      # socket -> {"kind": "ctl"|"nmea", "watch": bool, "buf": bytes}
+eng = {"state": "off", "loc": None, "proc": None, "we_started_modem": False,
+       "t_req": 0, "t_session": 0, "t_loc_wait": 0, "idle_since": time.time(),
+       "none_since": None, "sv": {"in_view": 0, "tracking": 0, "best_snr": 0},
+       "fix": None, "progress": None, "xtra": None, "xtra_thread": None, "ttff": None,
+       "error": None, "hint": None}
+last_state_write = [0.0]
+
+
+def enabled():
+    return not os.path.exists(OFF_FILE)
+
+
+def modem_running():
+    """Online, that is. A parked modem (phone-modem stop: booted, low-power mode) counts as not
+    running, so a session puts it online with phone-modem start and parks it again after."""
+    try:
+        with open("/run/phone-modem.state") as f:
+            return f.read().strip() == "online"
+    except OSError:
+        pass
+    try:
+        for d in os.listdir("/sys/class/remoteproc"):
+            p = "/sys/class/remoteproc/" + d
+            if open(p + "/name").read().strip() == "modem":
+                return open(p + "/state").read().strip() == "running"
+    except OSError:
+        pass
+    return False
+
+
+def wifi_enabled():
+    """GeoClue's Wi-Fi source (sends nearby network IDs to beacondb.net). Off unless the owner turns it on."""
+    try:
+        return "enable=true" in open(WIFI_CONF).read()
+    except OSError:
+        return False
+
+
+def set_wifi(on):
+    os.makedirs(os.path.dirname(WIFI_CONF), exist_ok=True)
+    tmp = WIFI_CONF + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("# Written by phone-locd (Settings > Location > Wi-Fi positioning). Off by default.\n"
+                "[wifi]\nenable=%s\n" % ("true" if on else "false"))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, WIFI_CONF)
+    # GeoClue reads its config at start; it comes back by itself when an app asks.
+    subprocess.Popen(["systemctl", "stop", "geoclue"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def watchers():
+    return [c for c in clients.values() if c["watch"]]
+
+
+def snapshot():
+    e = eng
+    return {"type": "state", "enabled": enabled(), "wifi": wifi_enabled(), "engine": e["state"], "clients": len(watchers()),
+            "sv": e["sv"], "fix": e["fix"], "progress": e["progress"], "ttff": e["ttff"],
+            "since": e["t_req"] or None, "boot": e.get("boot"), "pos_injected": e.get("pos_injected"), "opts": e.get("opts", []), "error": e["error"], "at": time.time()}
+
+
+def write_state(force=False):
+    now = time.time()
+    if not force and now - last_state_write[0] < 1.0:
+        return
+    last_state_write[0] = now
+    try:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(snapshot(), f)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, STATE_FILE)
+    except OSError:
+        pass
+
+
+def send(c, data):
+    try:
+        c["sock"].send(data, socket.MSG_DONTWAIT)
+    except (BlockingIOError, InterruptedError):
+        pass            # slow client: drop this line
+    except OSError:
+        drop(c["sock"])
+
+
+def emit(obj):
+    line = (json.dumps(obj) + "\n").encode()
+    for c in list(clients.values()):
+        if c["watch"] and c["kind"] == "ctl" and (obj.get("type") != "nmea" or c["nmea"]):
+            send(c, line)
+
+
+def nmea_sum(body):
+    c = 0
+    for ch in body.encode():
+        c ^= ch
+    return "%02X" % c
+
+
+def geoclue_nmea(text):
+    """GeoClue turns the GGA HDOP into an accuracy (a coarse table that said 0 to 3 m here). The
+    modem knows the real horizontal error, so write the HDOP field so GeoClue reports that."""
+    text = text.strip()
+    if not (text[3:6] == "GGA" and text.startswith("$") and "*" in text):
+        return text
+    f = text[1:text.index("*")].split(",")
+    fix = eng["fix"]
+    if len(f) < 10 or not f[6] or f[6] == "0" or not fix or not fix.get("accuracy_m"):
+        return text
+    # GeoClue's table (measured here by writing HDOP values): up to HDOP ~7 it says 1 m, 9 to 10 gives
+    # 50 m, 11 to 20 gives 100 m, 50 gives 300 m. Pick the first bucket that covers the modem's error.
+    acc = fix["accuracy_m"]
+    f[8] = "2.0" if acc <= 5 else "9.5" if acc <= 50 else "15.0" if acc <= 100 else "50.0"
+    body = ",".join(f)
+    return "$" + body + "*" + nmea_sum(body)
+
+
+def emit_nmea(text):
+    data = (geoclue_nmea(text) + "\r\n").encode()
+    for c in list(clients.values()):
+        if c["kind"] == "nmea":
+            send(c, data)
+    emit({"type": "nmea", "sentence": text.strip()})
+
+
+def drop(s):
+    c = clients.pop(s, None)
+    if c is None:
+        return
+    try:
+        sel.unregister(s)
+    except (KeyError, ValueError):
+        pass
+    try:
+        s.close()
+    except OSError:
+        pass
+
+
+def set_state(s):
+    if eng["state"] != s:
+        eng["state"] = s
+        emit({"type": "status", "text": "engine " + s, "engine": s})
+        write_state(True)
+
+
+# ---- engine ----------------------------------------------------------------
+
+def bring_up():
+    eng.update(t_req=time.time(), error=None, fix=None, progress=None, ttff=None,
+               sv={"in_view": 0, "tracking": 0, "best_snr": 0})
+    eng["we_started_modem"] = not modem_running()
+    # Test options (phone-gnss test --cold ...): taken from the client that wakes the engine.
+    eng["opts"] = sorted({o for c in watchers() for o in c.get("opts", [])})
+    if "cold" not in eng["opts"] and "noxtra" not in eng["opts"] and q.xtra_fresh() is None and q.clock_synced():
+        t = threading.Thread(target=lambda: eng.__setitem__("xtra", q.xtra_download()), daemon=True)
+        t.start()
+        eng["xtra_thread"] = t
+    if eng["we_started_modem"]:
+        eng["proc"] = subprocess.Popen(MODEM + ["start"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        set_state("starting")
+    else:
+        eng["t_loc_wait"] = time.time()
+        set_state("starting")
+        eng["proc"] = None
+
+
+def try_session():
+    addr = q.lookup()
+    if not addr:
+        return False
+    loc = q.Loc(addr)
+    q.register(loc)
+    if not q.clear_engine_lock(loc):
+        emit({"type": "status", "text": "could not clear the engine lock"})
+    opts = eng["opts"]
+    if "cold" in opts or "delete" in opts:
+        q.delete_assist(loc)
+    if q.clock_synced() and "cold" not in opts and "notime" not in opts:
+        q.inject_time(loc)
+    th = eng["xtra_thread"]
+    if th is not None:
+        th.join(timeout=10)   # usually done long before the modem is up
+    path = q.xtra_fresh() if "cold" not in opts and "noxtra" not in opts else None
+    if path:
+        ok = q.inject_xtra(loc, path)
+        emit({"type": "status", "text": "xtra " + ("injected" if ok else "refused")})
+    pos = coarse_position(opts)
+    if pos:
+        ok = q.inject_position(loc, pos["lat"], pos["lon"], pos["acc"], pos["src"], pos["rel"])
+        eng["pos_injected"] = {"from": pos["from"], "unc_m": round(pos["acc"]), "ok": ok}
+        emit({"type": "status", "text": "position %s (%s, %d m)" % ("injected" if ok else "refused", pos["from"], pos["acc"])})
+    else:
+        eng["pos_injected"] = None
+    if not q.start_session(loc):
+        eng["error"] = "the modem refused to start a session"
+        emit({"type": "error", "text": eng["error"]})
+        loc.close()
+        return False
+    eng["loc"] = loc
+    sel.register(loc, selectors.EVENT_READ, ("loc", None))
+    eng["t_session"] = time.time()
+    eng["boot"] = {**eng.get("boot", {}), "ready_s": round(eng["t_session"] - eng["t_req"], 1)}
+    set_state("searching")
+    emit({"type": "status", "text": f"gnss session started, {eng['boot']['ready_s']} s after the request", "boot": eng["boot"]})
+    return True
+
+
+def coarse_position(opts=()):
+    """The best rough position to seed the engine with: a client hint under 10 minutes old, else the
+    last saved fix with its uncertainty grown by its age (25 m/s, capped at 300 km; none past 7 days)."""
+    if "cold" in opts or "nopos" in opts:
+        return None
+    h = eng.get("hint")
+    if h and time.time() - h["at"] < 600:
+        return {**h, "rel": 3, "from": h["src"]}
+    try:
+        f = json.load(open(LAST_FILE))
+        age = max(0.0, time.time() - float(f.get("saved", 0)))
+        if f.get("lat") is None or age > 7 * 86400:
+            return None
+        acc = min(max(float(f.get("accuracy_m") or 50), 50) + age * 25, 300000)
+        return {"lat": float(f["lat"]), "lon": float(f["lon"]), "acc": acc, "src": "gnss",
+                "rel": 3 if age < 600 else 2 if age < 86400 else 1, "from": "last fix"}
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def on_loc_event(m):
+    typ, _txn, mid, tl = m
+    if typ != q.IND:
+        return
+    if mid == q.EV_POSITION:
+        r = q.parse_position(tl)
+        if r is None:
+            return
+        if r[0] == "error":
+            emit({"type": "error", "text": "session: " + r[1]})
+            if r[2] == 7:
+                eng["error"] = "engine locked"
+            return
+        kind, rec, _ = r
+        if kind == "progress":
+            eng["progress"] = rec
+            emit({"type": "progress", **rec})
+        else:
+            if eng["fix"] is None:
+                eng["ttff"] = round(time.time() - eng["t_session"], 1)
+            rec["ttff_s"] = eng["ttff"]
+            eng["fix"] = rec
+            eng["progress"] = None
+            emit({"type": "fix", **rec})
+            if eng["state"] != "fix":
+                set_state("fix")
+            try:
+                with open(LAST_FILE + ".tmp", "w") as f:
+                    json.dump({**rec, "saved": time.time()}, f)
+                os.replace(LAST_FILE + ".tmp", LAST_FILE)
+                os.chmod(LAST_FILE, 0o644)
+            except OSError:
+                pass
+            write_state()
+    elif mid == q.EV_SV_INFO:
+        sats = q.parse_sv(tl)
+        eng["sv"] = {"in_view": len(sats), "tracking": sum(1 for s in sats if s["state"] == "track"),
+                     "best_snr": max([s["snr"] for s in sats] or [0])}
+        emit({"type": "sv", "in_view": eng["sv"]["in_view"], "tracking": eng["sv"]["tracking"], "sats": sats})
+        write_state()
+    elif mid == q.EV_NMEA:
+        emit_nmea(tl.get(1, b"").decode(errors="replace").strip("\0\r\n"))
+    elif mid == q.EV_ENGINE_STATE and 1 in tl:
+        emit({"type": "status", "text": "engine " + ("on" if tl[1][0] == 1 else "off")})
+
+
+def tear_down():
+    loc = eng["loc"]
+    if loc is not None:
+        q.stop_session(loc)
+        try:
+            sel.unregister(loc)
+        except (KeyError, ValueError):
+            pass
+        loc.close()
+        eng["loc"] = None
+    if eng["we_started_modem"]:
+        eng["proc"] = subprocess.Popen(MODEM + ["stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        set_state("stopping")
+    else:
+        eng["proc"] = None
+        set_state("off")
+    eng["we_started_modem"] = False
+    eng["fix"] = eng["progress"] = None
+
+
+def tick():
+    """Run once a second and after every event: drive the engine state machine."""
+    now = time.time()
+    want = bool(watchers()) or any(c["kind"] == "nmea" for c in clients.values())
+    if not enabled():
+        want = False
+        for c in list(clients.values()):
+            if c["kind"] == "nmea" or c["watch"]:
+                send(c, (json.dumps({"type": "error", "text": "location is off"}) + "\n").encode()
+                     if c["kind"] == "ctl" else b"")
+                drop(c["sock"])
+    st = eng["state"]
+    if want:
+        eng["none_since"] = None
+    elif eng["none_since"] is None:
+        eng["none_since"] = now
+    proc = eng["proc"]
+    if st == "off":
+        if want:
+            bring_up()
+    elif st == "starting":
+        if proc is not None and proc.poll() is not None:
+            eng["proc"] = None
+            eng["t_loc_wait"] = now
+            eng["boot"] = {"modem_s": round(now - eng["t_req"], 1)}
+        if eng["proc"] is None:
+            if now - eng["t_loc_wait"] > LOC_WAIT:
+                eng["error"] = "no location service from the modem"
+                emit({"type": "error", "text": eng["error"]})
+                tear_down()
+            elif not want and now - eng["none_since"] > GRACE:
+                tear_down()
+            elif int(now * 2) != int(eng.get("_lt", 0) * 2):
+                eng["_lt"] = now
+                try_session()
+    elif st in ("searching", "fix"):
+        if not want and now - eng["none_since"] > GRACE:
+            tear_down()
+    elif st == "stopping":
+        if proc is None or proc.poll() is not None:
+            eng["proc"] = None
+            set_state("off")
+    st = eng["state"]
+    if st == "off":
+        if not want and now - eng["idle_since"] > IDLE_EXIT:
+            return False
+        if want:
+            eng["idle_since"] = now
+    else:
+        eng["idle_since"] = now
+    return True
+
+
+# ---- clients ---------------------------------------------------------------
+
+def handle_cmd(c, line):
+    cmd = line.strip().split()
+    s = c["sock"]
+    if not cmd:
+        return
+    if cmd[0] == "watch":
+        if not enabled():
+            send(c, b'{"type":"error","text":"location is off"}\n')
+            drop(s)
+            return
+        c["watch"] = True
+        c["nmea"] = "nmea" in cmd
+        c["opts"] = [o for o in cmd[1:] if o in ("cold", "delete", "noxtra", "notime", "nopos")]
+        send(c, (json.dumps(snapshot()) + "\n").encode())
+    elif cmd[0] == "hint":
+        # hint LAT LON ACC [SRC]: kept in memory only, never written to disk or the journal.
+        try:
+            lat, lon, acc = float(cmd[1]), float(cmd[2]), float(cmd[3])
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180 and 1 <= acc <= 500000):
+                raise ValueError
+            src = cmd[4] if len(cmd) > 4 and cmd[4] in q.POS_SRC else "other"
+            eng["hint"] = {"lat": lat, "lon": lon, "acc": acc, "src": src, "at": time.time()}
+            if eng["loc"] is not None and eng["fix"] is None:
+                q.inject_position(eng["loc"], lat, lon, acc, src, 3)
+            send(c, b'{"ok":true}\n')
+        except (IndexError, ValueError):
+            send(c, b'{"ok":false,"error":"hint LAT LON ACC [SRC]"}\n')
+    elif cmd[0] == "wifi":
+        try:
+            if len(cmd) > 1 and cmd[1] in ("on", "off"):
+                set_wifi(cmd[1] == "on")
+            send(c, (json.dumps({"ok": True, "wifi": wifi_enabled()}) + "\n").encode())
+        except OSError as e:
+            send(c, (json.dumps({"ok": False, "error": str(e)}) + "\n").encode())
+        drop(s)
+        write_state(True)
+    elif cmd[0] == "state":
+        send(c, (json.dumps(snapshot()) + "\n").encode())
+        drop(s)
+    elif cmd[0] == "fix":
+        try:
+            data = open(LAST_FILE).read()
+        except OSError:
+            data = "null"
+        send(c, (data.strip() + "\n").encode())
+        drop(s)
+    elif cmd[0] in ("on", "off"):
+        try:
+            os.makedirs(LIB, exist_ok=True)
+            os.chmod(LIB, 0o755)
+            if cmd[0] == "off":
+                open(OFF_FILE, "w").close()
+                os.chmod(OFF_FILE, 0o644)
+            elif os.path.exists(OFF_FILE):
+                os.unlink(OFF_FILE)
+            send(c, (json.dumps({"ok": True, "enabled": enabled()}) + "\n").encode())
+        except OSError as e:
+            send(c, (json.dumps({"ok": False, "error": str(e)}) + "\n").encode())
+        drop(s)
+        # GeoClue also has Wi-Fi and IP sources that never touch this daemon, so off means the
+        # whole service: masked (apps get "no location service") and stopped (drops live sessions).
+        # On unmasks it; GeoClue starts again when an app asks.
+        if cmd[0] == "off":
+            subprocess.Popen("systemctl mask geoclue; systemctl stop geoclue", shell=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(["systemctl", "unmask", "geoclue"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        write_state(True)
+    else:
+        send(c, b'{"ok":false,"error":"unknown command"}\n')
+        drop(s)
+
+
+def accept(lsock, kind):
+    try:
+        s, _ = lsock.accept()
+    except OSError:
+        return
+    s.setblocking(False)
+    c = {"sock": s, "kind": kind, "watch": False, "nmea": False, "buf": b"", "opts": []}
+    clients[s] = c
+    sel.register(s, selectors.EVENT_READ, ("client", c))
+    if kind == "nmea" and not enabled():
+        drop(s)
+
+
+def on_client(c):
+    s = c["sock"]
+    try:
+        data = s.recv(4096)
+    except (BlockingIOError, InterruptedError):
+        return
+    except OSError:
+        data = b""
+    if not data:
+        drop(s)
+        return
+    if c["kind"] != "ctl":
+        return          # NMEA clients send nothing we care about
+    c["buf"] += data
+    while b"\n" in c["buf"] and s in clients:
+        line, c["buf"] = c["buf"].split(b"\n", 1)
+        handle_cmd(c, line.decode(errors="replace"))
+
+
+def listeners():
+    n = int(os.environ.get("LISTEN_FDS", "0"))
+    out = []
+    for fd in range(3, 3 + n):
+        ls = socket.socket(fileno=fd)
+        name = ls.getsockname()
+        out.append((ls, "nmea" if str(name).endswith("nmea.sock") else "ctl"))
+    return out
+
+
+def main():
+    ls = listeners()
+    if not ls:
+        print("phone-locd: run it from phone-locd.socket", file=sys.stderr)
+        return 1
+    for sock, kind in ls:
+        sock.setblocking(False)
+        sel.register(sock, selectors.EVENT_READ, ("listen", (sock, kind)))
+    try:
+        os.makedirs(LIB, exist_ok=True)
+        os.chmod(LIB, 0o755)
+    except OSError:
+        pass
+    running = [True]
+    signal.signal(signal.SIGTERM, lambda *_: running.__setitem__(0, False))
+    signal.signal(signal.SIGINT, lambda *_: running.__setitem__(0, False))
+    write_state(True)
+    while running[0]:
+        for key, _ in sel.select(1.0):
+            what, arg = key.data
+            if what == "listen":
+                accept(*arg)
+            elif what == "client":
+                if arg["sock"] in clients:
+                    on_client(arg)
+            elif what == "loc":
+                loc = eng["loc"]
+                while loc is not None and eng["loc"] is loc:
+                    m = loc.backlog.pop(0) if loc.backlog else loc.recv(0.0)
+                    if m is None:
+                        break
+                    on_loc_event(m)
+        if not tick():
+            break
+    for c in list(clients.values()):
+        drop(c["sock"])
+    if eng["state"] != "off":
+        if eng["loc"] is not None:
+            q.stop_session(eng["loc"])
+        if eng["we_started_modem"]:
+            subprocess.run(MODEM + ["stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    eng["state"] = "off"
+    eng["clients"] = 0
+    write_state(True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

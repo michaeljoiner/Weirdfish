@@ -1,0 +1,46 @@
+From: Agent 30 (kernel #106) <draft>
+Subject: [PATCH] drm/msm/a6xx: trace every fenced register write
+
+Evidence for the silent whole-system hangs (issue #1055, #912): the flight recorder's last GPU event is always
+a submit or a preemption trigger, and the next steps are GMU-fenced writes (CP_RB_WPTR, the context switch
+registers). A new tracepoint drm_msm_gpu:msm_gpu_fenced_write (register offset, value) is emitted right before
+each such write. If a write stalls the bus, the CPU never returns from it and the trace ends on that register.
+Off unless enabled; a few events per submit when it is.
+---
+--- a/drivers/gpu/drm/msm/msm_gpu_trace.h
++++ b/drivers/gpu/drm/msm/msm_gpu_trace.h
+@@ -177,6 +177,24 @@
+ 		TP_printk("%u", __entry->dummy)
+ );
+ 
++/*
++ * Every GMU-fenced register write, logged before the write (#106): if the access stalls the bus, the CPU never
++ * returns from it and this is the last event a streaming trace holds, naming the register.
++ */
++TRACE_EVENT(msm_gpu_fenced_write,
++		TP_PROTO(u32 offset, u32 value),
++		TP_ARGS(offset, value),
++		TP_STRUCT__entry(
++			__field(u32, offset)
++			__field(u32, value)
++			),
++		TP_fast_assign(
++			__entry->offset = offset;
++			__entry->value = value;
++			),
++		TP_printk("reg=0x%05x value=0x%08x", __entry->offset, __entry->value)
++);
++
+ TRACE_EVENT(msm_gpu_preemption_trigger,
+ 		TP_PROTO(int ring_id_from, int ring_id_to),
+ 		TP_ARGS(ring_id_from, ring_id_to),
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -76,6 +76,7 @@
+ 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
+ 	u32 status;
+ 
++	trace_msm_gpu_fenced_write(offset, value);
+ 	gpu_write(gpu, offset, value);
+ 
+ 	/* Nothing else to be done in the case of no-GMU */

@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Fri, 16 Oct 2026 15:50:00 -0700
+Subject: [PATCH] interconnect: qcom: rpmh: leave boot votes out of the sleep set in suspend
+
+The interconnects on the OnePlus 10T never reach sync_state (a consumer
+without a driver, 1dfa000.crypto), and releasing the boot votes while the
+system runs makes the A730 GMU stall (kernel/drafts/gpu-power). Every node
+therefore keeps its INT_MAX boot vote in all three RPMh buckets, and the
+sleep set holds DDR and the NoCs at their highest level whenever the
+application processors sleep: in system suspend the SoC never reached AOSS
+sleep, CX collapse or DDR self-refresh (qcom_stats aosd/cxsd/ddr all 0).
+
+Between suspend_late and resume_early, when every driver (the GPU too) is
+suspended, leave the boot vote out of the sleep bucket and commit again;
+the active and wake buckets keep it, so an awake system is unchanged.
+The floor moves to pre_aggregate so that nodes without requests keep it
+when they are aggregated again (aggregate() only runs per request); with
+an INT_MAX floor the summed value saturates the BCM votes as before.
+icc_reaggregate_boot_votes() in the core aggregates the nodes that still
+have a boot vote and calls each provider's set() once.
+---
+diff --git a/drivers/interconnect/core.c b/drivers/interconnect/core.c
+index 4aa991a..5d90408 100644
+--- a/drivers/interconnect/core.c
++++ b/drivers/interconnect/core.c
+@@ -1245,6 +1245,37 @@ void icc_sync_state(struct device *dev)
+ }
+ EXPORT_SYMBOL_GPL(icc_sync_state);
+ 
++/**
++ * icc_reaggregate_boot_votes() - aggregate every node that still has its boot vote again
++ *
++ * For providers whose aggregation of the boot vote depends on state outside the requests (qcom
++ * RPMh leaves it out of the sleep set during system suspend). Each provider's set() is called
++ * once, with its last such node; that suits providers whose set() commits every vote that
++ * pre_aggregate() queued, as RPMh does. A no-op once the interconnects are in sync state.
++ */
++void icc_reaggregate_boot_votes(void)
++{
++	struct icc_provider *p;
++	struct icc_node *n, *last;
++
++	mutex_lock(&icc_lock);
++	mutex_lock(&icc_bw_lock);
++	list_for_each_entry(p, &icc_providers, provider_list) {
++		last = NULL;
++		list_for_each_entry(n, &p->nodes, node_list) {
++			if (n->init_avg || n->init_peak) {
++				aggregate_requests(n);
++				last = n;
++			}
++		}
++		if (last && p->set)
++			p->set(last, last);
++	}
++	mutex_unlock(&icc_bw_lock);
++	mutex_unlock(&icc_lock);
++}
++EXPORT_SYMBOL_GPL(icc_reaggregate_boot_votes);
++
+ static int __init icc_init(void)
+ {
+ 	struct device_node *root;
+diff --git a/drivers/interconnect/qcom/icc-rpmh.c b/drivers/interconnect/qcom/icc-rpmh.c
+index 3b445ac..5acc477 100644
+--- a/drivers/interconnect/qcom/icc-rpmh.c
++++ b/drivers/interconnect/qcom/icc-rpmh.c
+@@ -11,6 +11,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
++#include <linux/pm.h>
+ #include <linux/slab.h>
+ 
+ #include "bcm-voter.h"
+@@ -49,9 +50,37 @@ static void qcom_icc_set_qos(struct qcom_icc_provider *qp,
+ 	}
+ }
+ 
++/*
++ * Until sync_state every node keeps the bootloader's vote (INT_MAX) as a floor, in all three
++ * buckets. In the sleep bucket that floor keeps DDR and the NoCs at their highest level while
++ * the application processors sleep, so the SoC never reaches AOSS sleep, CX collapse or DDR
++ * self-refresh in system suspend. During system suspend (from suspend_late to resume_early,
++ * when no driver is using the buses any more) the floor is left out of the sleep bucket; the
++ * active and wake buckets keep it, so an awake system is unchanged.
++ */
++static bool qcom_icc_suspended;
++
++static void qcom_icc_apply_boot_floor(struct icc_node *node, struct qcom_icc_node *qn)
++{
++	size_t i;
++
++	if (!node->init_avg && !node->init_peak)
++		return;
++
++	for (i = 0; i < QCOM_ICC_NUM_BUCKETS; i++) {
++		if (i == QCOM_ICC_BUCKET_SLEEP && READ_ONCE(qcom_icc_suspended))
++			continue;
++		qn->sum_avg[i] = max_t(u64, qn->sum_avg[i], node->init_avg);
++		qn->max_peak[i] = max_t(u64, qn->max_peak[i], node->init_peak);
++	}
++}
++
+ /**
+  * qcom_icc_pre_aggregate - cleans up stale values from prior icc_set
+  * @node: icc node to operate on
++ *
++ * Also applies the boot floor, so a node without requests keeps it when it is aggregated again
++ * (qcom_icc_aggregate() only runs for nodes with requests).
+  */
+ void qcom_icc_pre_aggregate(struct icc_node *node)
+ {
+@@ -67,6 +96,8 @@ void qcom_icc_pre_aggregate(struct icc_node *node)
+ 		qn->max_peak[i] = 0;
+ 	}
+ 
++	qcom_icc_apply_boot_floor(node, qn);
++
+ 	for (i = 0; i < qn->num_bcms; i++)
+ 		qcom_icc_bcm_voter_add(qp->voter, qn->bcms[i]);
+ }
+@@ -97,13 +128,10 @@ int qcom_icc_aggregate(struct icc_node *node, u32 tag, u32 avg_bw,
+ 			qn->sum_avg[i] += avg_bw;
+ 			qn->max_peak[i] = max_t(u32, qn->max_peak[i], peak_bw);
+ 		}
+-
+-		if (node->init_avg || node->init_peak) {
+-			qn->sum_avg[i] = max_t(u64, qn->sum_avg[i], node->init_avg);
+-			qn->max_peak[i] = max_t(u64, qn->max_peak[i], node->init_peak);
+-		}
+ 	}
+ 
++	qcom_icc_apply_boot_floor(node, qn);
++
+ 	*agg_avg += avg_bw;
+ 	*agg_peak = max_t(u32, *agg_peak, peak_bw);
+ 
+@@ -224,6 +252,33 @@ static int qcom_icc_rpmh_configure_qos(struct qcom_icc_provider *qp)
+ 	return ret;
+ }
+ 
++static int qcom_icc_set_suspended(bool suspended)
++{
++	if (READ_ONCE(qcom_icc_suspended) == suspended)
++		return 0;
++
++	WRITE_ONCE(qcom_icc_suspended, suspended);
++	icc_reaggregate_boot_votes();
++	pr_debug("interconnect: boot votes %s the sleep set\n", suspended ? "left out of" : "back in");
++
++	return 0;
++}
++
++static int qcom_icc_suspend_late(struct device *dev)
++{
++	return qcom_icc_set_suspended(true);
++}
++
++static int qcom_icc_resume_early(struct device *dev)
++{
++	return qcom_icc_set_suspended(false);
++}
++
++const struct dev_pm_ops qcom_icc_rpmh_pm_ops = {
++	LATE_SYSTEM_SLEEP_PM_OPS(qcom_icc_suspend_late, qcom_icc_resume_early)
++};
++EXPORT_SYMBOL_GPL(qcom_icc_rpmh_pm_ops);
++
+ int qcom_icc_rpmh_probe(struct platform_device *pdev)
+ {
+ 	const struct qcom_icc_desc *desc;
+diff --git a/drivers/interconnect/qcom/icc-rpmh.h b/drivers/interconnect/qcom/icc-rpmh.h
+index 09d8791..cc4c578 100644
+--- a/drivers/interconnect/qcom/icc-rpmh.h
++++ b/drivers/interconnect/qcom/icc-rpmh.h
+@@ -163,5 +163,6 @@ int qcom_icc_bcm_init(struct qcom_icc_bcm *bcm, struct device *dev);
+ void qcom_icc_pre_aggregate(struct icc_node *node);
+ int qcom_icc_rpmh_probe(struct platform_device *pdev);
+ void qcom_icc_rpmh_remove(struct platform_device *pdev);
++extern const struct dev_pm_ops qcom_icc_rpmh_pm_ops;
+ 
+ #endif
+diff --git a/drivers/interconnect/qcom/sm8450.c b/drivers/interconnect/qcom/sm8450.c
+index 54c860b..5a6496e 100644
+--- a/drivers/interconnect/qcom/sm8450.c
++++ b/drivers/interconnect/qcom/sm8450.c
+@@ -1825,6 +1825,7 @@ static struct platform_driver qnoc_driver = {
+ 		.name = "qnoc-sm8450",
+ 		.of_match_table = qnoc_of_match,
+ 		.sync_state = icc_sync_state,
++		.pm = &qcom_icc_rpmh_pm_ops,
+ 	},
+ };
+ 
+diff --git a/include/linux/interconnect-provider.h b/include/linux/interconnect-provider.h
+index 8a2f652..cd35407 100644
+--- a/include/linux/interconnect-provider.h
++++ b/include/linux/interconnect-provider.h
+@@ -130,6 +130,7 @@ int icc_provider_register(struct icc_provider *provider);
+ void icc_provider_deregister(struct icc_provider *provider);
+ struct icc_node_data *of_icc_get_from_provider(const struct of_phandle_args *spec);
+ void icc_sync_state(struct device *dev);
++void icc_reaggregate_boot_votes(void);
+ 
+ #else
+ 
+@@ -196,6 +197,8 @@ static inline struct icc_node_data *of_icc_get_from_provider(const struct of_pha
+ 	return ERR_PTR(-ENOTSUPP);
+ }
+ 
++static inline void icc_reaggregate_boot_votes(void) { }
++
+ #endif /* CONFIG_INTERCONNECT */
+ 
+ #endif /* __LINUX_INTERCONNECT_PROVIDER_H */
+-- 
+2.43.0

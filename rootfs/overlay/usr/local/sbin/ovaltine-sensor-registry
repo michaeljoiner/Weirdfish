@@ -1,0 +1,55 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# ovaltine-sensor-registry [--check | --force]   (board task #174, issue #1301)
+# UNTESTED: written 2026-11-14 on the Mac, never run on a phone.
+#
+# The sensor DSP reads its registry (parsed sensor config plus this phone's factory calibration: compass, light,
+# proximity, accelerometer and gyro bias) through hexagonrpcd from
+#   /usr/share/qcom/sm8475/OnePlus/ovaltine/sensors/registry
+# A release image ships that folder empty, because a registry belongs to one phone. This copies the phone's own
+# from its persist partition (sensors/registry/registry, where stock Android keeps it).
+#
+# persist is only ever read: the block device is switched to read-only first and stays so until the next boot, and
+# the mount is ro,noload (no journal replay). Nothing in the port writes persist.
+#   no argument  copy if the registry folder is empty (what the boot unit runs); exit 0 if it already has files
+#   --check      say what would be copied, change nothing
+#   --force      replace an existing registry (the old one is kept beside it as registry.old)
+# Exit: 0 done or nothing to do, 1 persist has no registry, 2 usage, 3 mount failed.
+set -euo pipefail
+DST=/usr/share/qcom/sm8475/OnePlus/ovaltine/sensors/registry
+DEV=/dev/disk/by-partlabel/persist
+MNT=/run/ovaltine-persist
+MODE=${1:-auto}
+case $MODE in auto|--check|--force) ;; *) sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;; esac
+log() { echo "ovaltine-sensor-registry: $*"; }
+
+have=$(find "$DST" -type f 2>/dev/null | wc -l)
+if [ "$MODE" = auto ] && [ "$have" -gt 0 ]; then log "registry already has $have files, nothing to do"; exit 0; fi
+[ -b "$DEV" ] || { log "no persist partition at $DEV"; exit 3; }
+
+cleanup() { mountpoint -q "$MNT" && umount "$MNT"; rmdir "$MNT" 2>/dev/null || true; }
+trap cleanup EXIT
+blockdev --setro "$DEV"
+mkdir -p "$MNT"
+mount -t ext4 -o ro,noload,noexec,nosuid,nodev "$DEV" "$MNT" || { log "cannot mount persist read-only"; exit 3; }
+
+SRC=""
+for d in "$MNT/sensors/registry/registry" "$MNT/sensors/registry"; do
+  # the parsed registry is a flat folder of a few hundred small files; a platform file marks the right one
+  if [ -d "$d" ] && ls "$d" 2>/dev/null | grep -q '_platform'; then SRC=$d; break; fi
+done
+[ -n "$SRC" ] || { log "persist has no sensors/registry (the phone never booted stock, or persist was wiped)"; exit 1; }
+n=$(find "$SRC" -maxdepth 1 -type f | wc -l)
+log "found $n registry files in persist"
+[ "$MODE" = --check ] && { log "check only: would copy them to $DST (now $have files)"; exit 0; }
+
+TMP=$DST.new
+rm -rf "$TMP"; mkdir -p "$TMP"
+find "$SRC" -maxdepth 1 -type f -exec cp --no-preserve=ownership -t "$TMP" {} +
+got=$(find "$TMP" -type f | wc -l)
+[ "$got" = "$n" ] || { log "copied $got of $n files, leaving the registry as it was"; rm -rf "$TMP"; exit 3; }
+chown -R fastrpc:fastrpc "$TMP" 2>/dev/null || true
+chmod 755 "$TMP"; chmod 600 "$TMP"/* 2>/dev/null || true
+if [ "$have" -gt 0 ]; then rm -rf "$DST.old"; mv "$DST" "$DST.old"; else rmdir "$DST" 2>/dev/null || rm -rf "$DST"; fi
+mv "$TMP" "$DST"
+log "installed $got files from this phone's persist partition"

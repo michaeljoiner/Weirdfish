@@ -1,0 +1,23 @@
+[Unit]
+Description=On-phone flight recorder that survives freezes (GPU, power, IRQ tracepoints to /var/lib/phone-flight; crash copies in /var/lib/phone-crash) (#119)
+# After the reset classification, so a crash copy can include it. No wake locks or inhibitors: it never holds suspend.
+After=ovaltine-reset-reason.service local-fs.target
+ConditionPathIsDirectory=/sys/kernel/tracing/instances
+# Off switch (#143): touch /etc/ovaltine/flightd.off (then systemctl stop phone-flightd). Release images do not enable
+# the unit at all (build-rootfs.sh). Its cost while on: one fdatasync about once a second while events flow (screen on).
+ConditionPathExists=!/etc/ovaltine/flightd.off
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/ovaltine/phone-flightd
+KillSignal=SIGTERM
+TimeoutStopSec=5
+Restart=on-failure
+RestartSec=10
+Nice=10
+UMask=0022
+IOSchedulingClass=idle
+SyslogIdentifier=flightd
+
+[Install]
+WantedBy=multi-user.target

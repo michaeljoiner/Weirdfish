@@ -1,0 +1,16 @@
+[Unit]
+Description=Fingerprint daemon (fprintd API over the JIIOV sensor backend; starts on demand through D-Bus)
+# Docs: ~/phone/docs/FINGERPRINT-BACKEND.md
+# The real fprintd would fight for the bus name. Never install or enable it next to this one.
+Conflicts=fprintd.service
+
+[Service]
+Type=dbus
+BusName=net.reactivated.Fprint
+ExecStart=/usr/local/sbin/fpjvd
+# No Install section: D-Bus activation starts it (net.reactivated.Fprint.service) and it exits when idle.
+# The backend (child process) needs /dev/tee0, a read-only mount of persist and sensor power, so no sandboxing
+# that hides devices or mounts here. fpjvd closes the backend itself on stop; the cgroup kill is the backstop.
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20

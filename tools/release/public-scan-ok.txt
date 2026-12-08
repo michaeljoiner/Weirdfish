@@ -1,0 +1,44 @@
+# public-scan-ok.txt: scan hits a person has read and found harmless. "KIND path  reason"; KIND is the first word of
+# the check's name in tools/release/public-tree (hardware, IMEI-like, Mac, private, token, owner). Keep the reason honest.
+hardware rootfs/overlay/usr/lib/ovaltine/ovaltine-macs      all-zero and all-ff sentinels, a format example
+hardware initramfs/init                                      fixed locally administered USB network addresses, same on every phone
+hardware kernel/drafts/release/a/initramfs/init              same
+hardware kernel/drafts/release/b/initramfs/init              same
+hardware phone-seed/shell/location.mjs                       all-zero sentinel
+hardware phone-seed/docs/RECIPES.md                          AA:BB:CC placeholder
+hardware phone-seed/shell/test/bluetooth.test.mjs         made-up 00:11:22:33:44:xx test addresses (2026-11-21, #304)
+Mac rootfs/release.sh                                        the pattern its own symlink check looks for
+Mac tools/release/public-tree                                the pattern this scan looks for
+Mac docs/RELEASE-CHECKLIST.md                                names the pattern
+private phone-seed/shell/test/calendar.test.mjs              test fixture addresses
+private phone-seed/shell/test/webapps-inspect.test.mjs       test fixture address
+private phone-seed/shell/test/accounts.test.mjs              test fixture address
+# phone-bugreport's redaction self-test (2026-11-20, #240): its made-up address, numbers and token are joined from pieces
+# at run time, so no scan matches and it needs no entry here. The two long numbers are the usual documentation examples,
+# the address ends 12:34:56, the tokens are counting patterns; none is in private/release-deny.txt.
+# owner: the owner's first name and the private tracker's name (#332), and the owner identity patterns (#334). Since #334
+# (owner, 11/22) no file may carry them, the legal notices included; only
+# upstream third-party data where the word is somebody else's.
+owner keyboard/data/en.words                                     upstream word list (SCOWL, FrequencyWords): a common given name and its derivatives, not the owner
+owner assistant/helper/phone-voxd.c                          env var naming the transducer's joiner network (a sherpa-onnx term, #347), not the owner
+# #334 (2026-11-22): new checks. personal: upstream authors' addresses in third-party patch headers and a PKGBUILD.
+personal kernel/patches/0027-media-qcom-camss-Initialize-lanes-after-lane-configu.patch   upstream co-author's sign-off (lore.kernel.org)
+personal kernel/patches/0032-media-qcom-camss-csiphy-3ph-add-SM8450-C-PHY-init.patch       upstream author credited in a comment
+personal kernel/patches/0033-media-qcom-camss-csid-680-Select-C-PHY-in-the-receiv.patch    upstream author's From and sign-off
+personal packages/hexagonrpcd/PKGBUILD                                upstream AUR maintainer line
+tailnet phone-seed/shell/test/calendar.test.mjs                       its first CGNAT address is one of the private ranges the URL guard must refuse
+tailnet phone-seed/shell/test/pair.test.mjs                           its made-up tailscale0 address is one the LAN-address filter must drop (#69)
+location phone-seed/shell/test/location.test.mjs                      a public landmark (Golden Gate Bridge), not a home; replaced the old fixture in #334
+location phone-seed/shell/test/assistant.test.mjs                     made-up 12.3456, 65.4321 counting digits
+# #3 (2026-11-28): CI publishes tools/test-*.sh. Reasons say what the values are without repeating them.
+IMEI-like tools/test-phone-cellular-report.sh                 fake modem report: the standard documentation example IMEI and made-up IMSI, ICCID and EID
+hardware tools/test-phone-cellular-report.sh                  made-up locally administered 02:11:22... address in the fake modem report
+private tools/test-phone-cellular-report.sh                   fake carrier DNS in the 10/8 range that the redaction test checks is removed (lines 97, 120)
+private tools/test-ovaltine-wifi-reset.sh                     dry-run gateway in the 192.168/16 range; nothing is contacted (line 23)
+brand keyboard/data/en.words                                 English dictionary words (the word list), not the product
+brand keyboard/data/emoji.txt                                an emoji name that is an English word
+brand keyboard/data/emoji-kw.txt                             English keywords of emoji
+brand phone-seed/share/applications/mpv.desktop              an audio MIME type name copied from upstream mpv
+brand rootfs/overlay/usr/local/share/applications/mpv.desktop same
+private phone-seed/shell/test/pair.test.mjs                  test fixture address (a neutral address since #80, not the phone's)
+private phone-seed/shell/ui/pairsheet.js                     the pairing sheet's preview address (a neutral address since #80, not the phone's)

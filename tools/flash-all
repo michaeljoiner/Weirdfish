@@ -1,0 +1,115 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# flash-all: phone in ABL fastboot -> root image to userdata, current
+# boot images to both slots (A = stable, B = test), boot slot B.
+# Wipes userdata (the Linux root) by design. dtbo/vbmeta untouched.
+# Phone: $OVALTINE_SERIAL, tmp/phone.serial or the only phone in fastboot (tools/lib-phone-serial.sh).
+#
+#   RELEASE=1 tools/flash-all            an image you built: rootfs/out-release and out/ (docs/INSTALL.md section 9)
+#   tools/flash-all --release DIR        a downloaded release: the folder with its files and SHA256SUMS (section 9.1)
+#   tools/flash-all --release DIR --check   check (and join and unpack) the release, flash nothing, no phone needed
+#
+# --release checks every file against the release's SHA256SUMS, joins a split root image (.zst.partNN) and unpacks
+# it with zstd when ovaltine-root.img isn't there yet, checks the unpacked image too, and then flashes the release's
+# own boot and vendor_boot images (a release's vendor_boot is the release one, without USB root shells).
+# Checksums: sha256sum (Linux, WSL) or shasum -a 256 (macOS), whichever is there.
+set -uo pipefail
+PORT=$(cd "$(dirname "$0")/.." && pwd)
+REL_DIR="" CHECK=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --release) REL_DIR=${2:-}; case "$REL_DIR" in ""|-*) echo "--release needs the release folder: tools/flash-all --release DIR [--check]"; exit 2 ;; esac; shift ;;
+    --check) CHECK=1 ;;
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "flash-all: unknown option $1 (--help)"; exit 2 ;;
+  esac
+  shift
+done
+[ "$CHECK" = 1 ] && [ -z "$REL_DIR" ] && { echo "--check goes with --release DIR"; exit 2; }
+
+# sha256 of one file; "sumcheck FILE" checks a sums file in the current folder, every listed file must be there;
+# "sumcheck_present FILE" skips the lines of missing files (a release folder needn't hold every optional asset)
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256() { sha256sum "$1" | awk '{print $1}'; }
+  sumcheck() { sha256sum -c --quiet "$1"; }
+  sumcheck_present() { sha256sum -c --ignore-missing --quiet "$1"; }
+elif command -v shasum >/dev/null 2>&1; then
+  sha256() { shasum -a 256 "$1" | awk '{print $1}'; }
+  sumcheck() { shasum -a 256 -c --quiet "$1"; }
+  sumcheck_present() { shasum -a 256 -c --ignore-missing --quiet "$1"; }
+else
+  echo "no sha256sum or shasum"; exit 2
+fi
+
+if [ -n "$REL_DIR" ]; then
+  [ -d "$REL_DIR" ] && [ -f "$REL_DIR/SHA256SUMS" ] || { echo "no SHA256SUMS in $REL_DIR (the folder with the release files)"; exit 1; }
+  REL_DIR=$(cd "$REL_DIR" && pwd)
+  # the sum SHA256SUMS gives for NAME (sha256sum's "HASH  NAME" or "HASH *NAME")
+  want_sum() { awk -v n="$1" '{f=$2; sub(/^\*/, "", f); if (f == n) {print tolower($1); exit}}' "$REL_DIR/SHA256SUMS"; }
+  # NAME must be listed and match
+  check_one() {
+    local w h
+    w=$(want_sum "$1"); [ -n "$w" ] || { echo "SHA256SUMS has no line for $1"; return 1; }
+    [ -f "$REL_DIR/$1" ] || { echo "missing $1"; return 1; }
+    h=$(sha256 "$REL_DIR/$1")
+    [ "$w" = "$h" ] || { echo "$1: checksum mismatch (download it again)"; return 1; }
+  }
+  boots=$(cd "$REL_DIR" && ls weirdfish-*-boot.img 2>/dev/null | grep -v vendor_boot)
+  [ "$(echo "$boots" | grep -c .)" = 1 ] || { echo "expected one weirdfish-<version>-boot.img in $REL_DIR, found: $(echo $boots)"; exit 1; }
+  VER=${boots#weirdfish-}; VER=${VER%-boot.img}
+  BOOT=weirdfish-$VER-boot.img VBOOT=weirdfish-$VER-vendor_boot.img ZST=weirdfish-$VER-root.img.zst
+  echo "release $VER in $REL_DIR"
+  # the downloaded files; the joined .zst and ovaltine-root.img are made here and checked one by one below
+  DL=$(mktemp); trap 'rm -f "$DL"' EXIT
+  awk -v z="$ZST" '{f=$2; sub(/^\*/, "", f); if (f != z && f != "ovaltine-root.img") print}' "$REL_DIR/SHA256SUMS" > "$DL"
+  (cd "$REL_DIR" && sumcheck_present "$DL") || { echo "a downloaded file doesn't match SHA256SUMS: download it again; nothing flashed"; exit 1; }
+  check_one "$BOOT" && check_one "$VBOOT" || exit 1
+  if [ ! -f "$REL_DIR/ovaltine-root.img" ]; then
+    if [ ! -f "$REL_DIR/$ZST" ]; then
+      parts=$(cd "$REL_DIR" && ls "$ZST".part* 2>/dev/null)
+      [ -n "$parts" ] || { echo "no $ZST, no $ZST.partNN and no ovaltine-root.img in $REL_DIR"; exit 1; }
+      for p in $parts; do check_one "$p" || exit 1; done
+      echo "joining $(echo $parts | wc -w | tr -d ' ') parts into $ZST"
+      (cd "$REL_DIR" && cat $parts > "$ZST.tmp" && mv "$ZST.tmp" "$ZST") || { echo "join failed (disk full?)"; exit 1; }
+    fi
+    check_one "$ZST" || exit 1
+    command -v zstd >/dev/null 2>&1 || { echo "zstd is needed to unpack $ZST (apt install zstd, brew install zstd)"; exit 1; }
+    echo "unpacking $ZST to ovaltine-root.img (sparse; a few minutes)"
+    zstd -q -d "$REL_DIR/$ZST" -o "$REL_DIR/ovaltine-root.img.tmp" && mv "$REL_DIR/ovaltine-root.img.tmp" "$REL_DIR/ovaltine-root.img" \
+      || { rm -f "$REL_DIR/ovaltine-root.img.tmp"; echo "unpack failed (disk full? the image needs about 5 GB, more without sparse files)"; exit 1; }
+  fi
+  check_one ovaltine-root.img || { echo "(delete $REL_DIR/ovaltine-root.img and run this again to unpack it afresh)"; exit 1; }
+  ROOT_IMG=$REL_DIR/ovaltine-root.img BOOT_IMG=$REL_DIR/$BOOT VB_IMG=$REL_DIR/$VBOOT
+  echo "release files OK"
+  [ "$CHECK" = 1 ] && { echo "FLASH_ALL_CHECKED (nothing flashed)"; exit 0; }
+else
+  # RELEASE=1: the image from rootfs/release.sh (rootfs/out-release) and vendor_boot-release.img (ovaltine.release=1)
+  RELEASE=${RELEASE:-0}
+  if [ "$RELEASE" = 1 ]; then ROOTFS=${ROOTFS:-$PORT/rootfs/out-release}; VB=vendor_boot-release.img; else ROOTFS=${ROOTFS:-$PORT/rootfs/out}; VB=vendor_boot.img; fi
+  want=$(awk '{print $1}' "$ROOTFS/SHA256SUMS")
+  have=$(sha256 "$ROOTFS/ovaltine-root.img")
+  [ "$want" = "$have" ] || { echo "rootfs hash mismatch"; exit 1; }
+  (cd "$PORT/out" && sumcheck SHA256SUMS >/dev/null) || { echo "boot images hash mismatch"; echo "(a downloaded release has no out/SHA256SUMS: use tools/flash-all --release <folder>, docs/INSTALL.md section 9)"; exit 1; }
+  if [ "$RELEASE" = 1 ]; then (cd "$PORT/out" && sumcheck SHA256SUMS.release >/dev/null 2>&1) || { echo "no or bad vendor_boot-release.img"; exit 1; }; fi
+  ROOT_IMG=$ROOTFS/ovaltine-root.img BOOT_IMG=$PORT/out/boot.img VB_IMG=$PORT/out/$VB
+fi
+
+for f in "$ROOT_IMG" "$BOOT_IMG" "$VB_IMG"; do [ -s "$f" ] || { echo "missing $f; nothing flashed"; exit 1; }; done
+
+. "$PORT/tools/lib-phone-serial.sh"
+phone_serial_init || true
+phone_in_fastboot || { echo "not in fastboot"; exit 2; }
+phone_fastboot_verify   # a 10T (product taro, this serial) or nothing is flashed (#204)
+S=$SER
+echo "phone serial $S"
+# Each step's last line; a failed step stops here, before the slot switch and the reboot.
+fb() { local out rc; out=$(fastboot -s "$S" "$@" 2>&1); rc=$?; echo "$out" | tail -1
+  [ $rc = 0 ] || { echo "fastboot $* failed (rc $rc); stopped. Nothing after it ran: see docs/INSTALL.md section 12"; exit 1; }; }
+fb flash userdata "$ROOT_IMG"
+for slot in a b; do
+  fb flash boot_$slot "$BOOT_IMG"
+  fb flash vendor_boot_$slot "$VB_IMG"
+done
+fb --set-active=b
+fb reboot
+echo FLASH_ALL_DONE

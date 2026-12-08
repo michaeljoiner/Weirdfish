@@ -1,0 +1,27 @@
+From: isp lane <isp@ovaltine.local>
+Subject: [PATCH] arm64: dts: qcom: sm8450: map the full IFE register window
+
+The camss node maps 0x4000 bytes of each full IFE (vfe0..2). That covers the
+top and the bus write masters, but not the pixel path modules (demux, WB gain,
+demosaic, colour transform, downscalers, crop/round/clamp, stats) at 0x3900 to
+0xc1ff. The vendor device tree of the OnePlus 10T (SM8475, same Titan 680 IFE)
+maps 0xf000 per IFE. The three windows stay disjoint (0xac62000, 0xac71000 and
+0xac80000 are 0xf000 apart) and end before SFE0 at 0xac9e000.
+
+Needed by the IFE pixel path (NV12 output); RDI capture is unchanged.
+
+--- a/arch/arm64/boot/dts/qcom/sm8450.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8450.dtsi
+@@ -3409,9 +3409,9 @@
+ 			      <0 0x0acea000 0 0x2000>,
+ 			      <0 0x0acec000 0 0x2000>,
+ 			      <0 0x0acee000 0 0x2000>,
+-			      <0 0x0ac62000 0 0x4000>,
+-			      <0 0x0ac71000 0 0x4000>,
+-			      <0 0x0ac80000 0 0x4000>,
++			      <0 0x0ac62000 0 0xf000>,
++			      <0 0x0ac71000 0 0xf000>,
++			      <0 0x0ac80000 0 0xf000>,
+ 			      <0 0x0acc7000 0 0x2000>,
+ 			      <0 0x0accb000 0 0x2000>;
+ 			reg-names = "csid0",

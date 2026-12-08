@@ -1,0 +1,14 @@
+[Unit]
+Description=Kernel log to the development Mac over UDP (netconsole, #158); a no-op without /etc/ovaltine/netconsole.conf
+ConditionPathExists=/etc/ovaltine/netconsole.conf
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/phone-netconsole
+ExecStop=/usr/local/sbin/phone-netconsole --off
+
+[Install]
+WantedBy=multi-user.target

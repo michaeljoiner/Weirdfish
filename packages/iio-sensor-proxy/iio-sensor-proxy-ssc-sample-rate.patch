@@ -1,0 +1,64 @@
+diff --git a/src/drv-ssc-accel.c b/src/drv-ssc-accel.c
+index 4130657..0f4f958 100644
+--- a/src/drv-ssc-accel.c
++++ b/src/drv-ssc-accel.c
+@@ -17,6 +17,18 @@
+ #include <stdlib.h>
+ #include <gio/gio.h>
+ #include <libssc-sensor.h>
++
++/*
++ * Screen orientation needs a few readings a second, not the sensor's
++ * top rate (the OnePlus 10T advertises one that cost about 25 wakeups a
++ * second).
++ * Clients that need fast data (games, a level) open the sensor through
++ * libssc themselves with their own requested-sample-rate.
++ */
++#define SSC_PROXY_SAMPLE_RATE_HZ 5.0f
++#ifndef SSC_SENSOR_REQUESTED_SAMPLE_RATE
++#define SSC_SENSOR_REQUESTED_SAMPLE_RATE "requested-sample-rate"
++#endif
+ #include <libssc-sensor-accelerometer.h>
+ 
+ typedef struct DrvData {
+@@ -113,6 +125,9 @@ ssc_accelerometer_set_polling (SensorDevice *sensor_device, gboolean state)
+ 							     G_CALLBACK (measurement_cb),
+ 							     sensor_device);
+ 		/* Enable sensor */
++		g_object_set (drv_data->sensor,
++		              SSC_SENSOR_REQUESTED_SAMPLE_RATE, SSC_PROXY_SAMPLE_RATE_HZ,
++		              NULL);
+ 		if (!ssc_sensor_accelerometer_open_sync (drv_data->sensor, NULL, &error)) {
+ 			g_warning ("Opening SSC accelerometer sensor failed: %s", error->message);
+ 			return;
+diff --git a/src/drv-ssc-compass.c b/src/drv-ssc-compass.c
+index 3b1a5c1..35ec80f 100644
+--- a/src/drv-ssc-compass.c
++++ b/src/drv-ssc-compass.c
+@@ -16,6 +16,16 @@
+ #include <stdlib.h>
+ #include <gio/gio.h>
+ #include <libssc-sensor.h>
++
++/*
++ * A heading shown to the user needs a few readings a second.
++ * Clients that need fast data (games, a level) open the sensor through
++ * libssc themselves with their own requested-sample-rate.
++ */
++#define SSC_PROXY_SAMPLE_RATE_HZ 5.0f
++#ifndef SSC_SENSOR_REQUESTED_SAMPLE_RATE
++#define SSC_SENSOR_REQUESTED_SAMPLE_RATE "requested-sample-rate"
++#endif
+ #include <libssc-sensor-compass.h>
+ 
+ typedef struct DrvData {
+@@ -94,6 +104,9 @@ ssc_compass_set_polling (SensorDevice *sensor_device, gboolean state)
+ 							     sensor_device);
+ 
+ 		/* Enable sensor */
++		g_object_set (drv_data->sensor,
++		              SSC_SENSOR_REQUESTED_SAMPLE_RATE, SSC_PROXY_SAMPLE_RATE_HZ,
++		              NULL);
+ 		if (!ssc_sensor_compass_open_sync (drv_data->sensor, NULL, &error))
+ 			g_warning ("Opening SSC compass sensor failed: %s", error->message);
+ 	} else {

@@ -1,0 +1,4 @@
+# The shell (user phoneuser, group input) keeps one virtual keyboard open on /dev/uinput to send
+# Back (Alt+Left, Escape) as real key presses: Hyprland handles modifiers from the Wayland
+# virtual-keyboard protocol (wtype) unreliably, a uinput device is treated like hardware.
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"

@@ -1,0 +1,55 @@
+From 3d23a8ebe1b823d2489408e2d49d64f48d30bbd6 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 17:56:38 -0700
+Subject: [PATCH 3/9] dt-bindings: soc: qcom: pmic-glink: add the OnePlus
+ SM8475 charger firmware
+
+The OnePlus 10T (SM8475) runs OnePlus's own charger firmware on the ADSP.
+It speaks the SM8450 pmic_glink protocol, but leaves the USB input limit,
+the PD voltage and the host mode VBUS boost to the host, and sends OEM
+notifications. Give it its own compatible, with the SM8450 one as the
+fallback, plus the two things such a board describes: the connector
+protection as a cooling device (#cooling-cells) and the VBUS boost as a
+regulator node that the connector names as its vbus-supply.
+---
+ .../bindings/soc/qcom/qcom,pmic-glink.yaml      | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/soc/qcom/qcom,pmic-glink.yaml b/Documentation/devicetree/bindings/soc/qcom/qcom,pmic-glink.yaml
+index 16ad4f5..b0bc443 100644
+--- a/Documentation/devicetree/bindings/soc/qcom/qcom,pmic-glink.yaml
++++ b/Documentation/devicetree/bindings/soc/qcom/qcom,pmic-glink.yaml
+@@ -32,6 +32,10 @@ properties:
+               - qcom,sm8450-pmic-glink
+               - qcom,sm8550-pmic-glink
+           - const: qcom,pmic-glink
++      - items:
++          - const: oneplus,sm8475-pmic-glink
++          - const: qcom,sm8450-pmic-glink
++          - const: qcom,pmic-glink
+       - items:
+           - enum:
+               - qcom,hawi-pmic-glink
+@@ -59,6 +63,19 @@ properties:
+   '#size-cells':
+     const: 0
+ 
++  '#cooling-cells':
++    description:
++      The OnePlus charger firmware's USB connector protection, as a cooling
++      device that thermal zones on the connector thermistors switch on.
++    const: 2
++
++  usb-vbus-regulator:
++    $ref: /schemas/regulator/regulator.yaml#
++    description:
++      The PMIC VBUS boost for USB host mode on firmware that leaves it to the
++      host (OnePlus), referenced by the connector's vbus-supply.
++    unevaluatedProperties: false
++
+   orientation-gpios:
+     description: Array of input gpios for the Type-C connector orientation indication.
+       The GPIO indication is used to detect the orientation of the Type-C connector.
+-- 
+2.50.1 (Apple Git-155)
+

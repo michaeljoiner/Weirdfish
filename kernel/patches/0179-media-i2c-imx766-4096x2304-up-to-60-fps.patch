@@ -1,0 +1,113 @@
+From: camera lane (board #107), 2026-11-08
+Subject: [PATCH] media: i2c: imx766: 4096x2304 up to 60 fps (stock mode 4)
+
+The stock Qtech module list has a 4096x2304 2x2 binned mode at 60 fps (mode 4): mode 3's registers with faster
+PLLs (vt_sys_clk_div 4 -> 2, VT multiplier 290 -> 220, OP multiplier 228 -> 261) and frame length 2404. Its C-PHY
+rate is 1252.8 Msym/s per trio (2864 Mbit/s), a little above the 2048x1536 mode's 1176 Msym/s that runs today, so it
+does not need the 2.2 to 2.5 Gsym/s of the 50 MP and 4096x3072 at 60 modes.
+
+One mode covers 30 and 60 fps: the frame length comes from V4L2_CID_VBLANK (default vts 4808, 30 fps; minimum vts
+2404, 60 fps), so the 30 fps 4K video keeps working with the same mode and a 60 fps capture only lowers the
+blanking (libcamera 0029: LIBCAMERA_SIMPLE_MAX_FRAME_US=16667). It sits ahead of stock mode 3 in the table and is
+offered instead of it when the DT lists link frequency 626400000; without that the driver is unchanged.
+
+Not built or run: draft for the morning kernel. Applies after 0162.
+---
+diff --git a/drivers/media/i2c/imx766.c b/drivers/media/i2c/imx766.c
+--- a/drivers/media/i2c/imx766.c
++++ b/drivers/media/i2c/imx766.c
+@@ -39,6 +39,8 @@
+  * a C-PHY link is half the symbol rate:
+  *   4096x3072: 19.2 / 2 * 239 / 2 = 1147.2 Msym/s, link 573.6 MHz
+  *   4096x2304: 19.2 / 2 * 228 / 2 = 1094.4 Msym/s, link 547.2 MHz
++ *   4096x2304 up to 60 fps (stock mode 4): 19.2 / 2 * 261 / 2 =
++ *                                    1252.8 Msym/s, link 626.4 MHz
+  *   2048x1536: 19.2 / 2 * 245 / 2 = 1176.0 Msym/s, link 588.0 MHz
+  *   slow 4096x3072 (0x030b = 4):     573.6 Msym/s, link 286.8 MHz
+  *   8192x6144 (stock mode 0, 1x1, 0x030b = 1): 19.2 / 2 * 264 / 1 =
+@@ -50,12 +52,15 @@
+ #define IMX766_PIXEL_RATE_2X2		1484800000ULL
+ #define IMX766_PIXEL_RATE_4X4		2252800000ULL
+ #define IMX766_PIXEL_RATE_FULL		1751040000ULL
++/* stock mode 4's VT PLL: 19.2 / 3 * 220 / 5 * 16 / 2 (the 4x4 mode's rate) */
++#define IMX766_PIXEL_RATE_2X2_60	2252800000ULL
+ 
+ #define IMX766_LINK_FREQ_574M		573600000ULL
+ #define IMX766_LINK_FREQ_547M		547200000ULL
+ #define IMX766_LINK_FREQ_588M		588000000ULL
+ #define IMX766_LINK_FREQ_287M		286800000ULL
+ #define IMX766_LINK_FREQ_1267M		1267200000ULL
++#define IMX766_LINK_FREQ_626M		626400000ULL
+ 
+ enum {
+ 	IMX766_LINK_FREQ_574M_INDEX,
+@@ -63,6 +68,7 @@
+ 	IMX766_LINK_FREQ_588M_INDEX,
+ 	IMX766_LINK_FREQ_287M_INDEX,
+ 	IMX766_LINK_FREQ_1267M_INDEX,
++	IMX766_LINK_FREQ_626M_INDEX,
+ };
+ 
+ #define IMX766_REG_CHIP_ID		CCI_REG16(0x0016)
+@@ -117,7 +123,7 @@
+  */
+ #define IMX766_MIN_OFF_US		(500 * USEC_PER_MSEC)
+ 
+-#define IMX766_NUM_MODES		5
++#define IMX766_NUM_MODES		6
+ 
+ #define to_imx766(_sd)			container_of(_sd, struct imx766, sd)
+ 
+@@ -127,6 +133,7 @@
+ 	[IMX766_LINK_FREQ_588M_INDEX] = IMX766_LINK_FREQ_588M,
+ 	[IMX766_LINK_FREQ_287M_INDEX] = IMX766_LINK_FREQ_287M,
+ 	[IMX766_LINK_FREQ_1267M_INDEX] = IMX766_LINK_FREQ_1267M,
++	[IMX766_LINK_FREQ_626M_INDEX] = IMX766_LINK_FREQ_626M,
+ };
+ 
+ /*
+@@ -961,6 +968,20 @@
+ static const struct cci_reg_sequence imx766_4096x3072_slow_fixup[] = {
+ 	{ CCI_REG8(0x030b), 0x04 },	/* op_sys_clk_div */
+ 	{ CCI_REG16(0x0342), 0x7a00 },	/* line_length_pck 31232 */
++};
++
++/*
++ * Stock mode 4: 4096x2304, 2x2 binned, 60 fps. The stock list is mode 3's with
++ * faster PLLs (vt_sys_clk_div 4 -> 2, VT multiplier 290 -> 220, OP multiplier
++ * 228 -> 261) and frame length 2404 instead of 3168; the frame length comes
++ * from the vertical blanking control here, so one mode covers 30 fps (the
++ * default, vts 4808) down to 60 fps (vts 2404). 2864 Mbit/s per trio, a little
++ * above the 2048x1536 mode's 2688.
++ */
++static const struct cci_reg_sequence imx766_4096x2304_60_fixup[] = {
++	{ CCI_REG8(0x0303), 0x02 },	/* vt_sys_clk_div */
++	{ CCI_REG16(0x0306), 0x00dc },	/* vt_pll_multiplier 220 */
++	{ CCI_REG16(0x030e), 0x0105 },	/* op_pll_multiplier 261 */
+ };
+ 
+ /*
+@@ -1070,6 +1091,23 @@
+ 		.reg_list = IMX766_REG_LIST(imx766_4096x3072_regs),
+ 	},
+ 	{
++		/*
++		 * Stock mode 4: 2x2 binned, 16:9 crop, 30 fps by default, 60 fps
++		 * with the smallest blanking. Ahead of mode 3, which has the same
++		 * size: offered instead of it when the DT lists 626400000.
++		 */
++		.width = 4096,
++		.height = 2304,
++		.hts = 15616,
++		.vts = 4808,
++		.vts_min = 2404,
++		.pixel_rate = IMX766_PIXEL_RATE_2X2_60,
++		.link_freq_index = IMX766_LINK_FREQ_626M_INDEX,
++		.crop = { 0, 768, 8192, 4608 },
++		.reg_list = IMX766_REG_LIST(imx766_4096x2304_regs),
++		.fixup = IMX766_REG_LIST(imx766_4096x2304_60_fixup),
++	},
++	{
+ 		/* Stock mode 3: 2x2 binned, 16:9 crop, 30 fps */
+ 		.width = 4096,
+ 		.height = 2304,

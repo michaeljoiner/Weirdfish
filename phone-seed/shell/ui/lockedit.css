@@ -1,0 +1,226 @@
+/* The lock screen editor (board #43, lockedit.js) and what it adds to the lock: the clock's tint and weight and the
+   widget row under the clock. Loaded after clocks.css and locklayouts.css, so the owner's weight wins over a style's. */
+
+/* ---- the clock's tint (appearance lockTint; lock.js applyTint): the clock, the date and the widget row ---- */
+html.locker[data-lock-tint] #lock :is(#lock-clock, #lock-date, #lock-widgets) { color: var(--lock-tint); }
+html.locker[data-lock-tint] #lock #lock-clock.clk-outline { color: transparent; -webkit-text-stroke-color: var(--lock-tint); }
+
+/* ---- the clock's weight (appearance lockWeight; Geist styles only, lock.js applyWeight) ---- */
+html.locker[data-lock-weight] #lock #lock-clock:is(.clk-stacked, .clk-classic, .clk-thin, .clk-bold, .clk-mono, .clk-outline) { font-weight: var(--clk-w); }
+html.locker[data-lock-weight] #lock #lock-clock.fit-heavy:is(.clk-stacked, .clk-classic, .clk-thin, .clk-bold, .clk-mono, .clk-outline) { font-weight: max(var(--clk-w), 300); }
+
+/* ---- the widget row (appearance lockWidgets; lock.js renderWidgets): small glass tiles under the clock ---- */
+html.locker #lock .lock-widgets { display: flex; gap: calc(8px * var(--u)); margin: calc(10px * var(--u)) auto 0; width: fit-content; max-width: 100%;
+  --t: min(var(--text-scale, 1), 1.1); color: var(--fit-fg, #fff); }
+html.locker #lock .lock-widgets[hidden] { display: none; }
+html.locker #lock .lw { width: calc(68px * var(--u)); height: calc(60px * var(--u)); border-radius: calc(18px * var(--u)); display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: calc(2px * var(--u)); background: rgba(255,255,255,0.14); border: 1px solid rgba(255,255,255,0.16);
+  -webkit-backdrop-filter: blur(14px) saturate(1.4); backdrop-filter: blur(14px) saturate(1.4); text-shadow: none; overflow: hidden; }
+html.locker[data-lock-glass="off"] #lock .lw { -webkit-backdrop-filter: none; backdrop-filter: none; background: rgba(28,28,28,0.62); }
+html.locker #lock .lw b { font-size: calc(19px * var(--t)); font-weight: 650; line-height: 1; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+html.locker #lock .lw small { font-size: calc(10.5px * var(--t)); font-weight: 600; line-height: 1.1; opacity: 0.78; letter-spacing: 0.04em; text-transform: uppercase;
+  max-width: 92%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html.locker #lock .lw .lw-ic { width: calc(17px * var(--u)); height: calc(17px * var(--u)); background: currentColor; -webkit-mask: var(--g) center / contain no-repeat; mask: var(--g) center / contain no-repeat; }
+html.locker #lock .lw-date small { color: #ff6b5e; opacity: 1; }
+html.locker[data-lock-tint] #lock .lw-date small { color: inherit; opacity: 0.85; }
+html.locker #lock .lw-date b { font-size: calc(24px * var(--t)); font-weight: 600; }
+html.locker #lock .lw-batt { position: relative; }
+html.locker #lock .lw-batt::before { content: ""; position: absolute; width: calc(44px * var(--u)); height: calc(44px * var(--u)); border-radius: 50%;
+  background: conic-gradient(currentColor calc(var(--p, 0) * 1%), rgba(255,255,255,0.22) 0);
+  -webkit-mask: radial-gradient(circle, transparent calc(17px * var(--u)), #000 calc(17.5px * var(--u))); mask: radial-gradient(circle, transparent calc(17px * var(--u)), #000 calc(17.5px * var(--u))); }
+html.locker #lock .lw-batt.low::before { background: conic-gradient(#ff453a calc(var(--p, 0) * 1%), rgba(255,255,255,0.22) 0); }
+html.locker #lock .lw-batt b { font-size: calc(15px * var(--t)); }
+html.locker #lock .lw-batt small { display: none; }
+html.locker #lock .lw-batt.chg b::after { content: ""; display: inline-block; width: 0.55em; height: 0.8em; margin-left: 1px; background: currentColor;
+  -webkit-mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M13.5 1.5L4.5 14h6l-1 8.5 9-12.5h-6z'/></svg>") center / contain no-repeat;
+  mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M13.5 1.5L4.5 14h6l-1 8.5 9-12.5h-6z'/></svg>") center / contain no-repeat; }
+html.locker #lock .lw-alarm .lw-ic { --g: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='13' r='7.5'/><path d='M12 9.5V13l2.5 1.6M4.5 4.5l3 -2.2M19.5 4.5l-3 -2.2'/></svg>"); }
+html.locker #lock .lw-alarm.none b { font-size: calc(13px * var(--t)); opacity: 0.8; }
+html.locker #lock .lw-weather .lw-ic { --g: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='4.2'/><path d='M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6'/></svg>"); }
+html.locker #lock .lw-weather.cloud .lw-ic { --g: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><path d='M7 18.5h10a4 4 0 0 0 .6-7.95A5.5 5.5 0 0 0 7 10.7 3.9 3.9 0 0 0 7 18.5z'/></svg>"); }
+html.locker #lock .lw-weather.rain .lw-ic { --g: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><path d='M7 15h10a4 4 0 0 0 .6-7.95A5.5 5.5 0 0 0 7 7.2 3.9 3.9 0 0 0 7 15zM8.5 18l-1 3M12.5 18l-1 3M16.5 18l-1 3'/></svg>"); }
+html.locker #lock .lw-weather.snow .lw-ic { --g: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round'><path d='M12 2.5v19M3.8 7.2l16.4 9.6M3.8 16.8l16.4-9.6'/></svg>"); }
+/* the editor's empty slot: "+" where the row will be */
+html.locker #lock .lw-add { width: auto; padding: 0 calc(16px * var(--u)); flex-direction: row; gap: calc(6px * var(--u)); background: rgba(255,255,255,0.10); border-style: dashed;
+  border-color: rgba(255,255,255,0.4); -webkit-backdrop-filter: none; backdrop-filter: none; height: calc(44px * var(--u)); }
+html.locker #lock .lw-add b { font-size: calc(14px * var(--t)); font-weight: 600; letter-spacing: 0; }
+html.locker.lock-editing #lock .lw-add { animation: le-fade-in 240ms ease-out both; }
+@keyframes le-fade-in { from { opacity: 0; } to { opacity: 1; } }
+/* the weather widget replaces the weather line */
+html.locker.lw-weather #lock #lock-weather { display: none; }
+/* left-aligned layouts keep the row on their left edge */
+html.locker:is([data-lock-layout="left"], [data-lock-layout="side"], [data-lock-layout="status"], [data-lock-layout="compact"]) #lock #lock-widgets,
+html.locker[data-lock-layout="dynamic"].has-notifs #lock #lock-widgets { margin-left: 0; margin-right: auto; }
+html.locker[data-lock-layout="compact"] #lock #lock-widgets { flex-basis: 100%; width: auto; margin-top: calc(6px * var(--u)); }
+html.locker[data-lock-layout="depth"] #lock #lock-widgets { flex-basis: 100%; justify-content: center; }
+
+/* ---- edit mode: the lock as a card (lockedit.js) ---- */
+/* What is not edited fades first; the lock only starts to shrink once they are gone (lockedit.js open), so nothing moves
+   and fades at once. */
+html.locker #lock :is(#lock-notifs, #lock-media, .lock-alarm, .lock-act, .lock-foot, #lock-unseen) { transition: opacity 120ms ease-out; }
+html.locker.lock-editing #lock :is(#lock-notifs, #lock-media, .lock-alarm, .lock-act, .lock-foot, #lock-unseen) { opacity: 0; pointer-events: none; }
+html.locker.lock-editing :is(.fp-ring, .fp-ring2, .fp2, #lock-fp) { opacity: 0 !important; visibility: hidden !important; }
+/* Every corner shows in the editor, an empty one as a "+" */
+html.locker.lock-editing #lock .lock-qa, html.locker.lock-editing #lock .lock-qa.empty { background: rgba(20,20,20,0.30); border-color: rgba(255,255,255,0.32); }
+html.locker.lock-editing #lock .lock-qa.empty i { display: block; --g: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round'><path d='M12 5v14M5 12h14'/></svg>"); }
+html.locker.lock-editing #lock .lock-qa[hidden] { display: flex; }
+
+/* the veil (lock.js veilCanvas) shrinks with the card and keeps its corners */
+html.lock-editing #lock-veil { border-radius: calc(46px * var(--u)); }
+#lock-edit-bg { position: fixed; inset: 0; z-index: 0; background: #050505; pointer-events: none; display: none; }
+html.lock-editing #lock-edit-bg { display: block; }
+#lock-edit-bg .le-card { position: absolute; left: 0; top: 0; width: 100vw; height: 100vh; border-radius: calc(46px * var(--u)); overflow: hidden;
+  background: var(--wallpaper, none), var(--bg, #000); background-size: cover; background-position: center; background-repeat: no-repeat;
+  box-shadow: 0 0 0 1px rgba(255,255,255,0.08); }
+
+#lock-edit { position: fixed; inset: 0; z-index: 30; color: #fff; font-family: "Geist", system-ui, sans-serif; -webkit-tap-highlight-color: transparent; }
+#lock-edit[hidden] { display: none; }
+#lock-edit .le-catch { position: absolute; inset: 0; touch-action: none; }
+/* Enter and exit: the bar drops in from above and the pager and tools rise from below as the card settles; on the way
+   out they go quickly, before the card grows back. Small layers, transform and opacity only. */
+#lock-edit :is(.le-top, .le-pager, .le-tools, .le-frames) { opacity: 0; transition: opacity 140ms ease-out, transform 140ms ease-out; }
+#lock-edit .le-top { transform: translate3d(0, -8px, 0); }
+#lock-edit :is(.le-pager, .le-tools) { transform: translate3d(0, 12px, 0); }
+#lock-edit.in :is(.le-top, .le-pager, .le-tools, .le-frames) { opacity: 1; transform: none; transition-duration: 280ms; transition-timing-function: cubic-bezier(0.32, 0.72, 0, 1); }
+#lock-edit.in .le-tools { transition-delay: 40ms; }
+#lock-edit.auth :is(.le-top, .le-pager, .le-tools, .le-frames, .le-sheet) { opacity: 0; pointer-events: none; }
+#lock-edit .le-frames { pointer-events: none; }
+#lock-edit .le-frame { position: absolute; border-radius: calc(16px * var(--u)); box-shadow: 0 0 0 calc(1.5px * var(--u)) rgba(255,255,255,0.72), 0 0 18px rgba(0,0,0,0.25);
+  animation: le-frame-in 260ms ease-out both; }
+#lock-edit .le-f-widgets { border-radius: calc(22px * var(--u)); }
+#lock-edit .le-f-corner { border-radius: 50%; }
+/* with a sheet open: what it edits framed brighter, the rest faint */
+#lock-edit .le-frame.act { box-shadow: 0 0 0 calc(2px * var(--u)) #fff, 0 0 18px rgba(0,0,0,0.3); }
+#lock-edit .le-frame.dim { opacity: 0.35; animation: none; }
+@keyframes le-frame-in { from { opacity: 0; transform: scale(1.04); } to { opacity: 1; transform: none; } }
+
+/* The top bar starts under the status bar, as #appview, #settings and the Agents sheet do (style.css): the status bar's
+   height plus the safe-area inset, so the title and Cancel/Done clear the front camera's punch-hole (top centre on the
+   OnePlus 10T, #46). lockedit.js fit() reads its bottom edge to place the card under it. */
+#lock-edit { --le-safe: calc(54px * var(--u) + env(safe-area-inset-top)); --le-pad: calc(18px * var(--u)); }
+#lock-edit .le-top { position: absolute; left: 0; right: 0; top: var(--le-safe); height: 52px; display: flex; align-items: center; justify-content: space-between;
+  padding: 0 calc(12px * var(--u)); }
+#lock-edit .le-btn { transition: transform 120ms ease; }
+#lock-edit .le-title { font-size: calc(17px * var(--t, 1)); font-weight: 650; letter-spacing: -0.01em; }
+#lock-edit .le-btn { min-height: 44px; min-width: 76px; padding: 0 calc(16px * var(--u)); border: 0; border-radius: 999px; font: inherit; font-size: calc(15px * var(--t, 1));
+  font-weight: 600; color: #fff; background: rgba(255,255,255,0.14); }
+#lock-edit .le-done { background: #fff; color: #000; }
+#lock-edit .le-btn:active { transform: scale(0.96); }
+
+#lock-edit .le-pager { position: absolute; left: 0; right: 0; bottom: calc(max(120px, 15.5vh) - 50px); display: flex; flex-direction: column; align-items: center; gap: calc(6px * var(--u)); pointer-events: none; }
+#lock-edit .le-name { font-size: calc(14px * var(--t, 1)); font-weight: 600; opacity: 0.92; }
+#lock-edit .le-dots { display: flex; gap: calc(6px * var(--u)); }
+#lock-edit .le-dots i { width: calc(6px * var(--u)); height: calc(6px * var(--u)); border-radius: 50%; background: rgba(255,255,255,0.32); transition: background-color 200ms ease, transform 200ms ease; }
+#lock-edit .le-dots i.on { background: #fff; transform: scale(1.25); }
+#lock-edit .le-tools { position: absolute; left: 0; right: 0; bottom: calc(10px * var(--u) + env(safe-area-inset-bottom)); display: flex; justify-content: center; gap: calc(10px * var(--u)); }
+#lock-edit .le-tool { min-height: 44px; display: flex; align-items: center; gap: calc(7px * var(--u)); padding: 0 calc(16px * var(--u)); border: 0; border-radius: 999px;
+  background: rgba(255,255,255,0.14); color: #fff; font: inherit; font-size: calc(15px * var(--t, 1)); font-weight: 600; }
+#lock-edit .le-tool { transition: background-color 120ms ease, transform 120ms ease; }
+#lock-edit .le-tool:active { background: rgba(255,255,255,0.24); transform: scale(0.96); }
+#lock-edit .le-tool i { width: calc(17px * var(--u)); height: calc(17px * var(--u)); background: currentColor; -webkit-mask: var(--g) center / contain no-repeat; mask: var(--g) center / contain no-repeat; }
+#lock-edit .le-tool-clock i { --g: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='9'/><path d='M12 7v5l3.2 2'/></svg>"); }
+#lock-edit .le-tool-widgets i { --g: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2'><rect x='3' y='3' width='7.5' height='7.5' rx='2.2'/><rect x='13.5' y='3' width='7.5' height='7.5' rx='2.2'/><rect x='3' y='13.5' width='7.5' height='7.5' rx='2.2'/><rect x='13.5' y='13.5' width='7.5' height='7.5' rx='2.2'/></svg>"); }
+#lock-edit .le-tool-wallpaper i { --g: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linejoin='round'><rect x='3' y='3' width='18' height='18' rx='4'/><path d='M3.5 17l5-5 4 4 2.5-2.5 5.5 5.5'/><circle cx='15.5' cy='8.5' r='1.6'/></svg>"); }
+#lock-edit.in.sheet-open :is(.le-pager, .le-tools) { opacity: 0; transform: translate3d(0, 12px, 0); pointer-events: none; transition-delay: 0ms; }
+
+/* ---- the sheet: style, colour, weight, position; widgets; a corner's shortcut ---- */
+#lock-edit .le-sheet { position: absolute; left: 0; right: 0; bottom: 0; display: flex; flex-direction: column; border-radius: calc(28px * var(--u)) calc(28px * var(--u)) 0 0;
+  background: rgba(30,30,32,0.94); box-shadow: 0 -10px 40px rgba(0,0,0,0.45); border-top: 1px solid rgba(255,255,255,0.08); overflow: hidden; }
+#lock-edit .le-sheet[hidden] { display: none; }
+#lock-edit .le-sh-head { position: relative; flex: none; display: flex; align-items: center; justify-content: center; height: calc(54px * var(--u)); }
+#lock-edit .le-grab { position: absolute; top: calc(7px * var(--u)); left: 50%; width: calc(36px * var(--u)); height: 5px; margin-left: calc(-18px * var(--u)); border-radius: 3px; background: rgba(255,255,255,0.25); }
+#lock-edit .le-sh-title { margin: calc(8px * var(--u)) 0 0; font-size: calc(17px * var(--t, 1)); font-weight: 650; }
+#lock-edit .le-sh-close { position: absolute; right: calc(10px * var(--u)); top: calc(8px * var(--u)); width: 44px; height: 44px; border: 0; border-radius: 50%; background: transparent; }
+#lock-edit .le-sh-close::before { content: ""; position: absolute; inset: 9px; border-radius: 50%; background: rgba(255,255,255,0.14); }
+#lock-edit .le-sh-close::after { content: ""; position: absolute; inset: 16px; background: #fff;
+  -webkit-mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3' stroke-linecap='round'><path d='M6 6l12 12M18 6L6 18'/></svg>") center / contain no-repeat;
+  mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3' stroke-linecap='round'><path d='M6 6l12 12M18 6L6 18'/></svg>") center / contain no-repeat; }
+#lock-edit .le-sh-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 0 calc(18px * var(--u) + env(safe-area-inset-bottom)); touch-action: pan-y; }
+#lock-edit .le-sec { padding: calc(8px * var(--u)) var(--le-pad) calc(12px * var(--u)); }
+#lock-edit .le-sec-t { margin-bottom: calc(10px * var(--u)); font-size: calc(12px * var(--t, 1)); font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: rgba(255,255,255,0.55); }
+/* The style row (lockpicker.js, #46): no native scrolling; the track moves by transform under a fixed ring in the
+   middle, and the style in the ring is the chosen one. Padding of half the box less half an item lets the first and
+   last styles reach the middle. pan-y: a vertical drag still scrolls the sheet. */
+#lock-edit .le-strip { position: relative; overflow: hidden; margin: 0 calc(-1 * var(--le-pad)); padding: 2px 0 4px; touch-action: pan-y; }
+#lock-edit .le-track { display: flex; gap: calc(8px * var(--u)); padding: 0 calc(50% - 42px * var(--u)); will-change: transform; }
+#lock-edit .le-lens { position: absolute; left: 50%; top: 2px; width: calc(84px * var(--u)); height: calc(62px * var(--u)); margin-left: calc(-42px * var(--u));
+  border-radius: calc(14px * var(--u)); box-shadow: inset 0 0 0 calc(2px * var(--u)) #fff; pointer-events: none; }
+#lock-edit .le-st { flex: none; width: calc(84px * var(--u)); display: flex; flex-direction: column; align-items: center; gap: calc(5px * var(--u)); padding: 0; border: 0;
+  background: none; color: rgba(255,255,255,0.6); font: inherit; font-size: calc(12px * var(--t, 1)); font-weight: 600; transition: color 160ms ease; }
+#lock-edit .le-st-v { position: relative; width: 100%; height: calc(62px * var(--u)); border-radius: calc(14px * var(--u)); overflow: hidden; background: rgba(255,255,255,0.08);
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.08); color: #fff; transition: box-shadow 160ms ease, background-color 160ms ease; }
+#lock-edit .le-st-v .clk-preview { position: absolute; left: 50%; top: 50%; translate: -50% -50%; transform: scale(0.3); --t: 1; }
+#lock-edit .le-st-v .clk-preview.clk-stacked { transform: scale(0.2); }
+#lock-edit .le-st-v .clk-preview.clk-condensed { transform: scale(0.21); }
+#lock-edit .le-st-v .clk-preview.clk-analog { transform: scale(0.24); }
+#lock-edit .le-st.on { color: #fff; }
+#lock-edit .le-st.on .le-st-v { background: rgba(255,255,255,0.16); }
+#lock-edit .le-swatches { display: flex; flex-wrap: wrap; gap: calc(12px * var(--u)); }
+#lock-edit .le-sw { position: relative; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 50%; background: var(--sw, #fff); box-shadow: inset 0 0 0 1px rgba(255,255,255,0.2), 0 0 0 0 rgba(30,30,32,1), 0 0 0 0 #fff;
+  transition: box-shadow 180ms ease, transform 120ms ease; }
+#lock-edit .le-sw:active { transform: scale(0.92); }
+#lock-edit .le-sw-auto { background: #fff; }
+#lock-edit .le-sw-auto::after { content: "A"; position: absolute; inset: 0; display: grid; place-items: center; color: #222; font-size: 15px; font-weight: 700; }
+#lock-edit .le-sw-wall { background: conic-gradient(from 210deg, var(--sw, #9ad), var(--sw2, var(--sw, #9ad)), var(--sw, #9ad)); }
+#lock-edit .le-sw-wall::after { content: ""; position: absolute; inset: 13px; background: rgba(0,0,0,0.55);
+  -webkit-mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.6' stroke-linejoin='round'><rect x='3' y='3' width='18' height='18' rx='4'/><path d='M3.5 17l5-5 4 4 2.5-2.5 5.5 5.5'/></svg>") center / contain no-repeat;
+  mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.6' stroke-linejoin='round'><rect x='3' y='3' width='18' height='18' rx='4'/><path d='M3.5 17l5-5 4 4 2.5-2.5 5.5 5.5'/></svg>") center / contain no-repeat; }
+#lock-edit .le-sw.on { box-shadow: inset 0 0 0 1px rgba(255,255,255,0.2), 0 0 0 3px rgba(30,30,32,1), 0 0 0 5px #fff; }
+#lock-edit .le-wrow { display: flex; align-items: center; gap: calc(10px * var(--u)); }
+#lock-edit .le-w-a { font-weight: 200; font-size: calc(17px * var(--t, 1)); }
+#lock-edit .le-w-b { font-weight: 850; font-size: calc(17px * var(--t, 1)); }
+#lock-edit .le-range { flex: 1; min-width: 0; height: 44px; margin: 0; background: transparent; -webkit-appearance: none; appearance: none; }
+#lock-edit .le-range::-webkit-slider-runnable-track { height: 6px; border-radius: 3px; background: linear-gradient(90deg, #fff var(--p, 50%), rgba(255,255,255,0.2) 0); }
+#lock-edit .le-range::-webkit-slider-thumb { -webkit-appearance: none; width: 26px; height: 26px; margin-top: -10px; border-radius: 50%; background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.4); }
+#lock-edit .le-range::-moz-range-track { height: 6px; border-radius: 3px; background: linear-gradient(90deg, #fff var(--p, 50%), rgba(255,255,255,0.2) 0); }
+#lock-edit .le-range::-moz-range-thumb { width: 26px; height: 26px; border: 0; border-radius: 50%; background: #fff; }
+#lock-edit .le-weight.off .le-wrow { opacity: 0.35; pointer-events: none; }
+#lock-edit .le-chips { display: flex; flex-wrap: wrap; gap: calc(8px * var(--u)); }
+#lock-edit .le-chip { min-height: 44px; padding: 0 calc(14px * var(--u)); border: 0; border-radius: 999px; background: rgba(255,255,255,0.1); color: #fff; font: inherit;
+  font-size: calc(14px * var(--t, 1)); font-weight: 550; transition: background-color 160ms ease, color 160ms ease, transform 120ms ease; }
+#lock-edit .le-chip:active { transform: scale(0.96); }
+#lock-edit .le-chip.on { background: #fff; color: #000; }
+#lock-edit .le-list { display: flex; flex-direction: column; border-radius: calc(18px * var(--u)); overflow: hidden; background: rgba(255,255,255,0.07); }
+#lock-edit .le-row { display: flex; align-items: center; gap: calc(12px * var(--u)); min-height: 56px; padding: calc(8px * var(--u)) calc(14px * var(--u)); border: 0; background: none;
+  color: #fff; font: inherit; font-size: calc(16px * var(--t, 1)); text-align: left; }
+#lock-edit .le-row + .le-row { box-shadow: inset 0 1px 0 rgba(255,255,255,0.08); }
+#lock-edit .le-row:active { background: rgba(255,255,255,0.08); }
+#lock-edit .le-row-ic { flex: none; width: calc(34px * var(--u)); height: calc(34px * var(--u)); border-radius: 50%; display: grid; place-items: center; background: rgba(255,255,255,0.12);
+  transition: background-color 180ms ease, color 180ms ease; }
+#lock-edit .le-row.on .le-row-ic { background: #fff; color: #000; }
+/* a widget's place in the row, when more than one is on */
+#lock-edit .le-wg .le-row-ic { position: relative; }
+#lock-edit .le-wg .le-row-ic[data-n]:not([data-n=""])::after { content: attr(data-n); position: absolute; right: -4px; top: -4px; min-width: 16px; height: 16px; padding: 0 3px;
+  box-sizing: border-box; border-radius: 8px; background: #34c759; color: #fff; font-size: 10.5px; font-weight: 700; line-height: 16px; text-align: center;
+  box-shadow: 0 0 0 2px rgba(38,38,40,1); }
+#lock-edit .le-row-ic i { width: 52%; height: 52%; background: currentColor; -webkit-mask: var(--g) center / contain no-repeat; mask: var(--g) center / contain no-repeat; }
+#lock-edit .le-row-t { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+#lock-edit .le-row-t b { font-weight: 550; line-height: 1.25; }
+#lock-edit .le-row-t small { margin-top: 1px; font-size: calc(13px * var(--t, 1)); line-height: 1.25; color: rgba(255,255,255,0.55); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#lock-edit .le-switch { flex: none; position: relative; width: 50px; height: 30px; border-radius: 15px; background: rgba(255,255,255,0.2); transition: background-color 200ms ease; }
+#lock-edit .le-switch::after { content: ""; position: absolute; left: 2px; top: 2px; width: 26px; height: 26px; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,0.3);
+  transition: transform 260ms cubic-bezier(0.3, 1.3, 0.5, 1); }
+#lock-edit .le-row.on .le-switch { background: #34c759; }
+#lock-edit .le-row.on .le-switch::after { transform: translateX(20px); }
+#lock-edit .le-tick { flex: none; width: 20px; height: 20px; }
+#lock-edit .le-row.on .le-tick { background: #fff;
+  -webkit-mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.8' stroke-linecap='round' stroke-linejoin='round'><path d='M5 12.5l4.5 4.5L19 7.5'/></svg>") center / contain no-repeat;
+  mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.8' stroke-linecap='round' stroke-linejoin='round'><path d='M5 12.5l4.5 4.5L19 7.5'/></svg>") center / contain no-repeat; }
+#lock-edit .le-note { margin: calc(2px * var(--u)) var(--le-pad); padding: 0 calc(4px * var(--u)); font-size: calc(13px * var(--t, 1)); line-height: 1.35; color: rgba(255,255,255,0.5); }
+#lock-edit :is(.le-wg-date, .le-wg-weather, .le-wg-battery, .le-wg-alarm, .le-qa-none, .le-qa-flashlight, .le-qa-camera, .le-qa-voice) .le-row-ic i { --g: none; }
+#lock-edit .le-wg-date .le-row-ic i { --g: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linejoin='round'><rect x='3.5' y='5' width='17' height='15.5' rx='3'/><path d='M3.5 10h17M8 3v4M16 3v4'/></svg>"); }
+#lock-edit .le-wg-weather .le-row-ic i { --g: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round'><circle cx='12' cy='12' r='4.2'/><path d='M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6'/></svg>"); }
+#lock-edit .le-wg-battery .le-row-ic i { --g: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linejoin='round'><rect x='2.5' y='7' width='16.5' height='10' rx='2.6'/><path d='M21.5 10.5v3' stroke-linecap='round'/><rect x='5' y='9.5' width='8' height='5' rx='1' fill='black' stroke='none'/></svg>"); }
+#lock-edit .le-wg-alarm .le-row-ic i { --g: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='13' r='7.5'/><path d='M12 9.5V13l2.5 1.6M4.5 4.5l3-2.2M19.5 4.5l-3-2.2'/></svg>"); }
+#lock-edit .le-qa-none .le-row-ic i { --g: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round'><circle cx='12' cy='12' r='8'/><path d='M6.5 17.5l11-11'/></svg>"); }
+#lock-edit .le-qa-flashlight .le-row-ic i { --g: url(keys/torch.png); }
+#lock-edit .le-qa-camera .le-row-ic i { --g: url(keys/camera.png); }
+#lock-edit .le-qa-voice .le-row-ic i { --g: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='9' y='2.5' width='6' height='12' rx='3'/><path d='M5 11a7 7 0 0 0 14 0M12 18v3.5'/></svg>"); }
+
+@media (prefers-reduced-motion: reduce) {
+  #lock-edit .le-frame { animation: none; }
+  #lock-edit :is(.le-top, .le-pager, .le-tools, .le-frames) { transition: none; transform: none; }
+  #lock-edit .le-switch::after, #lock-edit .le-dots i { transition: none; }
+}
+html[data-rm="1"] #lock-edit .le-frame { animation: none; }
+html[data-rm="1"] #lock-edit :is(.le-top, .le-pager, .le-tools, .le-frames) { transition: none; transform: none; }

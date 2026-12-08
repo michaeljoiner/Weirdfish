@@ -1,0 +1,53 @@
+From: refresh lane (2026-10-18)
+Subject: [PATCH] drm/msm/dpu: command mode tear check: let the TE counter outlast a slower panel TE
+
+DRAFT, NOT BUILT (tools/refresh/kcheck.sh: git apply and gcc -fsyntax-only pass). Goes with 0001 (seamless
+panel refresh). Applies to the tree with kernel/patches through 0067.
+
+The DPU programs the tear check from the mode: the counter that stands in for the panel's read pointer is
+reset by every TE edge and wraps at sync_cfg_height = 2 x vtotal (the "lose one TE" guard). With the
+panel scanning slower than the mode (60 Hz TE under a 120 Hz mode, 0001) the TE period is exactly two mode
+frames, so the counter wraps at about the time the next TE arrives. What the hardware does on a wrap
+without a TE is not documented here (mainline's comment says "we won't stall immediately", so
+presumably the tear check holds the next transfer, or raises a second read-pointer interrupt); 0001's
+tracing (tools/refresh/rtrace.py: vblank gaps under 1 ms, kickoff to pp_done over 20 ms at 60 Hz) tells.
+Four frames (33 ms at 120 Hz) covers 60 Hz TE with one lost TE of margin and changes nothing for a panel
+running at the mode's rate except how late the guard trips.
+
+tearcheck_height_frames (module parameter of msm, applied at the next modeset: screen off and on) is for
+the A/B in one boot: 2 is the old behaviour. Drop the parameter once the test has run.
+---
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c
+@@ -38,6 +38,13 @@
+  */
+ #define DEFAULT_TEARCHECK_SYNC_THRESH_START	4
+ #define DEFAULT_TEARCHECK_SYNC_THRESH_CONTINUE	4
++#define DPU_TEARCHECK_HEIGHT_FRAMES		4
++
++/* Applied at the next modeset (screen off and on); 2 is the old value. For A/B tests of seamless refresh. */
++static unsigned int tearcheck_height_frames = DPU_TEARCHECK_HEIGHT_FRAMES;
++module_param(tearcheck_height_frames, uint, 0644);
++MODULE_PARM_DESC(tearcheck_height_frames,
++		 "Tear check counter height in frames of the mode (2 to 16, default 4)");
+ 
+ static void dpu_encoder_phys_cmd_enable_te(struct dpu_encoder_phys *phys_enc);
+ 
+@@ -388,11 +395,14 @@
+ 				(mode->vtotal * drm_mode_vrefresh(mode));
+ 
+ 	/*
+-	 * Set the sync_cfg_height to twice vtotal so that if we lose a
+-	 * TE event coming from the display TE pin we won't stall immediately
++	 * Set the sync_cfg_height to a few vtotal so that if we lose a TE event coming from the
++	 * display TE pin we won't stall immediately. It must also outlast the slowest TE the panel
++	 * can send: a panel that switches its own scan rate below the mode's (seamless refresh,
++	 * the RM692E5 runs 60 Hz TE under a 120 Hz mode) has TE periods of two mode frames, and
++	 * with twice vtotal the counter would wrap at about the time of each such TE.
+ 	 */
+ 	tc_cfg.hw_vsync_mode = 1;
+-	tc_cfg.sync_cfg_height = mode->vtotal * 2;
++	tc_cfg.sync_cfg_height = mode->vtotal * clamp(tearcheck_height_frames, 2u, 16u);
+ 	tc_cfg.vsync_init_val = mode->vdisplay;
+ 	tc_cfg.sync_threshold_start = DEFAULT_TEARCHECK_SYNC_THRESH_START;
+ 	tc_cfg.sync_threshold_continue = DEFAULT_TEARCHECK_SYNC_THRESH_CONTINUE;

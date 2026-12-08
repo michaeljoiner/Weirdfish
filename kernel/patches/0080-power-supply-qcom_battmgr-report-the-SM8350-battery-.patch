@@ -1,0 +1,36 @@
+From 734475dbb6211a4fa6d2e6840b4ee921511a393c Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 17:48:57 -0700
+Subject: [PATCH 1/9] power: supply: qcom_battmgr: report the SM8350
+ battery's full and design charge
+
+On the SM8350-class firmware (SM8350, SM8450, SM8475, SM8550 fallback)
+the battery properties BATT_CHG_FULL_DESIGN and BATT_CHG_FULL are charges
+in mAh, but battmgr->unit is only set from the SC8280XP info message and
+stays at its zero value (mWh) here, so charge_full_design and charge_full
+return -ENODATA. Use mAh on this variant.
+
+Tested on the OnePlus 10T (SM8475): charge_full_design 4000000 uAh,
+charge_full 1445000 uAh, matching the firmware's own numbers.
+
+(Unchanged from port patch 0063.)
+---
+ drivers/power/supply/qcom_battmgr.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 7716eb9..695e6ab 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -1657,6 +1657,8 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 		battmgr->variant = (unsigned long)match->data;
+ 	else
+ 		battmgr->variant = QCOM_BATTMGR_SM8350;
++	if (battmgr->variant == QCOM_BATTMGR_SM8350)
++		battmgr->unit = QCOM_BATTMGR_UNIT_mAh;
+ 
+ 	ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
+ 	if (ret < 0)
+-- 
+2.50.1 (Apple Git-155)
+

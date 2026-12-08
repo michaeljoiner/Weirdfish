@@ -1,0 +1,7 @@
+[Unit]
+Description=Hold a sleep inhibitor for 45 s so mail and notification sync can run after an RTC wake
+
+[Service]
+Type=oneshot
+# phone-idled suspends again after the inhibitor is gone (dozeAwake, 20 s)
+ExecStart=/usr/bin/systemd-inhibit --what=sleep --who=phone-doze --why="sync window" --mode=block /usr/bin/sleep 45

@@ -1,0 +1,2216 @@
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index b20a21e..a88b719 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -46,15 +46,27 @@ struct SwIspStats {
+ 	/**
+ 	 * \brief Chromaticity histogram for white balance
+ 	 *
+-	 * Brightness weighted counts of sampled pixels: each adds its 8 bit G
+-	 * value (black level removed; clipped and very dark pixels left out)
+-	 * by log2(R/G) (x) and log2(B/G) (y), kChromaBins bins
+-	 * each from kChromaMin, kChromaStep apart. Row-major, y rows.
++	 * Brightness weighted counts of sampled pixels (black level removed;
++	 * clipped and very dark pixels left out) by log2(R/G) (x) and log2(B/G)
++	 * (y), kChromaBins bins each from kChromaMin, kChromaStep apart.
++	 * Row-major, y rows. The colour shift of the lens shading correction is
++	 * taken out of each pixel first, so the corners of the frame fall into
++	 * the same bins as its centre.
+ 	 */
+ 	static constexpr unsigned int kChromaBins = 32;
+ 	static constexpr float kChromaMin = -3.0f;
+ 	static constexpr float kChromaStep = 0.125f;
+ 	std::array<uint32_t, kChromaBins * kChromaBins> chroma;
++	/**
++	 * rief Weighted sums of log2(R/G), log2(B/G) and of the 8 bit G level
++	 *        of the pixels of each chromaticity bin
++	 *
++	 * Divided by the bin's weight they give its centroid, which is finer
++	 * than the bin, and how bright its pixels are.
++	 */
++	std::array<float, kChromaBins * kChromaBins> chromaU;
++	std::array<float, kChromaBins * kChromaBins> chromaV;
++	std::array<float, kChromaBins * kChromaBins> chromaY;
+ 	/**
+ 	 * \brief Number of sampled pixels with a colour channel at or near
+ 	 *        clipping (over 250 of 255 before white balance)
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 5518709..08f2624 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -11,6 +11,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <stdint.h>
+ #include <vector>
+ 
+@@ -58,6 +59,12 @@ public:
+ 	void finishFrame(uint32_t frame, uint32_t bufferId);
+ 	void processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input);
+ 
++	/* Lens shading tables: kShadeWidth x kShadeHeight nodes over the frame */
++	static constexpr unsigned int kShadeWidth = 17;
++	static constexpr unsigned int kShadeHeight = 13;
++	void setLensShading(bool enabled, const float *r, const float *g, const float *b,
++			    unsigned int originX = 0, unsigned int originY = 0);
++
+ 	void processLine0(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
+ 	{
+ 		if (frame % kStatPerNumFrames)
+@@ -67,6 +74,8 @@ public:
+ 		    y >= (window_.y + window_.height))
+ 			return;
+ 
++		if (shadeOn_)
++			setShadeRow(y, statsBufferIndex);
+ 		(this->*stats0_)(src, stats_[statsBufferIndex]);
+ 	}
+ 
+@@ -79,6 +88,8 @@ public:
+ 		    y >= (window_.y + window_.height))
+ 			return;
+ 
++		if (shadeOn_)
++			setShadeRow(y, statsBufferIndex);
+ 		(this->*stats2_)(src, stats_[statsBufferIndex]);
+ 	}
+ 
+@@ -121,6 +132,31 @@ private:
+ 	unsigned int stride_;
+ 	unsigned int sumShift_;
+ 
++	/*
++	 * The colour shift of the lens shading correction, log2(R/G) and
++	 * log2(B/G) of its gains, for the line a statistics buffer is on: one
++	 * value per column of the shading grid (32 entries so that an index
++	 * needs no bounds check).
++	 */
++	struct ChromaShade {
++		std::array<float, 32> u{};
++		std::array<float, 32> v{};
++	};
++	void setShadeRow(unsigned int y, unsigned int statsBufferIndex);
++	void updateShadeGeometry();
++
++	bool shadeOn_ = false;
++	Size frameSize_;
++	/* where line 0, column 0 of the statistics is in the frame */
++	unsigned int shadeOriginX_ = 0;
++	unsigned int shadeOriginY_ = 0;
++	/* 16.16 fixed point grid column of the first sample of a line and the step per sample */
++	uint32_t shadePos0_ = 0;
++	uint32_t shadeStep_ = 0;
++	std::array<float, kShadeWidth * kShadeHeight> shadeR_{}, shadeG_{}, shadeB_{};
++	std::array<float, kShadeWidth * kShadeHeight> shadeU_{}, shadeV_{};
++	std::vector<ChromaShade> rowShade_;
++
+ 	std::vector<SwIspStats> stats_;
+ 	SharedMemObject<SwIspStats> sharedStats_;
+ 	Benchmark bench_;
+diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+index 6fbacba..3ccd7be 100644
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -9,10 +9,15 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <fcntl.h>
+ #include <numeric>
+ #include <stdint.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
+ 
+ #include <libcamera/base/log.h>
++#include <libcamera/base/utils.h>
+ 
+ #include <libcamera/control_ids.h>
+ 
+@@ -27,119 +32,11 @@ namespace ipa::soft::algorithms {
+ 
+ namespace {
+ 
+-/* Continuous scene-brightness prior in mireds (1e6 / K) keyed by lux index. */
+-float luxPrior(float kelvin, float luxIndex, bool luxValid)
+-{
+-	if (!luxValid)
+-		return 1.0f;
+-
+-	const float m = 1e6f / std::clamp(kelvin, 1500.0f, 15000.0f);
+-
+-	/* Piecewise-linear anchors: sun (<=150), window/shade (220), indoor (290), dim (>=380) */
+-	struct Anchor { float lux, targetM, sigmaM, floor; };
+-	static constexpr Anchor kAnchors[] = {
+-		{ 150.0f, 172.0f,  85.0f, 0.35f },
+-		{ 220.0f, 195.0f, 120.0f, 0.60f },
+-		{ 290.0f, 245.0f, 135.0f, 0.55f },
+-		{ 380.0f, 285.0f, 140.0f, 0.50f },
+-	};
+-
+-	float targetM = kAnchors[3].targetM;
+-	float sigmaM = kAnchors[3].sigmaM;
+-	float floorW = kAnchors[3].floor;
+-
+-	if (luxIndex <= kAnchors[0].lux) {
+-		targetM = kAnchors[0].targetM;
+-		sigmaM = kAnchors[0].sigmaM;
+-		floorW = kAnchors[0].floor;
+-	} else {
+-		for (unsigned int i = 0; i < 3; i++) {
+-			if (luxIndex <= kAnchors[i + 1].lux) {
+-				const float t = (luxIndex - kAnchors[i].lux) /
+-						(kAnchors[i + 1].lux - kAnchors[i].lux);
+-				targetM = kAnchors[i].targetM + t * (kAnchors[i + 1].targetM - kAnchors[i].targetM);
+-				sigmaM = kAnchors[i].sigmaM + t * (kAnchors[i + 1].sigmaM - kAnchors[i].sigmaM);
+-				floorW = kAnchors[i].floor + t * (kAnchors[i + 1].floor - kAnchors[i].floor);
+-				break;
+-			}
+-		}
+-	}
++/* A reading of the ambient colour sensor older than this is not the scene any more */
++constexpr double kAmbientMaxAge = 3.0;	/* seconds */
+ 
+-	const float dm = (m - targetM) / sigmaM;
+-	return floorW + (1.0f - floorW) * std::exp(-0.5f * dm * dm);
+-}
+-
+-/* Compute Fritsch-Carlson monotone cubic Hermite slopes for (x[i], y[i]). */
+-void computeSlopes(const std::vector<float> &x, const std::vector<float> &y,
+-		   std::vector<float> &m)
+-{
+-	const size_t n = x.size();
+-	m.assign(n, 0.0f);
+-	if (n < 2)
+-		return;
+-
+-	std::vector<float> d(n - 1);
+-	for (size_t i = 0; i + 1 < n; i++) {
+-		const float dx = x[i + 1] - x[i];
+-		d[i] = dx > 1e-6f ? (y[i + 1] - y[i]) / dx : 0.0f;
+-	}
+-
+-	if (n == 2) {
+-		m[0] = m[1] = d[0];
+-		return;
+-	}
+-
+-	m[0] = d[0];
+-	m[n - 1] = d[n - 2];
+-	for (size_t i = 1; i + 1 < n; i++) {
+-		if (d[i - 1] * d[i] <= 0.0f) {
+-			m[i] = 0.0f;
+-		} else {
+-			const float h0 = x[i] - x[i - 1];
+-			const float h1 = x[i + 1] - x[i];
+-			const float w0 = 2.0f * h1 + h0;
+-			const float w1 = h1 + 2.0f * h0;
+-			m[i] = (w0 + w1) / (w0 / d[i - 1] + w1 / d[i]);
+-		}
+-	}
+-}
+-
+-void evalSpline(const std::vector<float> &x, const std::vector<float> &y,
+-		const std::vector<float> &m, float xq, float &yq, float &dyq)
+-{
+-	const size_t n = x.size();
+-	if (xq <= x.front()) {
+-		yq = y.front();
+-		dyq = m.front();
+-		return;
+-	}
+-	if (xq >= x.back()) {
+-		yq = y.back();
+-		dyq = m.back();
+-		return;
+-	}
+-
+-	size_t i = 0;
+-	while (i + 2 < n && x[i + 1] < xq)
+-		i++;
+-
+-	const float h = x[i + 1] - x[i];
+-	const float t = (xq - x[i]) / h;
+-	const float t2 = t * t;
+-	const float t3 = t2 * t;
+-
+-	const float h00 = 2.0f * t3 - 3.0f * t2 + 1.0f;
+-	const float h10 = t3 - 2.0f * t2 + t;
+-	const float h01 = -2.0f * t3 + 3.0f * t2;
+-	const float h11 = t3 - t2;
+-	yq = h00 * y[i] + h10 * h * m[i] + h01 * y[i + 1] + h11 * h * m[i + 1];
+-
+-	const float dh00 = 6.0f * t2 - 6.0f * t;
+-	const float dh10 = 3.0f * t2 - 4.0f * t + 1.0f;
+-	const float dh01 = -6.0f * t2 + 6.0f * t;
+-	const float dh11 = 3.0f * t2 - 2.0f * t;
+-	dyq = (dh00 * y[i] + dh01 * y[i + 1]) / h + dh10 * m[i] + dh11 * m[i + 1];
+-}
++/* Too few samples to tell anything (a bin holds about 14..39 per pixel) */
++constexpr uint64_t kMinChromaWeight = 400 * 16;
+ 
+ } /* namespace */
+ 
+@@ -147,20 +44,32 @@ void evalSpline(const std::vector<float> &x, const std::vector<float> &y,
+  * Tuning data (all optional; without "locus" the old grey world is used):
+  *
+  *   - Awb:
+- *       locus: [ rg0, bg0, rg1, bg1, ... ]   # grey points (R/G, B/G) from cold to warm
+- *       fluorescent: [ rg, bg, ... ]          # grey points off the daylight locus, lower prior
+- *       cct: [ K0, K1, ... ]                  # colour temperature of each locus point (optional)
+- *       strength: 0.92                        # 1 = remove the illuminant colour completely; used at 2800 K
+- *                                             # and below, eased up to 1 at 5000 K
+- *       sigma: 0.16                           # neutral tolerance, log2 units
++ *       locus: [ rg0, bg0, rg1, bg1, ... ]   # grey points (R/G, B/G) of the calibrated illuminants
++ *       cct: [ K0, K1, ... ]                  # colour temperature of each locus point
++ *       fluorescent: [ rg, bg, ... ]          # grey points of lamps off the locus
++ *       strength: 0.92                        # share of the illuminant colour removed at 2800 K and
++ *                                             # below, eased up to 1 at 5000 K
++ *       sigma: 0.12                           # neutral tolerance, log2 units
++ *       magentaSigma: 0.05                    # tint prior, log2 units off the locus
++ *       greenSigmaOutdoor: 0.04
++ *       greenSigmaIndoor: 0.07
++ *       ambientSigma: 45                      # ambient colour sensor prior, mireds
++ *       ambientFloor: 0.25
++ *       luxPrior: [ lux, mired, sigma, floor, ... ]   # scene brightness prior anchors
++ *
++ * The method is in awb_core.cpp (and port/camera-isp/AWB-DESIGN.md): every
++ * illuminant on the sensor's locus, and a little off it towards green and
++ * magenta, is scored by how much of the picture it would make neutral, times
++ * what the scene brightness and the ambient colour sensor say about it; the
++ * result is tracked over time by its confidence. The colour temperature it
++ * reports is the true one, which is what the colour matrices and the lens
++ * shading tables are keyed by.
+  *
+- * Method: the statistics hold a histogram of the chromaticity (R/G, B/G) of
+- * the sampled pixels. Candidate illuminants are sampled uniformly in mireds
+- * along a monotone cubic Hermite spline through the calibrated locus (plus
+- * fluorescent points). Each candidate gets a Gaussian vote weighted by its
+- * prior and the scene lux index; the winner is nudged to its voters' centroid
+- * with a tight perpendicular (Duv) clamp. Warm partial adaptation interpolates
+- * along the locus toward 5500 K so it preserves golden warmth without green cast.
++ * The ambient colour sensor is read from the file named by the environment
++ * variable LIBCAMERA_SIMPLE_AWB_AMBIENT, when set: one line as phone-cct
++ * prints it, {"cct":5123.0,"lux":310.5,...}, rewritten by whoever runs the
++ * sensor (the camera application, for the rear cameras only: the sensor is
++ * on the back).
+  */
+ int Awb::init(IPAContext &context, const ValueNode &tuningData)
+ {
+@@ -168,213 +77,64 @@ int Awb::init(IPAContext &context, const ValueNode &tuningData)
+ 	context.ctrlMap[&controls::AwbEnable] = ControlInfo(false, true, true);
+ 	context.ctrlMap[&controls::ColourGains] = ControlInfo(0.5f, 6.0f, 1.0f);
+ 
+-	strength_ = tuningData["strength"].get<float>(strength_);
+-	sigma_ = tuningData["sigma"].get<float>(sigma_);
+-
+-	std::vector<float> locus =
+-		tuningData["locus"].get<std::vector<float>>().value_or(std::vector<float>{});
+-	std::vector<float> fluo =
++	awbcore::Tuning t;
++	t.strength = tuningData["strength"].get<float>(t.strength);
++	t.sigma = tuningData["sigma"].get<float>(t.sigma);
++	t.magentaSigma = tuningData["magentaSigma"].get<float>(t.magentaSigma);
++	t.greenSigmaOutdoor = tuningData["greenSigmaOutdoor"].get<float>(t.greenSigmaOutdoor);
++	t.greenSigmaIndoor = tuningData["greenSigmaIndoor"].get<float>(t.greenSigmaIndoor);
++	t.ambientSigma = tuningData["ambientSigma"].get<float>(t.ambientSigma);
++	t.ambientFloor = tuningData["ambientFloor"].get<float>(t.ambientFloor);
++	t.locus = tuningData["locus"].get<std::vector<float>>().value_or(std::vector<float>{});
++	t.fluorescent =
+ 		tuningData["fluorescent"].get<std::vector<float>>().value_or(std::vector<float>{});
+-	std::vector<float> cct =
+-		tuningData["cct"].get<std::vector<float>>().value_or(std::vector<float>{});
+-
+-	candidates_.clear();
+-	haveRef_ = false;
+-	if (locus.size() >= 4 && locus.size() % 2 == 0) {
+-		const unsigned int n = locus.size() / 2;
+-		const bool haveK = cct.size() == n;
+-
+-		struct Knot { float p, u, v; };
+-		std::vector<Knot> knots(n);
+-		for (unsigned int i = 0; i < n; i++) {
+-			const float p = haveK ? (1e6f / std::clamp(cct[i], 1500.0f, 20000.0f))
+-					      : static_cast<float>(i);
+-			knots[i] = { p, std::log2(locus[2 * i]), std::log2(locus[2 * i + 1]) };
+-		}
+-		if (haveK) {
+-			std::sort(knots.begin(), knots.end(),
+-				  [](const Knot &a, const Knot &b) { return a.p < b.p; });
+-		}
++	t.cct = tuningData["cct"].get<std::vector<float>>().value_or(std::vector<float>{});
+ 
+-		std::vector<float> xs, us, vs;
+-		xs.reserve(n);
+-		us.reserve(n);
+-		vs.reserve(n);
+-		for (const Knot &k : knots) {
+-			if (!xs.empty() && k.p - xs.back() < 1e-3f)
+-				continue;
+-			xs.push_back(k.p);
+-			us.push_back(k.u);
+-			vs.push_back(k.v);
+-		}
++	const std::vector<float> lux =
++		tuningData["luxPrior"].get<std::vector<float>>().value_or(std::vector<float>{});
++	for (size_t i = 0; i + 3 < lux.size(); i += 4)
++		t.luxAnchors.push_back({ lux[i], lux[i + 1], lux[i + 2], lux[i + 3] });
+ 
+-		if (xs.size() >= 2) {
+-			std::vector<float> mu, mv;
+-			computeSlopes(xs, us, mu);
+-			computeSlopes(xs, vs, mv);
+-
+-			const float pMin = xs.front();
+-			const float pMax = xs.back();
+-			const unsigned int steps = haveK
+-				? std::clamp<unsigned int>(static_cast<unsigned int>(std::round((pMax - pMin) / 10.0f)), 16, 64)
+-				: static_cast<unsigned int>((xs.size() - 1) * 6);
+-
+-			for (unsigned int s = 0; s <= steps; s++) {
+-				const float p = pMin + (pMax - pMin) * static_cast<float>(s) / steps;
+-				float u = 0.0f, v = 0.0f, du = 0.0f, dv = 0.0f;
+-				evalSpline(xs, us, mu, p, u, du);
+-				evalSpline(xs, vs, mv, p, v, dv);
+-				const float len = std::hypot(du, dv);
+-				const float tu = len > 1e-6f ? du / len : 1.0f;
+-				const float tv = len > 1e-6f ? dv / len : 0.0f;
+-				const float kelvin = haveK ? (1e6f / p) : 4000.0f;
+-
+-				/* Flat neutral prior across 2500..7500 K, gentle taper at extreme ends */
+-				float weight = 1.0f;
+-				if (haveK) {
+-					if (p < 133.3f)
+-						weight = std::max(0.70f, 1.0f - 0.30f * (133.3f - p) / 50.0f);
+-					else if (p > 400.0f)
+-						weight = std::max(0.70f, 1.0f - 0.30f * (p - 400.0f) / 160.0f);
+-				}
+-				candidates_.push_back({ u, v, tu, tv, weight, kelvin, false });
+-			}
+-
+-			if (haveK) {
+-				float dummy = 0.0f;
+-				const float pRef = std::clamp(1e6f / 5500.0f, pMin, pMax);
+-				evalSpline(xs, us, mu, pRef, uRef_, dummy);
+-				evalSpline(xs, vs, mv, pRef, vRef_, dummy);
+-				haveRef_ = true;
+-			}
+-		}
++	if (!t.locus.empty() && !engine_.init(t))
++		LOG(IPASoftAwb, Warning)
++			<< "Unusable locus in the tuning file, falling back to grey world";
+ 
+-		for (unsigned int i = 0; i + 1 < fluo.size(); i += 2)
+-			candidates_.push_back({ std::log2(fluo[i]), std::log2(fluo[i + 1]),
+-						0.0f, 0.0f, 0.50f, 4000.0f, true });
++	const char *ambient = utils::secure_getenv("LIBCAMERA_SIMPLE_AWB_AMBIENT");
++	ambientPath_ = ambient ? ambient : "";
+ 
+-		LOG(IPASoftAwb, Debug) << candidates_.size() << " illuminant candidates";
+-	}
++	if (engine_.valid())
++		LOG(IPASoftAwb, Debug)
++			<< "Illuminants from "
++			<< std::lround(1e6f / engine_.model().miredMax()) << " to "
++			<< std::lround(1e6f / engine_.model().miredMin()) << " K"
++			<< (ambientPath_.empty() ? "" : ", ambient colour sensor from ")
++			<< ambientPath_;
+ 
+ 	return 0;
+ }
+ 
+-/*
+- * Find the illuminant (log2 R/G, log2 B/G) from the chromaticity histogram.
+- * Returns false when too few pixels look neutral under any candidate.
+- */
+-bool Awb::estimate(const SwIspStats *stats, float luxIndex, bool luxValid,
+-		   float &u, float &v)
++/* The gains and the colour temperature the rest of the pipeline works with */
++void Awb::apply(IPAContext &context, const awbcore::Output &output)
+ {
+-	constexpr unsigned int n = SwIspStats::kChromaBins;
+-	const auto &h = stats->chroma;
+-
+-	uint64_t total = 0;
+-	for (uint32_t c : h)
+-		total += c;
+-	/* bins hold sublinear brightness-weighted sums (~14..39 per pixel) */
+-	if (total < 400 * 16)
+-		return false;
+-
+-	const float inv2s2 = 1.0f / (2.0f * sigma_ * sigma_);
+-	const float cutoff = 4.0f * sigma_ * sigma_;	/* 2 sigma */
+-
+-	/* Bin centres, and which bins hold anything */
+-	struct Bin { float u, v; float count; };
+-	std::vector<Bin> bins;
+-	bins.reserve(n * n);
+-	for (unsigned int y = 0; y < n; y++)
+-		for (unsigned int x = 0; x < n; x++)
+-			if (h[y * n + x])
+-				bins.push_back({ SwIspStats::kChromaMin + (x + 0.5f) * SwIspStats::kChromaStep,
+-						 SwIspStats::kChromaMin + (y + 0.5f) * SwIspStats::kChromaStep,
+-						 static_cast<float>(h[y * n + x]) });
+-
+-	float bestScore = -1.0f;
+-	const Candidate *best = nullptr;
+-	for (const Candidate &c : candidates_) {
+-		float score = 0.0f;
+-		for (const Bin &b : bins) {
+-			const float du = b.u - c.u, dv = b.v - c.v;
+-			const float d2 = du * du + dv * dv;
+-			if (d2 < cutoff)
+-				score += b.count * std::exp(-d2 * inv2s2);
+-		}
+-		score *= c.weight * luxPrior(c.kelvin, luxIndex, luxValid);
+-		if (score > bestScore) {
+-			bestScore = score;
+-			best = &c;
+-		}
+-	}
+-
+-	if (!best)
+-		return false;
+-
+-	/* Centroid of the pixels near the winner */
+-	float wsum = 0.0f, cu = 0.0f, cv = 0.0f;
+-	for (const Bin &b : bins) {
+-		const float du = b.u - best->u, dv = b.v - best->v;
+-		const float d2 = du * du + dv * dv;
+-		if (d2 < cutoff) {
+-			const float w = b.count * std::exp(-d2 * inv2s2);
+-			wsum += w;
+-			cu += w * b.u;
+-			cv += w * b.v;
+-		}
+-	}
+-
+-	if (wsum / total < minConfidence_)
+-		return false;
+-
+-	cu /= wsum;
+-	cv /= wsum;
+-
+-	const float du = cu - best->u;
+-	const float dv = cv - best->v;
+-	if (!best->fluo) {
+-		/* Decompose into along-locus and perpendicular (Duv) offsets */
+-		const float da = std::clamp(0.5f * (du * best->tu + dv * best->tv), -0.18f, 0.18f);
+-		const float dp = std::clamp(0.5f * (-du * best->tv + dv * best->tu), -0.06f, 0.06f);
+-		u = best->u + da * best->tu - dp * best->tv;
+-		v = best->v + da * best->tv + dp * best->tu;
+-	} else {
+-		u = best->u + std::clamp(0.5f * du, -0.08f, 0.08f);
+-		v = best->v + std::clamp(0.5f * dv, -0.08f, 0.08f);
+-	}
+-	return true;
++	context.activeState.awb.gains = { { output.gainR, 1.0f, output.gainB } };
++	context.activeState.awb.temperatureK = std::lround(output.kelvin);
+ }
+ 
+ int Awb::configure(IPAContext &context,
+ 		   [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+-	auto &gains = context.activeState.awb.gains;
+-	gains = { { 1.0, 1.0, 1.0 } };
+-	valid_ = false;
++	context.activeState.awb.gains = { { 1.0, 1.0, 1.0 } };
+ 	manual_ = false;
++	ambientSeen_ = false;
++	engine_.reset();
+ 
+ 	/*
+-	 * Start from the locus point nearest 4500 K instead of unity gains: the
+-	 * first frames before the first estimate (about four) used to come out
++	 * Start from the locus at 4500 K instead of unity gains: the first
++	 * frames before the first estimate (about four) used to come out
+ 	 * green, since raw green is the strongest channel.
+ 	 */
+-	const Candidate *start = nullptr;
+-	float bestD = 1e9f;
+-	for (const Candidate &c : candidates_) {
+-		if (c.fluo)
+-			continue;
+-		const float d = std::abs(1e6f / c.kelvin - 1e6f / 4500.0f);
+-		if (d < bestD) {
+-			bestD = d;
+-			start = &c;
+-		}
+-	}
+-	if (start) {
+-		gains = { { std::clamp(std::exp2(-start->u), 0.4f, 6.0f), 1.0,
+-			    std::clamp(std::exp2(-start->v), 0.4f, 6.0f) } };
+-		RGB<double> illuminant{ { std::exp2(static_cast<double>(start->u)), 1.0,
+-					  std::exp2(static_cast<double>(start->v)) } };
+-		context.activeState.awb.temperatureK = estimateCCT(illuminant);
+-	}
++	if (engine_.valid())
++		apply(context, engine_.start(4500.0f));
+ 
+ 	return 0;
+ }
+@@ -399,8 +159,15 @@ void Awb::queueRequest(typename Module::Context &context,
+ 		 * illuminant they would remove.
+ 		 */
+ 		context.activeState.awb.gains = manualGains_;
+-		RGB<double> illuminant{ { 1.0 / manualGains_.r(), 1.0, 1.0 / manualGains_.b() } };
+-		context.activeState.awb.temperatureK = estimateCCT(illuminant);
++		if (engine_.valid()) {
++			float mired, tint;
++			engine_.model().project(-std::log2(manualGains_.r()),
++						-std::log2(manualGains_.b()), mired, tint);
++			context.activeState.awb.temperatureK = std::lround(1e6f / mired);
++		} else {
++			RGB<double> illuminant{ { 1.0 / manualGains_.r(), 1.0, 1.0 / manualGains_.b() } };
++			context.activeState.awb.temperatureK = estimateCCT(illuminant);
++		}
+ 		LOG(IPASoftAwb, Debug) << "Manual gains R/B: " << manualGains_
+ 				       << "; temperature: " << context.activeState.awb.temperatureK;
+ 	}
+@@ -417,15 +184,56 @@ void Awb::prepare(IPAContext &context,
+ 	params->gains = gains;
+ }
+ 
++/*
++ * The latest reading of the ambient colour sensor, if the file holds a fresh
++ * one. It is a few dozen bytes replaced by rename, so one short read gets all
++ * of it or the one before.
++ */
++void Awb::readAmbient(awbcore::Scene &scene)
++{
++	if (ambientPath_.empty())
++		return;
++
++	const int fd = open(ambientPath_.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
++	if (fd < 0)
++		return;
++
++	struct stat st;
++	struct timespec now;
++	char text[256];
++	ssize_t len = -1;
++	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
++	    clock_gettime(CLOCK_REALTIME, &now) == 0) {
++		const double age = (now.tv_sec - st.st_mtim.tv_sec) +
++				   (now.tv_nsec - st.st_mtim.tv_nsec) * 1e-9;
++		if (age > -1.0 && age < kAmbientMaxAge)
++			len = read(fd, text, sizeof(text) - 1);
++	}
++	close(fd);
++	if (len <= 0)
++		return;
++	text[len] = '\0';
++
++	float kelvin, lux;
++	if (!awbcore::parseAmbient(text, kelvin, lux))
++		return;
++
++	scene.ambientValid = true;
++	scene.ambientKelvin = kelvin;
++	scene.ambientLux = lux;
++	if (!ambientSeen_) {
++		ambientSeen_ = true;
++		LOG(IPASoftAwb, Info) << "Ambient colour sensor: " << std::lround(kelvin)
++				      << " K, " << std::lround(lux) << " lux";
++	}
++}
++
+ void Awb::process(IPAContext &context,
+ 		  [[maybe_unused]] const uint32_t frame,
+ 		  IPAFrameContext &frameContext,
+ 		  const SwIspStats *stats,
+ 		  ControlList &metadata)
+ {
+-	const SwIspStats::Histogram &histogram = stats->yHistogram;
+-	const uint8_t blackLevel = context.activeState.blc.level;
+-
+ 	metadata.set(controls::ColourGains, { frameContext.gains.r(),
+ 					      frameContext.gains.b() });
+ 
+@@ -437,65 +245,50 @@ void Awb::process(IPAContext &context,
+ 	if (!stats->valid)
+ 		return;
+ 
+-	if (!candidates_.empty()) {
+-		float u, v;
+-		if (estimate(stats, context.activeState.lux.index,
+-			     context.activeState.lux.valid, u, v)) {
+-			if (!valid_) {
+-				u_ = u;
+-				v_ = v;
+-				valid_ = true;
+-			} else {
+-				/* The statistics come every fourth frame: move a third of the way */
+-				const float a = 0.33f;
+-				if (std::abs(u - u_) > 0.02f || std::abs(v - v_) > 0.02f) {
+-					u_ += a * (u - u_);
+-					v_ += a * (v - v_);
+-				}
+-			}
+-		}
++	if (!engine_.valid()) {
++		greyWorld(context, stats, metadata);
++		return;
++	}
+ 
+-		if (valid_) {
+-			/* Temperature of the nearest candidate: warm light is corrected a little less */
+-			float kelvin = 4000.0f, bestD = 1e9f;
+-			for (const Candidate &c : candidates_) {
+-				const float d = (c.u - u_) * (c.u - u_) + (c.v - v_) * (c.v - v_);
+-				if (d < bestD) {
+-					bestD = d;
+-					kelvin = c.kelvin;
+-				}
+-			}
+-			const float strength = 1.0f - (1.0f - strength_) *
+-					       std::clamp((5000.0f - kelvin) / 2200.0f, 0.0f, 1.0f);
+-
+-			/*
+-			 * Interpolate warm partial adaptation toward the 5500 K locus
+-			 * point rather than raw sensor (0, 0) so we preserve warm golden
+-			 * atmosphere without introducing a raw-green cast.
+-			 */
+-			const float effU = haveRef_ ? (uRef_ + strength * (u_ - uRef_)) : (strength * u_);
+-			const float effV = haveRef_ ? (vRef_ + strength * (v_ - vRef_)) : (strength * v_);
+-
+-			auto &gains = context.activeState.awb.gains;
+-			gains = { {
+-				std::clamp(std::exp2(-effU), 0.4f, 6.0f),
+-				1.0,
+-				std::clamp(std::exp2(-effV), 0.4f, 6.0f),
+-			} };
+-
+-			/* The colour temperature (and with it the CCM) follows the full illuminant */
+-			RGB<double> illuminant{ { std::exp2(static_cast<double>(u_)), 1.0,
+-						  std::exp2(static_cast<double>(v_)) } };
+-			context.activeState.awb.temperatureK = estimateCCT(illuminant);
+-			metadata.set(controls::ColourTemperature, context.activeState.awb.temperatureK);
++	/*
++	 * A frame with next to nothing usable in it (black, or burnt out) still
++	 * runs the tracker: without samples it keeps what it has, or the most
++	 * likely light for the scene brightness when it has nothing yet.
++	 */
++	const uint64_t total = std::accumulate(stats->chroma.begin(), stats->chroma.end(),
++					       uint64_t(0));
++	samples_.clear();
++	if (total >= kMinChromaWeight)
++		awbcore::samplesFromHistogram(stats->chroma.data(), stats->chromaU.data(),
++					      stats->chromaV.data(), stats->chromaY.data(),
++					      SwIspStats::kChromaBins, SwIspStats::kChromaMin,
++					      SwIspStats::kChromaStep, samples_);
++
++	awbcore::Scene scene;
++	scene.luxValid = context.activeState.lux.valid;
++	scene.luxIndex = context.activeState.lux.index;
++	readAmbient(scene);
++
++	const awbcore::Output o = engine_.step(samples_, scene);
++	apply(context, o);
++	metadata.set(controls::ColourTemperature, context.activeState.awb.temperatureK);
+ 
+-			LOG(IPASoftAwb, Debug)
+-				<< "gain R/B: " << gains << "; temperature: "
+-				<< context.activeState.awb.temperatureK;
+-			return;
+-		}
+-		/* No estimate yet: fall through to grey world */
+-	}
++	LOG(IPASoftAwb, Debug)
++		<< "gain R/B: " << context.activeState.awb.gains
++		<< "; temperature: " << context.activeState.awb.temperatureK
++		<< "; tint: " << o.tint
++		<< "; this run: " << (o.last.valid ? std::lround(1e6f / o.last.mired) : 0)
++		<< " K, neutral " << o.last.share << ", confidence " << o.last.confidence
++		<< ", followed " << o.kalmanGain
++		<< (scene.ambientValid ? "; ambient " : "")
++		<< (scene.ambientValid ? std::to_string(std::lround(scene.ambientKelvin)) : "");
++}
++
++/* Without a calibrated locus: the mean of the picture is grey */
++void Awb::greyWorld(IPAContext &context, const SwIspStats *stats, ControlList &metadata)
++{
++	const SwIspStats::Histogram &histogram = stats->yHistogram;
++	const uint8_t blackLevel = context.activeState.blc.level;
+ 
+ 	/*
+ 	 * Black level must be subtracted to get the correct AWB ratios, they
+diff --git a/src/ipa/simple/algorithms/awb.h b/src/ipa/simple/algorithms/awb.h
+index 8164d1b..967489b 100644
+--- a/src/ipa/simple/algorithms/awb.h
++++ b/src/ipa/simple/algorithms/awb.h
+@@ -7,9 +7,11 @@
+ 
+ #pragma once
+ 
++#include <string>
+ #include <vector>
+ 
+ #include "algorithm.h"
++#include "awb_core.h"
+ 
+ namespace libcamera {
+ 
+@@ -38,27 +40,17 @@ public:
+ 		     ControlList &metadata) override;
+ 
+ private:
+-	/* A candidate illuminant: log2 of its R/G and B/G, locus tangent, and prior */
+-	struct Candidate {
+-		float u, v, tu, tv, weight, kelvin;
+-		bool fluo;
+-	};
++	void apply(IPAContext &context, const awbcore::Output &output);
++	void readAmbient(awbcore::Scene &scene);
++	void greyWorld(IPAContext &context, const SwIspStats *stats, ControlList &metadata);
+ 
+-	bool estimate(const SwIspStats *stats, float luxIndex, bool luxValid,
+-		      float &u, float &v);
++	/* The illuminant model of the sensor and its state; invalid without a locus */
++	awbcore::Engine engine_;
++	std::vector<awbcore::Sample> samples_;
+ 
+-	std::vector<Candidate> candidates_;
+-	float strength_ = 0.92f;
+-	float sigma_ = 0.16f;
+-	float minConfidence_ = 0.04f;
+-
+-	/* Neutral reference on the locus (5500 K) for green-free warm partial adaptation */
+-	float uRef_ = 0.0f, vRef_ = 0.0f;
+-	bool haveRef_ = false;
+-
+-	/* Smoothed estimate (log2 R/G and B/G of the illuminant) */
+-	bool valid_ = false;
+-	float u_ = 0.0f, v_ = 0.0f;
++	/* File the ambient colour sensor's latest reading is kept in, if any */
++	std::string ambientPath_;
++	bool ambientSeen_ = false;
+ 
+ 	/* Manual white balance (AwbEnable false): the gains the application set */
+ 	bool manual_ = false;
+diff --git a/src/ipa/simple/algorithms/awb_core.cpp b/src/ipa/simple/algorithms/awb_core.cpp
+new file mode 100644
+index 0000000..c0c416d
+--- /dev/null
++++ b/src/ipa/simple/algorithms/awb_core.cpp
+@@ -0,0 +1,848 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Auto white balance core, see awb_core.h and port/camera-isp/AWB-DESIGN.md
++ */
++
++#include "awb_core.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++
++namespace awbcore {
++
++namespace {
++
++/* Illuminants considered: 12000 K to 1786 K, where the grey points reach that far */
++constexpr float kMiredCold = 83.3f;
++constexpr float kMiredWarm = 560.0f;
++/* Locus table and candidate grid */
++constexpr float kTableStep = 2.0f;	/* mireds */
++constexpr float kTableMargin = 30.0f;
++constexpr float kTangentSpan = 40.0f;	/* mireds either side */
++constexpr float kColStep = 8.0f;	/* mireds */
++constexpr float kRowStep = 0.04f;	/* log2 units of tint */
++constexpr float kTintMagenta = -0.08f;
++/* Fluorescent grey points: how close a candidate must be, and their prior */
++constexpr float kFluoSigma = 0.07f;
++constexpr float kFluoOutdoor = 0.03f;
++constexpr float kFluoIndoor = 0.70f;
++/* Lamps with a tint (LED, fluorescent) lie between these colour temperatures */
++constexpr float kLampCold = 160.0f;	/* 6250 K */
++constexpr float kLampWarm = 400.0f;	/* 2500 K */
++constexpr float kLampTaper = 40.0f;
++/* Estimate */
++constexpr float kMinShare = 0.02f;
++constexpr float kFullShare = 0.10f;
++/* An unlikely light needs more evidence: below this prior the evidence counts for less */
++constexpr float kPriorFull = 0.25f;
++constexpr float kRefineMired = 12.0f;
++constexpr float kRefineTint = 0.05f;
++/*
++ * Nothing reflects more than white: indoors, weight that would be brighter than
++ * the candidate's own white counts against it. Thresholds in stops, since light
++ * falls unevenly; beyond kBrightReach in chromaticity it is a lamp or a screen.
++ */
++constexpr float kBrightLambda = 4.0f;
++constexpr float kBrightFrom = 0.38f;	/* 1.3 times the white */
++constexpr float kBrightFull = 1.0f;	/* twice */
++constexpr float kBrightReach = 0.8f;
++/* Outdoors only candidates this much warmer than daylight can be a surface taken for the light */
++constexpr float kBrightWarmth = 60.0f;	/* mireds */
++/*
++ * A grey surface puts its peak on the candidate. When the centroid of what a
++ * candidate calls neutral sits well away from it, that is the edge of a colour
++ * outside the field of illuminants (skin, a painted wall), not a grey surface.
++ */
++constexpr float kPeakFull = 0.35f;	/* in sigmas */
++constexpr float kPeakNone = 0.90f;
++/* A big step of the estimate without a change of exposure is a change of scene */
++constexpr float kSuspectStep = 0.10f;
++constexpr float kSuspectClear = 0.05f;
++constexpr unsigned int kSuspectRuns = 24;	/* 3 s at 30 fps */
++constexpr float kSuspectFloor = 0.15f;
++/* Tracking: measurement noise at full confidence, drift per run, start */
++constexpr float kR0 = 0.02f * 0.02f;
++constexpr float kQ = 0.5f * kR0;
++constexpr float kPMax = 100.0f * kR0;
++constexpr float kPChange = 6.0f * kR0;
++constexpr float kMinConfidence = 0.04f;
++constexpr float kLuxChange = 25.0f;
++constexpr float kAmbientChange = 40.0f;	/* mireds */
++/* Warm light is corrected a little less: from 5000 K down to 2800 K */
++constexpr float kAdaptFull = 5000.0f;
++constexpr float kAdaptSpan = 2200.0f;
++constexpr float kAdaptRef = 5500.0f;
++constexpr float kGainMin = 0.4f;
++constexpr float kGainMax = 6.0f;
++
++/* Scene brightness prior (hand set on the phone for libcamera 0.7.2-18, patch 0033) */
++constexpr LuxAnchor kLuxAnchors[] = {
++	{ 150.0f, 172.0f, 85.0f, 0.35f },	/* sun */
++	{ 220.0f, 195.0f, 120.0f, 0.60f },	/* window, shade */
++	{ 290.0f, 245.0f, 135.0f, 0.55f },	/* indoor */
++	{ 380.0f, 285.0f, 140.0f, 0.50f },	/* dim */
++};
++
++inline float smoothstep(float e0, float e1, float x)
++{
++	const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
++	return t * t * (3.0f - 2.0f * t);
++}
++
++/* Fritsch-Carlson slopes of a monotone cubic through (x[i], y[i]) */
++void monotoneSlopes(const std::vector<double> &x, const std::vector<double> &y,
++		    std::vector<double> &m)
++{
++	const size_t n = x.size();
++	m.assign(n, 0.0);
++	if (n < 2)
++		return;
++
++	std::vector<double> d(n - 1);
++	for (size_t i = 0; i + 1 < n; i++)
++		d[i] = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
++
++	m[0] = d[0];
++	m[n - 1] = d[n - 2];
++	for (size_t i = 1; i + 1 < n; i++) {
++		if (d[i - 1] * d[i] <= 0.0)
++			continue;
++		const double h0 = x[i] - x[i - 1];
++		const double h1 = x[i + 1] - x[i];
++		const double w0 = 2.0 * h1 + h0;
++		const double w1 = h1 + 2.0 * h0;
++		m[i] = (w0 + w1) / (w0 / d[i - 1] + w1 / d[i]);
++	}
++}
++
++/* The cubic and its derivative; straight lines beyond the ends */
++void hermite(const std::vector<double> &x, const std::vector<double> &y,
++	     const std::vector<double> &m, double xq, double &yq, double &dyq)
++{
++	const size_t n = x.size();
++	if (xq <= x.front()) {
++		yq = y.front() + m.front() * (xq - x.front());
++		dyq = m.front();
++		return;
++	}
++	if (xq >= x.back()) {
++		yq = y.back() + m.back() * (xq - x.back());
++		dyq = m.back();
++		return;
++	}
++
++	size_t i = 0;
++	while (i + 2 < n && x[i + 1] < xq)
++		i++;
++
++	const double h = x[i + 1] - x[i];
++	const double t = (xq - x[i]) / h;
++	const double t2 = t * t, t3 = t2 * t;
++	yq = (2 * t3 - 3 * t2 + 1) * y[i] + (t3 - 2 * t2 + t) * h * m[i] +
++	     (-2 * t3 + 3 * t2) * y[i + 1] + (t3 - t2) * h * m[i + 1];
++	dyq = ((6 * t2 - 6 * t) * y[i] + (-6 * t2 + 6 * t) * y[i + 1]) / h +
++	      (3 * t2 - 4 * t + 1) * m[i] + (3 * t2 - 2 * t) * m[i + 1];
++}
++
++/* Least squares line y = a + b x; false when x does not spread */
++bool fitLine(const std::vector<double> &x, const std::vector<double> &y, double &a, double &b)
++{
++	const size_t n = x.size();
++	if (n < 2)
++		return false;
++	double mx = 0, my = 0;
++	for (size_t i = 0; i < n; i++) {
++		mx += x[i];
++		my += y[i];
++	}
++	mx /= n;
++	my /= n;
++	double sxx = 0, sxy = 0;
++	for (size_t i = 0; i < n; i++) {
++		sxx += (x[i] - mx) * (x[i] - mx);
++		sxy += (x[i] - mx) * (y[i] - my);
++	}
++	if (sxx < 0.02)
++		return false;
++	b = sxy / sxx;
++	a = my - b * mx;
++	return true;
++}
++
++} /* namespace */
++
++/*
++ * The locus. In log chromaticity a black body moves along a nearly straight
++ * line, and its position on that line is linear in 1 / T (Wien), so
++ * s = log2(R/B) = u - v is the natural parameter: the curve is a monotone cubic
++ * u(s) through the stock grey points (v = u - s), and mired = a + b s is fitted
++ * through the grey points whose temperature is known (2000 to 7000 K: D65, A,
++ * horizon). The tuning file's labels beyond that range are clamped guesses
++ * (10000, 10250, 10500 K for three different shade points) and are not used.
++ */
++bool Model::init(const Tuning &tuning)
++{
++	t_ = tuning;
++	valid_ = false;
++	ks_.clear();
++	ku_.clear();
++	kd_.clear();
++	table_.clear();
++	fluo_.clear();
++
++	const size_t n = t_.locus.size() / 2;
++	if (n < 2 || t_.locus.size() % 2)
++		return false;
++	const bool haveK = t_.cct.size() == n;
++
++	struct Knot {
++		double s, u, k;
++	};
++	std::vector<Knot> knots;
++	for (size_t i = 0; i < n; i++) {
++		const float rg = t_.locus[2 * i], bg = t_.locus[2 * i + 1];
++		if (!(rg > 0.0f) || !(bg > 0.0f))
++			continue;
++		const double u = std::log2(rg), v = std::log2(bg);
++		knots.push_back({ u - v, u, haveK ? t_.cct[i] : 0.0 });
++	}
++	std::sort(knots.begin(), knots.end(),
++		  [](const Knot &a, const Knot &b) { return a.s < b.s; });
++	std::vector<double> ls, lm, as, am;
++	for (const Knot &k : knots) {
++		if (!ks_.empty() && k.s - ks_.back() < 1e-3)
++			continue;
++		ks_.push_back(k.s);
++		ku_.push_back(k.u);
++		if (k.k >= 1500.0 && k.k <= 20000.0) {
++			as.push_back(k.s);
++			am.push_back(1e6 / k.k);
++			if (k.k >= 2000.0 && k.k <= 7000.0) {
++				ls.push_back(k.s);
++				lm.push_back(1e6 / k.k);
++			}
++		}
++	}
++	if (ks_.size() < 2)
++		return false;
++	monotoneSlopes(ks_, ku_, kd_);
++
++	/* mireds per unit of log2(R/B): 157 (main) to 283 (macro) on this phone */
++	bool fitted = fitLine(ls, lm, a_, b_) && b_ > 60.0 && b_ < 500.0;
++	if (!fitted)
++		fitted = fitLine(as, am, a_, b_) && b_ > 60.0 && b_ < 500.0;
++	if (!fitted) {
++		/* no usable labels: a typical sensor (R/G = B/G near 5300 K) */
++		a_ = 190.0;
++		b_ = 165.0;
++	}
++
++	mMin_ = std::max<float>(kMiredCold, a_ + b_ * ks_.front());
++	mMax_ = std::min<float>(kMiredWarm, a_ + b_ * ks_.back());
++	if (mMax_ - mMin_ < 40.0f)
++		return false;
++
++	for (float m = mMin_ - kTableMargin; m <= mMax_ + kTableMargin + 0.01f; m += kTableStep)
++		table_.push_back(node(m));
++	valid_ = true;
++
++	dLo_ = kTintMagenta;
++	float dMax = 0.14f;
++	for (size_t i = 0; i + 1 < t_.fluorescent.size(); i += 2) {
++		const float rg = t_.fluorescent[i], bg = t_.fluorescent[i + 1];
++		if (!(rg > 0.0f) || !(bg > 0.0f))
++			continue;
++		Fluo f;
++		f.u = std::log2(rg);
++		f.v = std::log2(bg);
++		project(f.u, f.v, f.m, f.d);
++		fluo_.push_back(f);
++		dMax = std::max(dMax, f.d);
++	}
++	dHi_ = std::clamp(dMax + 0.06f, 0.20f, 0.52f);
++
++	return true;
++}
++
++void Model::evalLocus(double mired, double &u, double &v, double &du, double &dv) const
++{
++	const double s = (mired - a_) / b_;
++	double dus;
++	hermite(ks_, ku_, kd_, s, u, dus);
++	v = u - s;
++	du = dus / b_;
++	dv = (dus - 1.0) / b_;
++}
++
++Model::Node Model::node(float mired) const
++{
++	double u, v, du, dv;
++	evalLocus(mired, u, v, du, dv);
++	const double len = std::max(std::hypot(du, dv), 1e-9);
++	Node nd;
++	nd.m = mired;
++	nd.u = u;
++	nd.v = v;
++	/*
++	 * The direction of the locus over a stretch of it, not at the point: the
++	 * grey points make it bend, and normals of a bent curve cross on its
++	 * inner side, where the fluorescent lamps are.
++	 */
++	double u0, v0, u1, v1, x, y;
++	evalLocus(mired - kTangentSpan, u0, v0, x, y);
++	evalLocus(mired + kTangentSpan, u1, v1, x, y);
++	const double chord = std::max(std::hypot(u1 - u0, v1 - v0), 1e-9);
++	nd.tu = (u1 - u0) / chord;
++	nd.tv = (v1 - v0) / chord;
++	/* turned clockwise: towards less red and less blue, green */
++	nd.gu = nd.tv;
++	nd.gv = -nd.tu;
++	nd.speed = len;
++	return nd;
++}
++
++void Model::point(float mired, float tint, float &u, float &v) const
++{
++	const Node nd = node(std::clamp(mired, table_.front().m, table_.back().m));
++	u = nd.u + tint * nd.gu;
++	v = nd.v + tint * nd.gv;
++}
++
++void Model::project(float u, float v, float &mired, float &tint) const
++{
++	const Node *best = &table_.front();
++	float bestD = 1e9f;
++	for (const Node &nd : table_) {
++		const float d = (u - nd.u) * (u - nd.u) + (v - nd.v) * (v - nd.v);
++		if (d < bestD) {
++			bestD = d;
++			best = &nd;
++		}
++	}
++
++	/* then along the locus until the point is straight across from it */
++	Node nd = *best;
++	for (unsigned int i = 0; i < 6; i++) {
++		const float along = (u - nd.u) * nd.tu + (v - nd.v) * nd.tv;
++		const float step = std::clamp(along / nd.speed, -4.0f * kTableStep, 4.0f * kTableStep);
++		nd = node(std::clamp(nd.m + step, table_.front().m, table_.back().m));
++		if (std::abs(step) < 0.05f)
++			break;
++	}
++	mired = nd.m;
++	tint = (u - nd.u) * nd.gu + (v - nd.v) * nd.gv;
++}
++
++/* Flat from 2500 to 7500 K, a little less beyond */
++float Model::baseWeight(float mired) const
++{
++	if (mired < 133.3f)
++		return std::max(0.70f, 1.0f - 0.30f * (133.3f - mired) / 50.0f);
++	if (mired > 400.0f)
++		return std::max(0.70f, 1.0f - 0.30f * (mired - 400.0f) / 160.0f);
++	return 1.0f;
++}
++
++/* Bright scenes are daylight, dim ones are lamps: a wide bell that never vetoes */
++void Model::luxPrior(const Scene &scene, float &target, float &sigma, float &floor) const
++{
++	const LuxAnchor *a = kLuxAnchors;
++	size_t n = sizeof(kLuxAnchors) / sizeof(kLuxAnchors[0]);
++	if (!t_.luxAnchors.empty()) {
++		a = t_.luxAnchors.data();
++		n = t_.luxAnchors.size();
++	}
++
++	target = a[n - 1].mired;
++	sigma = a[n - 1].sigma;
++	floor = a[n - 1].floor;
++	if (scene.luxIndex <= a[0].lux) {
++		target = a[0].mired;
++		sigma = a[0].sigma;
++		floor = a[0].floor;
++	} else {
++		for (size_t i = 0; i + 1 < n; i++) {
++			if (scene.luxIndex > a[i + 1].lux)
++				continue;
++			const float t = (scene.luxIndex - a[i].lux) / (a[i + 1].lux - a[i].lux);
++			target = a[i].mired + t * (a[i + 1].mired - a[i].mired);
++			sigma = a[i].sigma + t * (a[i + 1].sigma - a[i].sigma);
++			floor = a[i].floor + t * (a[i + 1].floor - a[i].floor);
++			break;
++		}
++	}
++}
++
++float Model::luxWeight(float mired, const Scene &scene) const
++{
++	if (!scene.luxValid)
++		return 1.0f;
++
++	float target, sigma, floor;
++	luxPrior(scene, target, sigma, floor);
++	const float dm = (mired - target) / sigma;
++	return floor + (1.0f - floor) * std::exp(-0.5f * dm * dm);
++}
++
++/* The colour of light expected at this brightness, mireds */
++float Model::luxTarget(const Scene &scene) const
++{
++	if (!scene.luxValid)
++		return 1e6f / 4500.0f;
++
++	float target, sigma, floor;
++	luxPrior(scene, target, sigma, floor);
++	return target;
++}
++
++/* The ambient colour sensor sees the scene too, so it is a hint, not the answer */
++float Model::ambientWeight(float mired, const Scene &scene) const
++{
++	if (!scene.ambientValid || scene.ambientLux < 1.5f ||
++	    scene.ambientKelvin < 1800.0f || scene.ambientKelvin > 12000.0f)
++		return 1.0f;
++
++	const float dm = (mired - 1e6f / scene.ambientKelvin) / t_.ambientSigma;
++	return t_.ambientFloor + (1.0f - t_.ambientFloor) * std::exp(-0.5f * dm * dm);
++}
++
++/* 0 in daylight, 1 under lamps: how much tint an illuminant may have */
++float Model::indoorness(const Scene &scene) const
++{
++	float indoor = scene.luxValid ? smoothstep(170.0f, 290.0f, scene.luxIndex) : 0.6f;
++
++	/* thousands of lux reflected from the scene: no lamp does that */
++	if (scene.ambientValid && scene.ambientLux >= 1.5f) {
++		const float bright = smoothstep(std::log10(1500.0f), std::log10(6000.0f),
++						std::log10(scene.ambientLux));
++		indoor *= 1.0f - 0.85f * bright;
++	}
++
++	return indoor;
++}
++
++/*
++ * Real lights sit on the locus or on its green side (fluorescent tubes, most
++ * LEDs), never far on the magenta side, and daylight has no tint at all. The
++ * stock fluorescent grey points are lamps that exist, so they keep a prior of
++ * their own.
++ */
++float Model::tintWeight(float mired, float tint, float u, float v, float indoor) const
++{
++	float w;
++	if (tint < 0.0f) {
++		const float d = tint / t_.magentaSigma;
++		w = std::exp(-0.5f * d * d);
++	} else {
++		float lamp = 1.0f;
++		if (mired < kLampCold)
++			lamp = std::clamp(1.0f - (kLampCold - mired) / kLampTaper, 0.0f, 1.0f);
++		else if (mired > kLampWarm)
++			lamp = std::clamp(1.0f - (mired - kLampWarm) / kLampTaper, 0.0f, 1.0f);
++		const float sigma = t_.greenSigmaOutdoor +
++				    lamp * indoor * (t_.greenSigmaIndoor - t_.greenSigmaOutdoor);
++		const float d = tint / sigma;
++		w = std::exp(-0.5f * d * d);
++	}
++
++	const float wf = kFluoOutdoor + indoor * (kFluoIndoor - kFluoOutdoor);
++	for (const Fluo &f : fluo_) {
++		const float d2 = (u - f.u) * (u - f.u) + (v - f.v) * (v - f.v);
++		if (d2 < 9.0f * kFluoSigma * kFluoSigma)
++			w = std::max(w, wf * std::exp(-0.5f * d2 / (kFluoSigma * kFluoSigma)));
++	}
++
++	return w;
++}
++
++float Model::prior(float mired, float tint, const Scene &scene) const
++{
++	float u, v;
++	point(mired, tint, u, v);
++	return baseWeight(mired) * luxWeight(mired, scene) * ambientWeight(mired, scene) *
++	       tintWeight(mired, tint, u, v, indoorness(scene));
++}
++
++float Model::priorMired(const Scene &scene) const
++{
++	float best = 0.0f, bestM = 0.5f * (mMin_ + mMax_);
++	for (float m = mMin_; m <= mMax_; m += kTableStep) {
++		const float w = baseWeight(m) * luxWeight(m, scene) * ambientWeight(m, scene);
++		if (w > best) {
++			best = w;
++			bestM = m;
++		}
++	}
++	return bestM;
++}
++
++/*
++ * The estimate. A candidate illuminant (colour temperature and tint) explains
++ * as neutral the samples within about sigma of it; its score is that share of
++ * the weight times its prior. The winner is refined to the centroid of its
++ * neutral samples, inside its own grid cell. The confidence says how much the
++ * tracker may trust it: little evidence, a close second explanation or a scene
++ * of a single colour all lower it.
++ */
++Estimate Model::estimate(const std::vector<Sample> &samples, const Scene &scene) const
++{
++	Estimate e;
++	if (!valid_)
++		return e;
++
++	double total = 0.0;
++	for (const Sample &s : samples)
++		total += s.w;
++	if (!(total > 0.0))
++		return e;
++	const float norm = 1.0f / total;
++
++	const float sigma = std::clamp(t_.sigma, 0.05f, 0.30f);
++	const float inv2s2 = 1.0f / (2.0f * sigma * sigma);
++	const float cutoff = 9.0f * sigma * sigma;	/* 3 sigma */
++	const float indoor = indoorness(scene);
++
++	/* log2 of each sample's green level, where it is known */
++	std::vector<float> ly(samples.size(), 0.0f);
++	bool haveY = false;
++	for (size_t i = 0; i < samples.size(); i++) {
++		if (samples[i].y > 0.0f) {
++			ly[i] = std::log2(samples[i].y);
++			haveY = true;
++		}
++	}
++	const float core = 2.25f * sigma * sigma;	/* 1.5 sigma */
++	const float reach = kBrightReach * kBrightReach;
++
++	/*
++	 * Share of the weight that is neutral under (u, v); *near: within 3
++	 * sigma; *brighter: share that would outshine the white of (u, v).
++	 */
++	auto neutral = [&](float u, float v, float *near, float *brighter) {
++		float acc = 0.0f, in = 0.0f, accY = 0.0f, accW = 0.0f, cu = 0.0f, cv = 0.0f;
++		for (size_t i = 0; i < samples.size(); i++) {
++			const Sample &s = samples[i];
++			const float du = s.u - u, dv = s.v - v;
++			const float d2 = du * du + dv * dv;
++			if (d2 < cutoff) {
++				const float w = s.w * std::exp(-d2 * inv2s2);
++				acc += w;
++				cu += w * du;
++				cv += w * dv;
++				in += s.w;
++				if (s.y > 0.0f) {
++					accY += w * s.y;
++					accW += w;
++				}
++			}
++		}
++		if (near)
++			*near = in * norm;
++		if (brighter) {
++			*brighter = 0.0f;
++			if (haveY && accW > 0.0f) {
++				const float white = std::log2(accY / accW);
++				float over = 0.0f;
++				for (size_t i = 0; i < samples.size(); i++) {
++					const Sample &s = samples[i];
++					if (!(s.y > 0.0f))
++						continue;
++					const float du = s.u - u, dv = s.v - v;
++					const float d2 = du * du + dv * dv;
++					if (d2 < core || d2 > reach)
++						continue;
++					/* its strongest channel after white balance */
++					const float top = ly[i] + std::max(0.0f, std::max(du, dv));
++					over += s.w * smoothstep(kBrightFrom, kBrightFull, top - white);
++				}
++				*brighter = over * norm;
++			}
++		}
++		if (!(acc > 0.0f))
++			return 0.0f;
++		const float off = std::hypot(cu, cv) / (acc * sigma);
++		return acc * norm * (1.0f - smoothstep(kPeakFull, kPeakNone, off));
++	};
++
++	struct Cand {
++		float m, d, u, v, score;
++	};
++	std::vector<Cand> cands;
++	cands.reserve(1024);
++	const Cand *best = nullptr;
++	const float target = luxTarget(scene);
++	for (float m = mMin_; m <= mMax_ + 0.01f; m += kColStep) {
++		const Node nd = node(m);
++		const float wm = baseWeight(m) * luxWeight(m, scene) * ambientWeight(m, scene);
++		const float lambda = kBrightLambda *
++				     std::max(indoor, std::clamp((m - target) / kBrightWarmth, 0.0f, 1.0f));
++		for (float d = dLo_; d <= dHi_ + 0.001f; d += kRowStep) {
++			const float u = nd.u + d * nd.gu, v = nd.v + d * nd.gv;
++			const float pr = wm * tintWeight(m, d, u, v, indoor);
++			if (pr < 1e-3f)
++				continue;
++			float brighter = 0.0f;
++			const float share = neutral(u, v, nullptr, lambda > 0.05f ? &brighter : nullptr);
++			cands.push_back({ m, d, u, v, pr * share * std::exp(-lambda * brighter) });
++		}
++	}
++	for (const Cand &c : cands)
++		if (!best || c.score > best->score)
++			best = &c;
++	if (!best || !(best->score > 0.0f))
++		return e;
++
++	/* the best explanation that is a different one: over 2.5 sigma away */
++	float second = 0.0f;
++	const float apart = 6.25f * sigma * sigma;
++	for (const Cand &c : cands) {
++		const float du = c.u - best->u, dv = c.v - best->v;
++		if (du * du + dv * dv > apart)
++			second = std::max(second, c.score);
++	}
++
++	float u = best->u, v = best->v, m = best->m, d = best->d;
++	for (unsigned int it = 0; it < 3; it++) {
++		float ws = 0.0f, cu = 0.0f, cv = 0.0f;
++		for (const Sample &s : samples) {
++			const float du = s.u - u, dv = s.v - v;
++			const float d2 = du * du + dv * dv;
++			if (d2 < cutoff) {
++				const float w = s.w * std::exp(-d2 * inv2s2);
++				ws += w;
++				cu += w * s.u;
++				cv += w * s.v;
++			}
++		}
++		if (!(ws > 0.0f))
++			break;
++		project(cu / ws, cv / ws, m, d);
++		m = std::clamp(m, std::max(mMin_, best->m - kRefineMired),
++			       std::min(mMax_, best->m + kRefineMired));
++		d = std::clamp(d, std::max(dLo_, best->d - kRefineTint),
++			       std::min(dHi_, best->d + kRefineTint));
++		point(m, d, u, v);
++	}
++
++	float near = 0.0f;
++	e.share = neutral(u, v, &near, &e.brighter);
++	e.others = 1.0f - near;
++	e.u = u;
++	e.v = v;
++	e.mired = m;
++	e.tint = d;
++	e.runnerUp = second / best->score;
++	const float strength = e.share * std::min(1.0f, prior(m, d, scene) / kPriorFull);
++	e.valid = strength >= kMinShare;
++
++	const float evidence = smoothstep(kMinShare, kFullShare, strength);
++	const float ambiguity = std::clamp((1.0f - e.runnerUp) / 0.5f, 0.2f, 1.0f);
++	const float diversity = 0.35f + 0.65f * smoothstep(0.10f, 0.35f, e.others);
++	e.confidence = e.valid ? evidence * ambiguity * diversity : 0.0f;
++
++	return e;
++}
++
++void Model::gains(float u, float v, float &gainR, float &gainB) const
++{
++	float m, d;
++	project(u, v, m, d);
++
++	const float kelvin = 1e6f / m;
++	const float strength = 1.0f - (1.0f - t_.strength) *
++			       std::clamp((kAdaptFull - kelvin) / kAdaptSpan, 0.0f, 1.0f);
++
++	/* what is left in the picture: part of the way from 5500 K to the light */
++	float lu, lv, ru, rv;
++	point(m, 0.0f, lu, lv);
++	point(std::clamp(1e6f / kAdaptRef, mMin_, mMax_), 0.0f, ru, rv);
++	const float eu = u - (1.0f - strength) * (lu - ru);
++	const float ev = v - (1.0f - strength) * (lv - rv);
++
++	gainR = std::clamp(std::exp2(-eu), kGainMin, kGainMax);
++	gainB = std::clamp(std::exp2(-ev), kGainMin, kGainMax);
++}
++
++bool Engine::init(const Tuning &tuning)
++{
++	reset();
++	return model_.init(tuning);
++}
++
++void Engine::reset()
++{
++	tracking_ = false;
++	suspect_ = 0;
++	p_ = kPMax;
++	haveLux_ = false;
++	haveAmbient_ = false;
++}
++
++Output Engine::output(float u, float v) const
++{
++	Output o;
++	float m;
++	o.u = u;
++	o.v = v;
++	model_.project(u, v, m, o.tint);
++	o.kelvin = 1e6f / m;
++	model_.gains(u, v, o.gainR, o.gainB);
++	return o;
++}
++
++Output Engine::start(float kelvin) const
++{
++	if (!model_.valid())
++		return Output{};
++
++	float u, v;
++	model_.point(std::clamp(1e6f / kelvin, model_.miredMin(), model_.miredMax()), 0.0f, u, v);
++	return output(u, v);
++}
++
++/*
++ * One run. The state is the illuminant (u, v) with one variance p: it grows by
++ * kQ each run (light drifts) and jumps when the exposure or the ambient sensor
++ * says the scene changed. An estimate of confidence q is a measurement with
++ * variance kR0 / q^2, so the gain p / (p + r) is about a half per run for a
++ * sure estimate, a tenth for a doubtful one, and one for the first.
++ */
++Output Engine::step(const std::vector<Sample> &samples, const Scene &scene)
++{
++	if (!model_.valid())
++		return Output{};
++
++	const Estimate e = model_.estimate(samples, scene);
++
++	bool changed = false;
++	if (scene.luxValid) {
++		if (haveLux_ && std::abs(scene.luxIndex - lastLux_) >= kLuxChange)
++			changed = true;
++		if (!haveLux_ || changed)
++			lastLux_ = scene.luxIndex;
++		haveLux_ = true;
++	}
++	if (scene.ambientValid && scene.ambientKelvin > 0.0f) {
++		const float am = 1e6f / scene.ambientKelvin;
++		const bool moved = haveAmbient_ && std::abs(am - lastAmbientMired_) >= kAmbientChange;
++		if (!haveAmbient_ || moved)
++			lastAmbientMired_ = am;
++		changed |= moved;
++		haveAmbient_ = true;
++	}
++	if (changed)
++		p_ = std::max(p_, kPChange);
++
++	/*
++	 * The estimate jumped but neither the exposure nor the ambient sensor
++	 * moved: the camera turned to something else (a wall, a face) under the
++	 * same light. Trust it little at first, fully once it has held for
++	 * kSuspectRuns.
++	 */
++	float trust = 1.0f;
++	if (tracking_ && e.valid && !changed) {
++		const float step = std::hypot(e.u - u_, e.v - v_);
++		if (step > kSuspectStep)
++			suspect_ = std::min(suspect_ + 1, kSuspectRuns);
++		else if (step < kSuspectClear)
++			suspect_ = 0;
++		if (suspect_)
++			trust = std::max(kSuspectFloor, static_cast<float>(suspect_) / kSuspectRuns);
++	} else {
++		suspect_ = 0;
++	}
++
++	float gain = 0.0f;
++	if (e.valid && e.confidence * trust >= kMinConfidence) {
++		const float q = e.confidence * trust;
++		const float r = kR0 / (q * q);
++		if (!tracking_) {
++			u_ = e.u;
++			v_ = e.v;
++			p_ = std::min(r, kPMax);
++			tracking_ = true;
++			gain = 1.0f;
++		} else {
++			p_ = std::min(p_ + kQ, kPMax);
++			gain = p_ / (p_ + r);
++			u_ += gain * (e.u - u_);
++			v_ += gain * (e.v - v_);
++			p_ *= 1.0f - gain;
++		}
++	} else if (tracking_) {
++		p_ = std::min(p_ + kQ, kPMax);
++	}
++
++	Output o;
++	if (tracking_) {
++		o = output(u_, v_);
++		o.valid = true;
++	} else {
++		/* nothing neutral seen yet: the most likely light for this scene */
++		float u, v;
++		model_.point(model_.priorMired(scene), 0.0f, u, v);
++		o = output(u, v);
++	}
++	o.last = e;
++	o.kalmanGain = gain;
++	return o;
++}
++
++void samplesFromHistogram(const uint32_t *hist, const float *sumU, const float *sumV,
++			  const float *sumY, unsigned int n, float min, float step,
++			  std::vector<Sample> &out)
++{
++	out.clear();
++	for (unsigned int y = 0; y < n; y++) {
++		for (unsigned int x = 0; x < n; x++) {
++			const unsigned int i = y * n + x;
++			if (!hist[i])
++				continue;
++			const float w = hist[i];
++			const float lo = min + x * step, lov = min + y * step;
++			float u = lo + 0.5f * step, v = lov + 0.5f * step;
++			if (sumU && sumV) {
++				/* a centroid outside its bin means the sums are not there */
++				const float cu = sumU[i] / w, cv = sumV[i] / w;
++				if (cu >= lo - 0.01f && cu <= lo + step + 0.01f &&
++				    cv >= lov - 0.01f && cv <= lov + step + 0.01f) {
++					u = cu;
++					v = cv;
++				}
++			}
++			out.push_back({ u, v, w, sumY ? sumY[i] / w : 0.0f });
++		}
++	}
++}
++
++bool parseAmbient(const char *text, float &kelvin, float &lux)
++{
++	if (!text)
++		return false;
++	const char *c = std::strstr(text, "\"cct\"");
++	const char *l = std::strstr(text, "\"lux\"");
++	if (!c || !l)
++		return false;
++	c = std::strchr(c, ':');
++	l = std::strchr(l, ':');
++	if (!c || !l)
++		return false;
++
++	char *end = nullptr;
++	const float k = std::strtof(c + 1, &end);
++	if (end == c + 1)
++		return false;
++	const float x = std::strtof(l + 1, &end);
++	if (end == l + 1)
++		return false;
++	if (!std::isfinite(k) || !std::isfinite(x) || x < 1.5f || k < 1800.0f || k > 12000.0f)
++		return false;
++
++	kelvin = k;
++	lux = x;
++	return true;
++}
++
++} /* namespace awbcore */
+diff --git a/src/ipa/simple/algorithms/awb_core.h b/src/ipa/simple/algorithms/awb_core.h
+new file mode 100644
+index 0000000..a8996ec
+--- /dev/null
++++ b/src/ipa/simple/algorithms/awb_core.h
+@@ -0,0 +1,217 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Auto white balance core: illuminant estimate on the sensor's calibrated
++ * locus, with a tint axis, scene priors and confidence weighted tracking.
++ *
++ * No dependencies beyond the C++17 standard library, so the same file builds
++ * into the libcamera simple IPA (packages/libcamera patch 0034), into
++ * phone-hdrplus and into the offline tests (camera-isp/awb/tests).
++ *
++ * The canonical copy is port/camera-isp/awb/awb_core.{h,cpp}; the design is in
++ * port/camera-isp/AWB-DESIGN.md.
++ */
++
++#pragma once
++
++#include <stdint.h>
++#include <vector>
++
++namespace awbcore {
++
++/* Scene brightness prior anchor: see Tuning::luxAnchors */
++struct LuxAnchor {
++	float lux;	/* lux index (1.03x exposure steps; higher is darker) */
++	float mired;	/* most likely illuminant */
++	float sigma;	/* mireds */
++	float floor;	/* weight far from it, 0..1 */
++};
++
++/*
++ * Per sensor tuning. `locus`, `fluorescent`, `cct`, `strength` and `sigma` are
++ * the keys of the tuning file's Awb block; the rest have defaults that hold for
++ * all four sensors of the 10T and may be overridden there.
++ */
++struct Tuning {
++	/* grey points (R/G, B/G) of the stock illuminants, any order */
++	std::vector<float> locus;
++	/* grey points of lamps off the locus (fluorescent tubes) */
++	std::vector<float> fluorescent;
++	/* colour temperature of each locus point, K (optional) */
++	std::vector<float> cct;
++	/* share of the illuminant colour removed at 2800 K and below (1 above 5000 K) */
++	float strength = 0.92f;
++	/* how far from the illuminant a pixel still counts as neutral, log2 units */
++	float sigma = 0.12f;
++
++	/* tint prior (standard deviations, log2 units perpendicular to the locus) */
++	float magentaSigma = 0.05f;
++	float greenSigmaOutdoor = 0.04f;
++	float greenSigmaIndoor = 0.07f;
++	/* ambient colour sensor prior */
++	float ambientSigma = 45.0f;	/* mireds */
++	float ambientFloor = 0.25f;
++	/* lux index prior; empty means the defaults */
++	std::vector<LuxAnchor> luxAnchors;
++};
++
++/*
++ * One chromaticity sample: log2(R/G), log2(B/G), its weight, and the mean green
++ * level of its pixels (linear, any unit; 0 when unknown).
++ */
++struct Sample {
++	float u, v, w;
++	float y = 0.0f;
++};
++
++/* What is known about the scene besides its colours */
++struct Scene {
++	bool luxValid = false;
++	float luxIndex = 0.0f;
++	/* ambient colour sensor (rear TCS3408): kelvin and lux */
++	bool ambientValid = false;
++	float ambientKelvin = 0.0f;
++	float ambientLux = 0.0f;
++};
++
++struct Estimate {
++	bool valid = false;
++	float u = 0.0f, v = 0.0f;	/* illuminant, log2(R/G) and log2(B/G) */
++	float mired = 0.0f;		/* position along the locus */
++	float tint = 0.0f;		/* distance from the locus, green positive */
++	float share = 0.0f;		/* weight that is neutral under it, 0..1 */
++	float others = 0.0f;		/* weight that is clearly not neutral under it */
++	float runnerUp = 0.0f;		/* score of the best other explanation / best */
++	float brighter = 0.0f;		/* weight that is brighter than its white would be */
++	float confidence = 0.0f;	/* 0..1 */
++};
++
++/* The sensor's illuminant model: locus, tint axis, priors and the estimator */
++class Model
++{
++public:
++	bool init(const Tuning &tuning);
++	bool valid() const { return valid_; }
++
++	float miredMin() const { return mMin_; }
++	float miredMax() const { return mMax_; }
++	float tintMin() const { return dLo_; }
++	float tintMax() const { return dHi_; }
++
++	/* The locus point at `mired`, moved `tint` towards green */
++	void point(float mired, float tint, float &u, float &v) const;
++	/* The locus coordinates of a chromaticity */
++	void project(float u, float v, float &mired, float &tint) const;
++
++	/* Prior of an illuminant (0..1) */
++	float prior(float mired, float tint, const Scene &scene) const;
++	/* The most likely illuminant without looking at the picture */
++	float priorMired(const Scene &scene) const;
++
++	Estimate estimate(const std::vector<Sample> &samples, const Scene &scene) const;
++
++	/*
++	 * Gains (G is 1) that remove the illuminant (u, v). Warm light is
++	 * removed a little less (Tuning::strength), along the locus only: the
++	 * tint always goes completely.
++	 */
++	void gains(float u, float v, float &gainR, float &gainB) const;
++
++	const Tuning &tuning() const { return t_; }
++
++private:
++	struct Node {
++		float m, u, v;		/* locus point */
++		float tu, tv;		/* unit tangent towards warm */
++		float gu, gv;		/* unit normal towards green */
++		float speed;		/* log2 units per mired */
++	};
++	struct Fluo {
++		float u, v, m, d;
++	};
++
++	void evalLocus(double mired, double &u, double &v, double &du, double &dv) const;
++	Node node(float mired) const;
++	void luxPrior(const Scene &scene, float &target, float &sigma, float &floor) const;
++	float luxWeight(float mired, const Scene &scene) const;
++	float luxTarget(const Scene &scene) const;
++	float indoorness(const Scene &scene) const;
++	float tintWeight(float mired, float tint, float u, float v, float indoor) const;
++	float baseWeight(float mired) const;
++	float ambientWeight(float mired, const Scene &scene) const;
++
++	Tuning t_;
++	bool valid_ = false;
++
++	/* monotone cubic through the grey points: u over s = u - v */
++	std::vector<double> ks_, ku_, kd_;
++	/* mired = a_ + b_ * s */
++	double a_ = 0.0, b_ = 1.0;
++
++	float mMin_ = 0.0f, mMax_ = 0.0f;
++	float dLo_ = 0.0f, dHi_ = 0.0f;
++	std::vector<Node> table_;	/* every kTableStep mireds */
++	std::vector<Fluo> fluo_;
++};
++
++/* What the pipeline applies */
++struct Output {
++	bool valid = false;		/* an illuminant was estimated at least once */
++	float u = 0.0f, v = 0.0f;	/* tracked illuminant */
++	float kelvin = 0.0f;		/* its colour temperature (picks the colour matrix) */
++	float tint = 0.0f;
++	float gainR = 1.0f, gainB = 1.0f;
++	Estimate last;			/* the estimate of this run, for logs */
++	float kalmanGain = 0.0f;
++};
++
++/*
++ * The model plus the state over time: a scalar Kalman filter on (u, v) whose
++ * measurement noise follows the confidence of each estimate.
++ */
++class Engine
++{
++public:
++	bool init(const Tuning &tuning);
++	bool valid() const { return model_.valid(); }
++	const Model &model() const { return model_; }
++
++	/* Forget the scene (camera start) */
++	void reset();
++	/* The output before any statistics: the locus at `kelvin` */
++	Output start(float kelvin) const;
++	/* One statistics run */
++	Output step(const std::vector<Sample> &samples, const Scene &scene);
++
++private:
++	Output output(float u, float v) const;
++
++	Model model_;
++	bool tracking_ = false;
++	float u_ = 0.0f, v_ = 0.0f;
++	float p_ = 0.0f;		/* variance of the state */
++	bool haveLux_ = false;
++	float lastLux_ = 0.0f;
++	bool haveAmbient_ = false;
++	float lastAmbientMired_ = 0.0f;
++	unsigned int suspect_ = 0;	/* runs the estimate has disagreed with the state */
++};
++
++/*
++ * Samples from a chromaticity histogram: n x n bins of `step` from `min`,
++ * row-major with v as rows. sumU, sumV and sumY, when given, hold the weighted
++ * sums of u, v and the green level of each bin, so a sample sits at the bin's
++ * centroid, not its centre, and knows how bright its pixels are.
++ */
++void samplesFromHistogram(const uint32_t *hist, const float *sumU, const float *sumV,
++			  const float *sumY,
++			  unsigned int n, float min, float step,
++			  std::vector<Sample> &out);
++
++/*
++ * One reading of the ambient colour sensor as phone-cct prints it:
++ * {"cct":5123.0,"lux":310.5,"x":0.3412,"y":0.3581}. Returns false when the
++ * text has no usable reading (covered sensor, out of range).
++ */
++bool parseAmbient(const char *text, float &kelvin, float &lux);
++
++} /* namespace awbcore */
+diff --git a/src/ipa/simple/algorithms/meson.build b/src/ipa/simple/algorithms/meson.build
+index c9f6e55..ca79ef4 100644
+--- a/src/ipa/simple/algorithms/meson.build
++++ b/src/ipa/simple/algorithms/meson.build
+@@ -3,6 +3,7 @@
+ soft_simple_ipa_algorithms = files([
+     'adjust.cpp',
+     'awb.cpp',
++    'awb_core.cpp',
+     'agc.cpp',
+     'blc.cpp',
+     'ccm.cpp',
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index d47e6c7..486fae0 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1382,7 +1382,9 @@ void SimpleCameraData::hwParamsDone(FrameBuffer *buffer)
+ /*
+  * Turn the IFE's AWB Bayer grid into the software ISP statistics the IPA
+  * expects (8 bit sums, a 64 bin luminance histogram and the chromaticity
+- * histogram), one sample per region weighted by its pixel count.
++ * histogram), one sample per region weighted by its pixel count. The colour
++ * shift of the lens is not taken out here as it is in swstats_cpu: the IFE
++ * path has no lens shading table yet.
+  */
+ void SimpleCameraData::hwStatsReady(FrameBuffer *buffer)
+ {
+@@ -1433,13 +1435,21 @@ void SimpleCameraData::hwStatsReady(FrameBuffer *buffer)
+ 					if (gg < 12 || rr < 3 || bb < 3)
+ 						continue;
+ 					const int nb = SwIspStats::kChromaBins;
+-					int x = std::clamp<int>((std::log2(rr / gg) - SwIspStats::kChromaMin) /
++					const double lim = SwIspStats::kChromaMin + nb * SwIspStats::kChromaStep - 1e-3;
++					const double cu = std::clamp<double>(std::log2(rr / gg), SwIspStats::kChromaMin, lim);
++					const double cv = std::clamp<double>(std::log2(bb / gg), SwIspStats::kChromaMin, lim);
++					int x = std::clamp<int>((cu - SwIspStats::kChromaMin) /
+ 								SwIspStats::kChromaStep, 0, nb - 1);
+-					int yy = std::clamp<int>((std::log2(bb / gg) - SwIspStats::kChromaMin) /
++					int yy = std::clamp<int>((cv - SwIspStats::kChromaMin) /
+ 								 SwIspStats::kChromaStep, 0, nb - 1);
+ 					/* weighted by brightness, as in swstats_cpu */
+ 					const double gw = std::sqrt(std::clamp(gg, 12.0, 96.0)) * 4.0;
+-					stats.chroma[yy * nb + x] += std::lround(cnt * gw);
++					const long w = std::lround(cnt * gw);
++					stats.chroma[yy * nb + x] += w;
++					/* the bin's centroid and brightness, as in swstats_cpu */
++					stats.chromaU[yy * nb + x] += w * cu;
++					stats.chromaV[yy * nb + x] += w * cv;
++					stats.chromaY[yy * nb + x] += w * gg;
+ 				}
+ 				stats.valid = true;
+ 			}
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index ae1dcd1..9892a21 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -1166,6 +1166,10 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 
+ 	dmaSyncBegin(dmaSyncers, input, output);
+ 
++	/* the statistics lines are counted from the debayer window */
++	stats_->setLensShading(params.lscEnabled, params.lscR.data(), params.lscG.data(),
++			       params.lscB.data(), window_.x, window_.y);
++
+ 	updateLookupTables(params);
+ 
+ 	/* Copy metadata from the input buffer */
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index ac2a12e..44f9803 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -769,6 +769,9 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	metadata.sequence = input->metadata().sequence;
+ 	metadata.timestamp = input->metadata().timestamp;
+ 
++	stats_->setLensShading(params.lscEnabled, params.lscR.data(), params.lscG.data(),
++			       params.lscB.data());
++
+ 	std::optional<MappedFrameBuffer> inMapped;
+ 	std::optional<DmaSyncer> inDmaSyncer;
+ 
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 10d3ee5..50389be 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -15,10 +15,12 @@
+ #include <cmath>
+ 
+ #include <libcamera/base/log.h>
++#include <libcamera/base/utils.h>
+ 
+ #include <libcamera/stream.h>
+ 
+ #include "libcamera/internal/bayer_format.h"
++#include "libcamera/internal/software_isp/debayer_params.h"
+ #include "libcamera/internal/mapped_framebuffer.h"
+ 
+ namespace libcamera {
+@@ -180,7 +182,9 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+                                           \
+ 	uint64_t sumR = 0;                \
+ 	uint64_t sumG = 0;                \
+-	uint64_t sumB = 0;
++	uint64_t sumB = 0;                \
++	const ChromaShade &shade = rowShade_[&stats - stats_.data()]; \
++	uint32_t shadePos = shadePos0_;
+ 
+ #define SWSTATS_ACCUMULATE_LINE_STATS(div) \
+ 	sumR += r;                         \
+@@ -197,13 +201,28 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+  * Chromaticity histogram for white balance: log2(R/G) and log2(B/G) of the
+  * pixel with the black level (16 of 255, the stock value of all four sensors
+  * of this phone at 10 bits) removed. Clipped, dark and very noisy pixels are
+- * left out. `div` is the divider that brings the value to 8 bits.
++ * left out. `div` is the divider that brings the value to 8 bits; the value
++ * keeps its fraction (cut off, a 10 bit pixel lost 0.4 of a step on average,
++ * which is 2% of R/G in the shadows, always towards magenta).
++ *
++ * The statistics see the frame before the lens shading correction, and the
++ * lens tints as well as darkens: on the main camera R/G falls by 18% towards
++ * the edges, which moved the whole white balance by about 9%. du and dv are
++ * the colour shift of the correction at the pixel (log2 of its R/G and B/G
++ * gains) and are added here, so every pixel lands where the corrected picture
++ * has it. The sums of u, v and G per bin give the white balance each bin's
++ * centroid (a bin is 9% wide) and its brightness.
+  */
+ static constexpr int kChromaBlack8 = 16;
+ 
+-static inline void chromaAccumulate(SwIspStats &stats, int r, int g, int b)
++static_assert(SwStatsCpu::kShadeWidth == DebayerParams::kLscGridWidth &&
++	      SwStatsCpu::kShadeHeight == DebayerParams::kLscGridHeight,
++	      "the statistics and the debayer disagree on the lens shading grid");
++
++static inline void chromaAccumulate(SwIspStats &stats, float r, float g, float b,
++				    float du, float dv)
+ {
+-	if (r > 250 || g > 250 || b > 250) {
++	if (r > 250.0f || g > 250.0f || b > 250.0f) {
+ 		stats.clipped++;
+ 		return;
+ 	}
+@@ -211,15 +230,18 @@ static inline void chromaAccumulate(SwIspStats &stats, int r, int g, int b)
+ 	r -= kChromaBlack8;
+ 	g -= kChromaBlack8;
+ 	b -= kChromaBlack8;
+-	if (g < 12 || r < 3 || b < 3)
++	if (g < 12.0f || r < 3.0f || b < 3.0f)
+ 		return;
+ 
+ 	const float step = SwIspStats::kChromaStep;
+ 	const int n = SwIspStats::kChromaBins;
+-	int x = static_cast<int>((std::log2(static_cast<float>(r) / g) - SwIspStats::kChromaMin) / step);
+-	int y = static_cast<int>((std::log2(static_cast<float>(b) / g) - SwIspStats::kChromaMin) / step);
+-	x = std::clamp(x, 0, n - 1);
+-	y = std::clamp(y, 0, n - 1);
++	const float lim = SwIspStats::kChromaMin + n * step - 1e-3f;
++	const float u = std::clamp(std::log2(r / g) + du,
++				   SwIspStats::kChromaMin, lim);
++	const float v = std::clamp(std::log2(b / g) + dv,
++				   SwIspStats::kChromaMin, lim);
++	const int x = std::clamp(static_cast<int>((u - SwIspStats::kChromaMin) / step), 0, n - 1);
++	const int y = std::clamp(static_cast<int>((v - SwIspStats::kChromaMin) / step), 0, n - 1);
+ 	/*
+ 	 * Weighted by brightness: a big evenly lit coloured surface (a yellow wall,
+ 	 * a wooden floor) out-voted the white and grey things in the room, which
+@@ -238,11 +260,20 @@ static inline void chromaAccumulate(SwIspStats &stats, int r, int g, int b)
+ 				w[i] = static_cast<uint8_t>(std::lround(std::sqrt(std::clamp(i, 12, 96)) * 4.0));
+ 		}
+ 	} kWeightLut;
+-	stats.chroma[y * n + x] += kWeightLut.w[std::clamp(g, 0, 255)];
++	const uint8_t w = kWeightLut.w[std::clamp(static_cast<int>(g), 0, 255)];
++	stats.chroma[y * n + x] += w;
++	stats.chromaU[y * n + x] += w * u;
++	stats.chromaV[y * n + x] += w * v;
++	stats.chromaY[y * n + x] += w * g;
+ }
+ 
+-#define SWSTATS_ACCUMULATE_CHROMA(div) \
+-	chromaAccumulate(stats, r / (div), g / (div), b / (div));
++/* Every line function samples one pixel in four: shadeStep_ is that step on the shading grid */
++#define SWSTATS_ACCUMULATE_CHROMA(div)                                \
++	chromaAccumulate(stats, r * (1.0f / (div)), g * (1.0f / (div)), \
++			 b * (1.0f / (div)),                          \
++			 shade.u[(shadePos >> 16) & 31],              \
++			 shade.v[(shadePos >> 16) & 31]);             \
++	shadePos += shadeStep_;
+ 
+ #define SWSTATS_FINISH_LINE_STATS() \
+ 	stats.sum_.r() += sumR;     \
+@@ -448,6 +479,9 @@ void SwStatsCpu::startFrame(uint32_t frame)
+ 		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		s.yHistogram.fill(0);
+ 		s.chroma.fill(0);
++		s.chromaU.fill(0.0f);
++		s.chromaV.fill(0.0f);
++		s.chromaY.fill(0.0f);
+ 		s.clipped = 0;
+ 	}
+ }
+@@ -467,11 +501,18 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 		sharedStats_->sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		sharedStats_->yHistogram.fill(0);
+ 		sharedStats_->chroma.fill(0);
++		sharedStats_->chromaU.fill(0.0f);
++		sharedStats_->chromaV.fill(0.0f);
++		sharedStats_->chromaY.fill(0.0f);
+ 		sharedStats_->clipped = 0;
+ 		for (const auto &s : stats_) {
+ 			sharedStats_->clipped += s.clipped;
+-			for (unsigned int j = 0; j < s.chroma.size(); j++)
++			for (unsigned int j = 0; j < s.chroma.size(); j++) {
+ 				sharedStats_->chroma[j] += s.chroma[j];
++				sharedStats_->chromaU[j] += s.chromaU[j];
++				sharedStats_->chromaV[j] += s.chromaV[j];
++				sharedStats_->chromaY[j] += s.chromaY[j];
++			}
+ 			sharedStats_->sum_ += s.sum_;
+ 			for (unsigned int j = 0; j < SwIspStats::kYHistogramSize; j++)
+ 				sharedStats_->yHistogram[j] += s.yHistogram[j];
+@@ -531,6 +572,10 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
+ {
+ 	stride_ = inputCfg.stride;
+ 	stats_.resize(statsBufferCount);
++	frameSize_ = inputCfg.size;
++	rowShade_.assign(statsBufferCount, ChromaShade{});
++	shadeOn_ = false;
++	updateShadeGeometry();
+ 
+ 	BayerFormat bayerFormat =
+ 		BayerFormat::fromPixelFormat(inputCfg.pixelFormat);
+@@ -643,6 +688,106 @@ void SwStatsCpu::setWindow(const Rectangle &window)
+ 	if (ySkipMask_ == 0x02 || ySkipMask_ == 0x06 || ySkipMask_ == 0x0e)
+ 		ySkipMask_ = window_.height > 2000 ? 0x0e :
+ 			     window_.height > 1000 ? 0x06 : 0x02;
++
++	updateShadeGeometry();
++}
++
++/*
++ * Where the samples of a line fall on the lens shading grid, which spans the
++ * whole input frame: the first one (the middle of its 2x2 block, plus half a
++ * column to round to the nearest node) and the step of four pixels. The
++ * window is relative to the statistics origin, which the CPU debayer puts at
++ * its own window.
++ */
++void SwStatsCpu::updateShadeGeometry()
++{
++	shadePos0_ = 0;
++	shadeStep_ = 0;
++	if (!frameSize_.width)
++		return;
++
++	const uint64_t columns = (kShadeWidth - 1) << 16;
++	shadePos0_ = (shadeOriginX_ + window_.x + 2) * columns / frameSize_.width + 0x8000;
++	shadeStep_ = 4 * columns / frameSize_.width;
++}
++
++/**
++ * \brief Set the lens shading tables the frames are corrected with
++ * \param[in] enabled Whether lens shading is corrected at all
++ * \param[in] r Red gains, kShadeWidth x kShadeHeight nodes over the input frame
++ * \param[in] g Green gains
++ * \param[in] b Blue gains
++ * \param[in] originX Frame column of column 0 of the statistics window's origin
++ * \param[in] originY Frame line of line 0 passed to processLine0()
++ *
++ * The statistics are gathered before the correction. Its brightness part does
++ * not matter to them, its colour part does: the chromaticity histogram takes
++ * it out pixel by pixel. Call this before the frame is processed.
++ *
++ * LIBCAMERA_SIMPLE_AWB_RAW_SHADING in the environment leaves the statistics
++ * as the sensor gives them (the behaviour before this was added), to compare
++ * the two on the same scene.
++ */
++void SwStatsCpu::setLensShading(bool enabled, const float *r, const float *g, const float *b,
++				unsigned int originX, unsigned int originY)
++{
++	constexpr unsigned int n = kShadeWidth * kShadeHeight;
++	static const bool rawShading = utils::secure_getenv("LIBCAMERA_SIMPLE_AWB_RAW_SHADING") != nullptr;
++
++	if (rawShading)
++		enabled = false;
++
++	if (originX != shadeOriginX_ || originY != shadeOriginY_) {
++		shadeOriginX_ = originX;
++		shadeOriginY_ = originY;
++		updateShadeGeometry();
++	}
++
++	if (!enabled) {
++		if (shadeOn_) {
++			shadeOn_ = false;
++			for (ChromaShade &s : rowShade_)
++				s = ChromaShade{};
++		}
++		return;
++	}
++
++	if (shadeOn_ && std::equal(r, r + n, shadeR_.begin()) &&
++	    std::equal(g, g + n, shadeG_.begin()) && std::equal(b, b + n, shadeB_.begin()))
++		return;
++
++	std::copy(r, r + n, shadeR_.begin());
++	std::copy(g, g + n, shadeG_.begin());
++	std::copy(b, b + n, shadeB_.begin());
++	for (unsigned int i = 0; i < n; i++) {
++		const bool ok = r[i] > 0.0f && g[i] > 0.0f && b[i] > 0.0f;
++		shadeU_[i] = ok ? std::log2(r[i] / g[i]) : 0.0f;
++		shadeV_[i] = ok ? std::log2(b[i] / g[i]) : 0.0f;
++	}
++	shadeOn_ = true;
++}
++
++/* The colour shift along statistics line y, for the statistics buffer that line goes to */
++void SwStatsCpu::setShadeRow(unsigned int y, unsigned int statsBufferIndex)
++{
++	if (statsBufferIndex >= rowShade_.size() || !frameSize_.height)
++		return;
++
++	/* the middle of the line pair, in rows of the grid */
++	const float fy = std::clamp((shadeOriginY_ + y + 1.0f) * (kShadeHeight - 1) / frameSize_.height,
++				    0.0f, kShadeHeight - 1.0f);
++	const unsigned int j = std::min<unsigned int>(fy, kShadeHeight - 2);
++	const float f = fy - j;
++	const float *u0 = &shadeU_[j * kShadeWidth], *u1 = u0 + kShadeWidth;
++	const float *v0 = &shadeV_[j * kShadeWidth], *v1 = v0 + kShadeWidth;
++	ChromaShade &s = rowShade_[statsBufferIndex];
++	for (unsigned int i = 0; i < kShadeWidth; i++) {
++		s.u[i] = u0[i] + f * (u1[i] - u0[i]);
++		s.v[i] = v0[i] + f * (v1[i] - v0[i]);
++	}
++	/* a sample half a column beyond the last node */
++	s.u[kShadeWidth] = s.u[kShadeWidth - 1];
++	s.v[kShadeWidth] = s.v[kShadeWidth - 1];
+ }
+ 
+ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+@@ -659,6 +804,9 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+ 			continue;
+ 		}
+ 
++		if (shadeOn_)
++			setShadeRow(window_.y + y, 0);
++
+ 		/* linePointers[0] is not used by any stats0_ functions */
+ 		linePointers[1] = src;
+ 		linePointers[2] = src + stride_;

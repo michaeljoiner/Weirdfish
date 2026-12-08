@@ -1,0 +1,6 @@
+# Phone defaults for touch (a user value set with gsettings still wins). Nautilus, also the file
+# picker of every app (docs/BROWSER.md "Uploads"): a tap opens a folder or picks a file, as on a phone;
+# with the stock 'double' a tap only selected. Long press selects. Applied by glib-compile-schemas
+# (pacman's hook runs it after package updates too).
+[org.gnome.nautilus.preferences]
+click-policy='single'

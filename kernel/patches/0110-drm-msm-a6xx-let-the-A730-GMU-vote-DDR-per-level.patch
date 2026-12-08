@@ -1,0 +1,59 @@
+From: gpu2 lane <draft>
+Subject: [PATCH] drm/msm/a6xx: let the A730 GMU vote DDR per GPU level
+
+drm/msm/a6xx: let the A730 GMU vote DDR per GPU level
+
+The A730 entry has no BCM list, so a6xx_gmu_set_freq() sends bandwidth index
+0 with every GX_BW_PERF_VOTE. Row 0 of the hard coded A730 table is the "off"
+row: the GMU withdraws its DDR (SH0, MC0, ACV) and CNOC (CN0) votes on every
+frequency step while the GPU runs, and the AP votes DDR through the OPP
+instead. On the OnePlus 10T (SM8475) that withdrawal stalled the GMU once the
+bootloader's interconnect votes were released (HFI and OOB timeouts within a
+minute), which the board worked around by sending "no change" instead
+(msm.a730_bw_mode) and by voting the top DDR level from every OPP.
+
+The downstream driver never sends the off row while the GPU is active: each
+power level carries a bus level (qcom,bus-freq, 1762742 kBps at 220 to
+324 MHz up to 13086961 kBps from 815 MHz on SM8475) and the GMU votes it.
+
+Give the A730 the same BCM list as the A740 (SH0, MC0, ACV with perfmode).
+The generic code then builds the GMU table from cmd-db and the OPP peak
+bandwidths and sends the OPP's own row, never row 0 while powered, and stops
+voting from the AP. With the SM8450/SM8475 cmd-db (SH0 unit 4200000 width 64,
+MC0 unit 3200000 width 16) the generated votes match the downstream table to
+within one unit (13086961 kBps: SH0 0x30af vs 0x30ae, MC0 0x3fe6 vs 0x3fe5).
+Downstream sets the ACV perfmode bit on every non-zero level of this GPU
+(no acv_perfmode_ddr_freq for gen7_0_x and gen7_4_0), hence perfmode_bw 1.
+
+Needs per-level opp-peak-kBps in the board DT (draft 0013); with every OPP at
+the same value the GMU simply votes that value at every level.
+---
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_catalog.c b/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+index 3649e3d..e329576 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+@@ -1563,6 +1563,24 @@ static const struct adreno_info a7xx_gpus[] = {
+ 			.ifpc_reglist = &a730_ifpc_reglist,
+ 			.gbif_cx = a640_gbif,
+ 			.gmu_cgc_mode = 0x00020000,
++			/*
++			 * The GMU carries the DDR vote, one bus level per OPP, as the
++			 * downstream driver does. Same BCMs and widths as the A740; with
++			 * the cmd-db data of SM8450/SM8475 they give the downstream
++			 * gen7_0_x DDR table to within one unit. Downstream sets the ACV
++			 * perfmode bit on every non-zero level.
++			 */
++			.bcms = (const struct a6xx_bcm[]) {
++				{ .name = "SH0", .buswidth = 16 },
++				{ .name = "MC0", .buswidth = 4 },
++				{
++					.name = "ACV",
++					.fixed = true,
++					.perfmode = BIT(3),
++					.perfmode_bw = 1,
++				},
++				{ /* sentinel */ },
++			},
+ 		},
+ 		.preempt_record_size = 2860 * SZ_1K,
+ 	}, {

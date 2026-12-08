@@ -1,0 +1,45 @@
+/* name: Kanagawa, mode: dark, accent: #DCD7BA */
+:root {
+  --bg: #1F1F28;
+  --bg-outer: #111116;
+  --surface: #2A2A33;
+  --surface-2: #383840;
+  --surface-3: #2E2E36;
+  --card: #26262E;
+  --border: #35353E;
+  --border-2: #3E3E46;
+  --track: #35353E;
+  --dot-off: #505057;
+  --text: #DCD7BA;
+  --text-dim: #A7A599;
+  --text-dim-2: #AFAB97;
+  --text-dim-3: #A6A49A;
+  --text-dim-4: #A6A49A;
+  --text-dim-5: #A6A499;
+  --text-label: #C0BBA4;
+  --accent: #DCD7BA;
+  --accent-text: #1F1F28;
+  --danger: #F28484;
+  --ok: #98BB6C;
+  --tile-from: #3E3E46;
+  --tile-to: #2A2A33;
+  --tile-border: rgba(255, 255, 255, 0.07);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --wallpaper: radial-gradient(120% 55% at 50% 110%, #585654 0%, transparent 60%), linear-gradient(var(--bg), var(--bg));
+}

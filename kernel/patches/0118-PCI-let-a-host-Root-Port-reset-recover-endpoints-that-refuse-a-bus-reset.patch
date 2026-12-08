@@ -1,0 +1,62 @@
+From: wifi lane <wifi@ovaltine>
+Subject: [PATCH] PCI: let a host Root Port reset recover endpoints that refuse a bus reset
+
+PCI_DEV_FLAGS_NO_BUS_RESET (quirk_no_bus_reset) marks devices that break
+after a Secondary Bus Reset, among them the Qualcomm WCN6855 and WCN7850
+Wi-Fi chips. pci_bus_resettable() honours it for every "bus reset",
+including one below a Root Port whose host bridge implements
+reset_root_port(). That reset is not an SBR: pcibios_reset_secondary_bus()
+hands it to the host driver, and pcie-qcom re-initialises the controller,
+asserts PERST# and power cycles the endpoint through pwrctrl, the same
+sequence every system suspend and resume runs.
+
+The result on a OnePlus 10T (SM8475, WCN6855 on PCIe0) after a link down:
+"Recovering Root Port due to Link Down", then "Failed to reset Root Port:
+-25" from pci_host_reset_root_port() -> pci_bus_error_reset() ->
+pci_bus_reset(), and Wi-Fi was gone until a reboot.
+
+Do not apply the quirk when the reset is the host's Root Port reset.
+
+Draft (wifi lane, 2026-10-18, issue #409). Needs 0005 (ath11k error
+handlers) to recover Wi-Fi; on its own it only lets the reset run. Not
+compiled, not tested: a link down cannot be caused on demand without the
+L1.2 runs that are on hold.
+---
+diff --git a/drivers/pci/pci.c b/drivers/pci/pci.c
+index 8cc6a89..5c0e741 100644
+--- a/drivers/pci/pci.c
++++ b/drivers/pci/pci.c
+@@ -5365,6 +5365,23 @@ int pci_try_reset_function(struct pci_dev *dev)
+ }
+ EXPORT_SYMBOL_GPL(pci_try_reset_function);
+ 
++/*
++ * A "bus reset" below a Root Port whose host bridge implements
++ * reset_root_port() is not a Secondary Bus Reset: pcibios_reset_secondary_bus()
++ * hands it to the host driver, which re-initialises the controller and takes
++ * the link through PERST# (pcie-qcom also power cycles the endpoint through
++ * pwrctrl, as for system suspend). PCI_DEV_FLAGS_NO_BUS_RESET marks devices
++ * that break after a hot reset, so it does not apply to that reset.
++ */
++static bool pci_bus_reset_is_host_reset(struct pci_bus *bus)
++{
++	struct pci_dev *bridge = bus->self;
++
++	return bridge && pci_is_root_bus(bridge->bus) &&
++	       pci_pcie_type(bridge) == PCI_EXP_TYPE_ROOT_PORT &&
++	       pci_find_host_bridge(bridge->bus)->reset_root_port;
++}
++
+ /* Do any devices on or below this bus prevent a bus reset? */
+ static bool pci_bus_resettable(struct pci_bus *bus)
+ {
+@@ -5375,7 +5392,8 @@ static bool pci_bus_resettable(struct pci_bus *bus)
+ 		return false;
+ 
+ 	list_for_each_entry(dev, &bus->devices, bus_list) {
+-		if (dev->dev_flags & PCI_DEV_FLAGS_NO_BUS_RESET ||
++		if ((dev->dev_flags & PCI_DEV_FLAGS_NO_BUS_RESET &&
++		     !pci_bus_reset_is_host_reset(bus)) ||
+ 		    (dev->subordinate && !pci_bus_resettable(dev->subordinate)))
+ 			return false;
+ 	}

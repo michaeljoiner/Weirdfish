@@ -1,0 +1,27 @@
+# phone-backup (/usr/local/sbin/phone-backup): what stays out of the off-phone backup. restic exclude patterns, one per
+# line (https://restic.readthedocs.io/en/stable/040_backup.html#excluding-files). Caches, things that download again and
+# big replaceable data. Tune with `phone-backup sizes` (biggest folders before these apply).
+/home/phoneuser/.cache
+/home/phoneuser/.local/share/Trash
+/home/phoneuser/.local/share/Steam
+/home/phoneuser/.steam
+/home/phoneuser/.local/share/flatpak
+/home/phoneuser/.var/app/*/cache
+/home/phoneuser/.local/share/waydroid/data/media/0/Android/data/*/cache
+/home/phoneuser/.local/share/phone/thumbs
+/home/phoneuser/.local/share/phone/hangs
+/home/phoneuser/.npm
+/home/phoneuser/go/pkg
+/home/phoneuser/.cargo/registry
+**/node_modules
+**/__pycache__
+# Browser caches (Chromium profile: ~/.config/chromium and the web app profile)
+/home/phoneuser/.config/*/**/Cache
+/home/phoneuser/.config/*/**/Code Cache
+/home/phoneuser/.config/*/**/GPUCache
+/home/phoneuser/.config/*/**/Service Worker/CacheStorage
+/home/phoneuser/.config/*/**/Service Worker/ScriptCache
+/home/phoneuser/.config/*/**/DawnGraphiteCache
+/home/phoneuser/.config/*/**/DawnWebGPUCache
+/home/phoneuser/.config/*/**/GrShaderCache
+/home/phoneuser/.config/*/**/ShaderCache

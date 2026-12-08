@@ -1,0 +1,72 @@
+From 519b4255d35c578be986a4415583edeb220c65ed Mon Sep 17 00:00:00 2001
+From: camera <camera@localhost>
+Date: Fri, 16 Oct 2026 05:36:12 -0700
+Subject: [PATCH] ipa: libipa: camera_sensor_helper: Add S5K3P9 helper and
+ sensor properties
+
+Add the Samsung S5K3P9 (OnePlus 10T front camera) to the camera sensor
+helpers and the sensor properties database: linear analogue gain with
+32 = 1x as exposed by our s5k3p9 kernel driver, black level 64 at 10 bits,
+1.0 um unit cells, the CCS test pattern modes and 2-frame control delays.
+---
+ src/ipa/libipa/camera_sensor_helper.cpp          | 16 ++++++++++++++++
+ .../sensor/camera_sensor_properties.cpp          | 16 ++++++++++++++++
+ 2 files changed, 32 insertions(+)
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index f59bd1c..5500953 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -841,6 +841,22 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("ov13858", CameraSensorHelperOv13858)
+ 
++class CameraSensorHelperS5k3p9 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperS5k3p9()
++	{
++		/*
++		 * The s5k3p9 driver exposes V4L2_CID_ANALOGUE_GAIN as the raw
++		 * 0x0204 code, 32..512 with 32 = 1x (16x max). Black level is
++		 * 64 at 10 bits (the stock module settings).
++		 */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("s5k3p9", CameraSensorHelperS5k3p9)
++
+ class CameraSensorHelperVd55g1 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index 2804315..f1858a8 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -503,6 +503,22 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 			},
+ 			.sensorDelays = { },
+ 		} },
++		{ "s5k3p9", {
++			.unitCellSize = { 1000, 1000 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++				{ controls::draft::TestPatternModeSolidColor, 1 },
++				{ controls::draft::TestPatternModeColorBars, 2 },
++				{ controls::draft::TestPatternModeColorBarsFadeToGray, 3 },
++				{ controls::draft::TestPatternModePn9, 4 },
++			},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "vd55g1", {
+ 			.unitCellSize = { 2160, 2160 },
+ 			.testPatternModes = {
+-- 
+2.50.1 (Apple Git-155)
+

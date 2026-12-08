@@ -1,0 +1,83 @@
+#!/bin/sh
+# Sleep hook. After a resume by the power key or a double tap, turn the panel back on in the
+# owner's session (the press that woke the phone does not reach the compositor) so the shell
+# shows the lock screen. After a timed wake (alarm, maintenance timer) or a charger event the
+# panel stays off: phone-alarmd lights it itself when it rings, and idled lets the phone sleep
+# again.
+#
+# Which one woke the phone: /sys/power/pm_wakeup_irq (the kernel clears it as a suspend starts and records the IRQ
+# that ended it), named through /proc/interrupts. A wake by pmic_pwrkey or synaptics-tcm lights the panel; any other
+# IRQ (the RTC alarm, the charger) leaves it off. Before 2026-11-08 the hook compared the two IRQs' counts in
+# /proc/interrupts across the suspend, but on kernel #177 those counts stay 0 on every CPU however often the key or
+# the panel fires, so every resume read as a timed wake and the panel stayed off (found for #93: the double tap's
+# suspended path). The counts stay as the fallback when pm_wakeup_irq has nothing (an older kernel without
+# PM_SLEEP_DEBUG). PHONE_RESUME_PROC, PHONE_RESUME_WAKEIRQ and PHONE_RESUME_DRY=1 (say, do not act) are for the test.
+# #142: the verdict also goes to /run/phone-wake ("<CLOCK_BOOTTIME s> user|other <irq name>"), so idled can put the
+# phone back to sleep within seconds after an RTC wake that lit nothing, instead of dozeAwake (20 s).
+# #158: "pre" and "post" also go to /var/lib/phone-flight/sleep-state ("<pre|post> <boot id> <epoch s> <uptime s>"),
+# fsynced, so after a freeze phone-flightd can tell whether it came inside a suspend/resume (last word "pre": the
+# kernel was between this hook and the thaw) or while awake. One fdatasync per stamp; PHONE_RESUME_SLEEPF for the test.
+#
+# systemd keeps user.slice frozen until every sleep hook has returned, so nothing here may wait
+# for the session: runuser cannot open one and hyprctl blocks on the frozen Hyprland. The old
+# hook did that and held every resume for 5 s, then its queued "dpms on" lit the panel on every
+# timed wake too (2026-10-16). The panel is turned on from a transient unit outside user.slice,
+# which Hyprland answers as soon as it is thawed.
+ST=${PHONE_RESUME_ST:-/run/phone-wake-irqs}
+PROC=${PHONE_RESUME_PROC:-/proc/interrupts}
+WAKEIRQ=${PHONE_RESUME_WAKEIRQ:-/sys/power/pm_wakeup_irq}
+USER_IRQS='pmic_pwrkey|synaptics-tcm'
+irqs() {
+  awk '/'"$USER_IRQS"'/ { s = 0; for (i = 2; i <= NF && $i ~ /^[0-9]+$/; i++) s += $i; print $NF, s }' "$PROC"
+}
+SLEEPF=${PHONE_RESUME_SLEEPF:-/var/lib/phone-flight/sleep-state}
+stamp() {
+  [ "${PHONE_RESUME_DRY:-}" = 1 ] && [ -z "${PHONE_RESUME_SLEEPF:-}" ] && return 0
+  [ -d "${SLEEPF%/*}" ] || return 0
+  echo "$1 $(cat /proc/sys/kernel/random/boot_id 2>/dev/null) $(date +%s) $(cut -d' ' -f1 /proc/uptime 2>/dev/null)" > "$SLEEPF" 2>/dev/null &&
+    sync -d "$SLEEPF" 2>/dev/null
+}
+case "$1" in
+  pre) stamp pre; irqs > "$ST"; exit 0 ;;
+  post) stamp post ;;
+  *) exit 0 ;;
+esac
+WAKE=${PHONE_RESUME_WAKE:-/run/phone-wake}
+note() {
+  [ "${PHONE_RESUME_DRY:-}" = 1 ] && [ -z "${PHONE_RESUME_WAKE:-}" ] && return 0
+  echo "$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0) $1 ${2:-unknown}" > "$WAKE" 2>/dev/null
+}
+say() { if [ "${PHONE_RESUME_DRY:-}" = 1 ]; then echo "$1"; else echo "$1" > /dev/kmsg; fi; }
+wi=$(cat "$WAKEIRQ" 2>/dev/null | tr -dc 0-9)
+if [ -n "$wi" ]; then
+  by=$(awk -v n="$wi:" '$1 == n { print $NF; exit }' "$PROC")
+  if ! printf '%s\n' "$by" | grep -Eqx "$USER_IRQS"; then
+    say "phone-resume: woken by irq $wi (${by:-unknown}), panel stays off"
+    note other "$by"
+    exit 0
+  fi
+else
+  now=$(irqs)
+  before=$(cat "$ST" 2>/dev/null)
+  if [ -n "$before" ] && [ "$now" = "$before" ]; then
+    say "phone-resume: timed or charger wake, panel stays off"
+    note other
+    exit 0
+  fi
+  by=$(printf '%s\n%s\n' "$before" "$now" | sort | uniq -u | awk '{print $1}' | sort -u | tr '\n' ' ' | sed 's/ $//')
+fi
+note user "$(printf '%s' "$by" | tr ' ' ,)"
+# the phone's user is the first one (uid 1000), whatever its name
+uid=1000; home=$(getent passwd $uid | cut -d: -f6); [ -n "$home" ] || exit 0
+run=/run/user/$uid
+sig=$(ls -t "$run/hypr" 2>/dev/null | head -1)
+[ -n "$sig" ] || exit 0
+say "phone-resume: woken by ${by:-unknown}, panel on"
+[ "${PHONE_RESUME_DRY:-}" = 1 ] && exit 0
+# bin/power-key wake, not a bare `hypr dpms on` (2026-11-08, #31/#93): it also tells the page the lock screen is back
+# before the panel lights, so the clock is redrawn (its minute timer stops in suspend, issue #588), wakes an AOD
+# view the same way the key does, and takes the power-key lock, so a press racing the resume waits its turn.
+systemd-run --no-block --quiet --collect --uid="$uid" --unit="phone-resume-panel-$$" \
+  -E HOME="$home" -E XDG_RUNTIME_DIR="$run" -E HYPRLAND_INSTANCE_SIGNATURE="$sig" \
+  "$home/phone/bin/power-key" wake
+exit 0

@@ -1,0 +1,5 @@
+# A gamepad's Home (Xbox, PS, Guide) button opens Steam Big Picture from anywhere, like a console: each pad's event node
+# starts the owner's user unit phone-pad-home@eventN (~/phone/bin/phone-pad home), which blocks on the pad's events and
+# ends when it goes. After 87-phone-steam-mouse.rules, which clears ID_INPUT_JOYSTICK on the touch bridge's mouse; the
+# program itself also skips anything without gamepad buttons (the accelerometer). Steam lane 2026-11-03, docs/STEAM.md.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_JOYSTICK}=="1", TAG+="systemd", ENV{SYSTEMD_USER_WANTS}+="phone-pad-home@%k.service"

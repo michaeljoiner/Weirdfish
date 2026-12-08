@@ -1,0 +1,198 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Wed, 28 Oct 2026 15:30:00 -0700
+Subject: [PATCH] usb: gadget: u_serial: push console output synchronously during an oops
+
+The ttyGS console sends one packet at a time: gs_console_write() only
+fills a FIFO and schedules a work item, and the next packet goes out
+from that work item once the previous request completes. After an oops
+calls panic(), the other CPUs are stopped and the panicking CPU runs
+with interrupts off, so neither the completion nor the work item runs
+again and the oops text never reaches the host before the reset.
+
+On the OnePlus 10T this hid every hard reset since 2026-10-18: a host
+logger read ttyGS0 during four of them and got nothing, although USB
+stayed up 12 to 20 s after the last journal line (panic=10).
+
+Set aside GS_CONSOLE_PANIC_REQS requests of GS_CONSOLE_PANIC_LEN bytes
+when the console connects. While oops_in_progress is set, queue the
+FIFO contents on them straight from gs_console_write(), with a trylock
+on the console lock as other consoles do. dwc3 queues from atomic
+context and the controller sends the data as the host polls the
+endpoint, so nothing has to run on the CPU afterwards. Each request
+sends a zero-length packet when its length is a multiple of the packet
+size, so the host read returns at once. A completion frees its request
+again, so an oops that does not panic (panic_on_oops=0) does not use
+up the set.
+
+Limits: 128 x 512 bytes covers a full arm64 oops and the panic lines;
+text past that stays in the FIFO. If the oops happened inside the UDC
+driver with its lock held, queueing deadlocks and the watchdog resets
+the phone, which is no worse than before. Messages below the console
+loglevel at the time they were printed (for example a hung-task
+backtrace under "quiet") are not replayed; an oops raises the loglevel
+itself (console_verbose()).
+---
+--- a/drivers/usb/gadget/function/u_serial.c
++++ b/drivers/usb/gadget/function/u_serial.c
+@@ -84,6 +84,14 @@
+ #define WRITE_BUF_SIZE		8192		/* TX only */
+ #define GS_CONSOLE_BUF_SIZE	8192
+ 
++/*
++ * Requests set aside for oops and panic output (see gs_console_panic_push()):
++ * one per console write while oops_in_progress, enough for a full oops, the
++ * panic lines after it and a long "Modules linked in" line.
++ */
++#define GS_CONSOLE_PANIC_REQS	128
++#define GS_CONSOLE_PANIC_LEN	512
++
+ /* Prevents race conditions while accessing gser->ioport */
+ static DEFINE_SPINLOCK(serial_port_lock);
+ 
+@@ -95,6 +103,8 @@
+ 	struct usb_request	*req;
+ 	struct kfifo		buf;
+ 	size_t			missed;
++	struct usb_request	*panic_req[GS_CONSOLE_PANIC_REQS];
++	unsigned long		panic_busy[BITS_TO_LONGS(GS_CONSOLE_PANIC_REQS)];
+ };
+ 
+ /*
+@@ -948,6 +958,54 @@
+ 		/* disconnect */
+ 		pr_vdebug("%s: %s shutdown\n", __func__, ep->name);
+ 		break;
++	}
++}
++
++static void gs_console_complete_panic(struct usb_ep *ep, struct usb_request *req)
++{
++	struct gs_console *cons = req->context;
++	int i;
++
++	for (i = 0; i < GS_CONSOLE_PANIC_REQS; i++) {
++		if (cons->panic_req[i] == req) {
++			clear_bit(i, cons->panic_busy);
++			break;
++		}
++	}
++}
++
++/*
++ * The normal path below sends one packet at a time and refills from a work
++ * item when the previous one completes. Once panic() has stopped the other
++ * CPUs and runs with interrupts off, neither the completion nor the work item
++ * runs again, so an oops never left the phone before the panic reset.
++ *
++ * While oops_in_progress is set, queue everything in the buffer right away on
++ * the requests set aside at connect time, from the writer's own context. The
++ * controller sends them as the host polls the endpoint; nothing has to run on
++ * the CPU afterwards. The requests are recycled by their completion if the
++ * system lives on (panic_on_oops=0).
++ */
++static void gs_console_panic_push(struct gs_console *cons)
++{
++	struct usb_ep *ep = cons->console.data;
++	struct usb_request *req;
++	int i;
++
++	if (!cons->req || !ep)
++		return;	/* disconnected */
++
++	for (i = 0; i < GS_CONSOLE_PANIC_REQS; i++) {
++		if (kfifo_is_empty(&cons->buf))
++			break;
++		req = cons->panic_req[i];
++		if (!req || test_and_set_bit(i, cons->panic_busy))
++			continue;
++		req->length = kfifo_out(&cons->buf, req->buf, GS_CONSOLE_PANIC_LEN);
++		if (usb_ep_queue(ep, req, GFP_ATOMIC)) {
++			clear_bit(i, cons->panic_busy);
++			break;
++		}
+ 	}
+ }
+ 
+@@ -1001,8 +1059,23 @@
+ {
+ 	struct gs_console *cons = container_of(co, struct gs_console, console);
+ 	unsigned long flags;
++	bool locked;
+ 	size_t n;
+ 
++	if (unlikely(oops_in_progress)) {
++		/* The lock holder may be this CPU or one that panic() stopped. */
++		locked = spin_trylock_irqsave(&cons->lock, flags);
++
++		n = kfifo_in(&cons->buf, buf, count);
++		if (n < count)
++			cons->missed += count - n;
++		gs_console_panic_push(cons);
++
++		if (locked)
++			spin_unlock_irqrestore(&cons->lock, flags);
++		return;
++	}
++
+ 	spin_lock_irqsave(&cons->lock, flags);
+ 
+ 	n = kfifo_in(&cons->buf, buf, count);
+@@ -1024,8 +1097,9 @@
+ static int gs_console_connect(struct gs_port *port)
+ {
+ 	struct gs_console *cons = port->console;
+-	struct usb_request *req;
++	struct usb_request *req, *preq;
+ 	struct usb_ep *ep;
++	int i;
+ 
+ 	if (!cons)
+ 		return 0;
+@@ -1037,6 +1111,19 @@
+ 	req->complete = gs_console_complete_out;
+ 	req->context = cons;
+ 	req->length = 0;
++
++	/* Best effort: fewer panic requests only shorten a panic's text. */
++	bitmap_zero(cons->panic_busy, GS_CONSOLE_PANIC_REQS);
++	for (i = 0; i < GS_CONSOLE_PANIC_REQS; i++) {
++		preq = gs_alloc_req(ep, GS_CONSOLE_PANIC_LEN, GFP_ATOMIC);
++		if (!preq)
++			break;
++		preq->complete = gs_console_complete_panic;
++		preq->context = cons;
++		preq->zero = 1;
++		preq->length = 0;
++		cons->panic_req[i] = preq;
++	}
+ 
+ 	spin_lock(&cons->lock);
+ 	cons->req = req;
+@@ -1053,8 +1140,9 @@
+ static void gs_console_disconnect(struct gs_port *port)
+ {
+ 	struct gs_console *cons = port->console;
+-	struct usb_request *req;
++	struct usb_request *req, *preq;
+ 	struct usb_ep *ep;
++	int i;
+ 
+ 	if (!cons)
+ 		return;
+@@ -1072,6 +1160,16 @@
+ 
+ 	usb_ep_dequeue(ep, req);
+ 	gs_free_req(ep, req);
++
++	for (i = 0; i < GS_CONSOLE_PANIC_REQS; i++) {
++		preq = cons->panic_req[i];
++		if (!preq)
++			continue;
++		if (test_bit(i, cons->panic_busy))
++			usb_ep_dequeue(ep, preq);
++		cons->panic_req[i] = NULL;
++		gs_free_req(ep, preq);
++	}
+ }
+ 
+ static int gs_console_init(struct gs_port *port)

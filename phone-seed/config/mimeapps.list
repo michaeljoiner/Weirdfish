@@ -1,0 +1,9 @@
+# Default applications. Install as ~/.config/mimeapps.list (docs/BROWSER.md).
+# Chromium (the phone's Browser) is the default browser; POST /api/browser rewrites these lines.
+[Default Applications]
+x-scheme-handler/http=org.gnome.Epiphany.desktop
+x-scheme-handler/https=org.gnome.Epiphany.desktop
+text/html=org.gnome.Epiphany.desktop
+application/xhtml+xml=org.gnome.Epiphany.desktop
+x-scheme-handler/about=org.gnome.Epiphany.desktop
+x-scheme-handler/unknown=org.gnome.Epiphany.desktop

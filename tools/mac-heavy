@@ -1,0 +1,35 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# mac-heavy: one heavy job at a time on this Mac (24 GB): Docker builds (kernel, module-only test builds),
+# big local compiles, video encodes, large copies.
+#
+#   mac-heavy run NAME -- CMD...   wait for the lock (up to MAC_HEAVY_WAIT s, default 3600), run CMD, release
+#   mac-heavy status               who holds it
+#
+# Exit 75 if the wait gave up; CMD did not run. port/build.sh takes it too.
+set -euo pipefail
+PORT=$(cd "$(dirname "$0")/.." && pwd)
+L=$PORT/tmp/mac-heavy.lock
+O=$PORT/tmp/mac-heavy.owner
+mkdir -p "$PORT/tmp"
+case "${1:-}" in
+  status)
+    if [ -s "$O" ] && lockf -t 0 "$L" true 2>/dev/null; then echo free; elif [ -s "$O" ]; then cat "$O"; else echo free; fi ;;
+  run)
+    NAME=${2:?name}; shift 2
+    [ "${1:-}" = "--" ] && shift
+    [ $# -gt 0 ] || { echo "mac-heavy: no command" >&2; exit 2; }
+    if command -v lockf >/dev/null 2>&1; then
+      lockf -t "${MAC_HEAVY_WAIT:-3600}" "$L" bash -c \
+        'printf "owner=%s since=%s pid=%s\n" "$1" "$(date +%H:%M:%S)" "$$" > "$2"; shift 2; "$@"; rc=$?; : > "'"$O"'"; exit $rc' \
+        _ "$NAME" "$O" "$@" || { rc=$?; [ $rc = 75 ] && echo "mac-heavy: gave up waiting ($(cat "$O" 2>/dev/null))" >&2; exit $rc; }
+    elif command -v flock >/dev/null 2>&1; then
+      flock -w "${MAC_HEAVY_WAIT:-3600}" "$L" bash -c \
+        'printf "owner=%s since=%s pid=%s\n" "$1" "$(date +%H:%M:%S)" "$$" > "$2"; shift 2; "$@"; rc=$?; : > "'"$O"'"; exit $rc' \
+        _ "$NAME" "$O" "$@"
+    else
+      "$@"
+    fi
+    ;;
+  *) sed -n '3,9p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

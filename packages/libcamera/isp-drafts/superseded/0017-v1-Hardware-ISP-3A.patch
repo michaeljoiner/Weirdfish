@@ -1,0 +1,814 @@
+From 511d1573a978efbb2b0eeb9d772537f0753e87ae Mon Sep 17 00:00:00 2001
+From: isp lane <isp@ovaltine.local>
+Date: Sun, 18 Oct 2026 21:41:38 -0700
+Subject: [PATCH] pipeline: simple: Hardware ISP 3A for the Qualcomm CAMSS IFE
+
+When the capture node is a hardware ISP output with parameters and
+statistics nodes next to it (Qualcomm CAMSS IFE: msm_vfeN_video3 with
+msm_vfeN_params and msm_vfeN_stats, kernel V4L2 ISP extensible format),
+run the software ISP's IPA on the hardware statistics instead of
+debayering on the CPU:
+
+- the IFE's AWB Bayer grid (32x24 regions) is turned into the software
+  ISP statistics (8 bit sums, 64 bin luminance histogram, chromaticity
+  histogram), one sample per region weighted by its pixel count;
+- SoftwareIsp gains an IPA only mode (configureIpa(), processHwStats(),
+  ispParams() and the ispParamsReady signal);
+- the IPA's results (white balance gains, black level, combined colour
+  matrix) go to the IFE as a parameters buffer for the next frame, and
+  its sensor controls (exposure, gain) through the delayed controls as
+  before.
+
+Also sync linux/media/v4l2-isp.h with the kernel and add
+linux/media/qcom/camss-ife-config.h.
+
+Gamma and lens shading are not applied in this mode yet (the IFE has no
+gamma or lens shading block in the kernel driver).
+---
+ .../internal/software_isp/software_isp.h      |  10 +
+ include/linux/media/qcom/camss-ife-config.h   | 165 ++++++++++++
+ include/linux/media/v4l2-isp.h                | 125 +++++----
+ src/libcamera/pipeline/simple/simple.cpp      | 243 +++++++++++++++++-
+ src/libcamera/software_isp/software_isp.cpp   |  47 ++++
+ 5 files changed, 543 insertions(+), 47 deletions(-)
+ create mode 100644 include/linux/media/qcom/camss-ife-config.h
+
+diff --git a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
+index 4f72dce..22e44f7 100644
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -33,6 +33,7 @@
+ #include "libcamera/internal/pipeline_handler.h"
+ #include "libcamera/internal/shared_mem_object.h"
+ #include "libcamera/internal/software_isp/debayer_params.h"
++#include "libcamera/internal/software_isp/swisp_stats.h"
+ 
+ namespace libcamera {
+ 
+@@ -82,11 +83,19 @@ public:
+ 
+ 	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output);
+ 
++	/* Hardware ISP mode: the IPA only, statistics and parameters from and to a hardware ISP */
++	int configureIpa(const ipa::soft::IPAConfigInfo &configInfo);
++	void processHwStats(uint32_t frame, const SwIspStats &stats,
++			    const ControlList &sensorControls);
++	const DebayerParams &ispParams() const { return debayerParams_; }
++	bool ccmEnabled() const { return ccmEnabled_; }
++
+ 	Signal<FrameBuffer *> inputBufferReady;
+ 	Signal<FrameBuffer *> outputBufferReady;
+ 	Signal<uint32_t, uint32_t> ispStatsReady;
+ 	Signal<uint32_t, const ControlList &> metadataReady;
+ 	Signal<const ControlList &> setSensorControls;
++	Signal<> ispParamsReady;
+ 
+ private:
+ 	void saveIspParams();
+@@ -104,6 +113,7 @@ private:
+ 	std::unique_ptr<ipa::soft::IPAProxySoft> ipa_;
+ 	std::deque<FrameBuffer *> queuedInputBuffers_;
+ 	std::deque<FrameBuffer *> queuedOutputBuffers_;
++	SwIspStats *hwStats_ = nullptr;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/include/linux/media/qcom/camss-ife-config.h b/include/linux/media/qcom/camss-ife-config.h
+new file mode 100644
+index 0000000..3746416
+--- /dev/null
++++ b/include/linux/media/qcom/camss-ife-config.h
+@@ -0,0 +1,165 @@
++/* SPDX-License-Identifier: ((GPL-2.0+ WITH Linux-syscall-note) OR BSD-3-Clause) */
++/*
++ * Qualcomm CAMSS IFE (Titan 680) pixel path: parameters and statistics.
++ *
++ * Both use the V4L2 ISP extensible format (linux/media/v4l2-isp.h): a
++ * struct v4l2_isp_buffer followed by blocks, each starting with a struct
++ * v4l2_isp_block_header whose type is one of the enums below.
++ */
++
++#ifndef _UAPI_QCOM_CAMSS_IFE_CONFIG_H
++#define _UAPI_QCOM_CAMSS_IFE_CONFIG_H
++
++#include <linux/types.h>
++#include <linux/media/v4l2-isp.h>
++
++/* Parameters blocks (V4L2_META_FMT_QCOM_IFE_PARAMS) */
++enum qcom_ife_param_block_type {
++	QCOM_IFE_PARAM_WB_GAIN,
++	QCOM_IFE_PARAM_BLACK_LEVEL,
++	QCOM_IFE_PARAM_CCM,
++	QCOM_IFE_PARAM_BG_CONFIG,
++	QCOM_IFE_PARAM_BHIST_CONFIG,
++};
++
++/**
++ * struct qcom_ife_params_wb_gain - white balance gains, applied on the Bayer data
++ * @header: type QCOM_IFE_PARAM_WB_GAIN
++ * @gain: R, G, B gains, unsigned Q5.11 (0x0800 = 1.0)
++ * @reserved: zero
++ */
++struct qcom_ife_params_wb_gain {
++	struct v4l2_isp_block_header header;
++	__u16 gain[3];
++	__u16 reserved;
++} __attribute__((aligned(8)));
++
++/**
++ * struct qcom_ife_params_black_level - black level subtraction on the Bayer data
++ * @header: type QCOM_IFE_PARAM_BLACK_LEVEL
++ * @level: black level to subtract, in units of the 10 bit input (0 to 1023)
++ * @scale: gain applied after the subtraction, unsigned Q5.11 (0x0800 = 1.0;
++ *	   1023 / (1023 - level) restores the full range)
++ */
++struct qcom_ife_params_black_level {
++	struct v4l2_isp_block_header header;
++	__u16 level;
++	__u16 scale;
++	__u32 reserved;
++} __attribute__((aligned(8)));
++
++/**
++ * struct qcom_ife_params_ccm - colour correction matrix, after the demosaic
++ * @header: type QCOM_IFE_PARAM_CCM
++ * @coeff: rows are the R, G, B outputs, columns the R, G, B inputs; signed
++ *	   Q4.7 (128 = 1.0), -2048 to 2047
++ * @offset: added to the R, G, B outputs, in units of the 10 bit range
++ *	    (-512 to 511)
++ */
++struct qcom_ife_params_ccm {
++	struct v4l2_isp_block_header header;
++	__s16 coeff[3][3];
++	__s16 offset[3];
++	__u32 reserved;
++} __attribute__((aligned(8)));
++
++#define QCOM_IFE_BG_MAX_H		32
++#define QCOM_IFE_BG_MAX_V		24
++
++/**
++ * struct qcom_ife_params_bg_config - AWB Bayer grid statistics layout
++ * @header: type QCOM_IFE_PARAM_BG_CONFIG
++ * @h_regions: regions across the frame (1 to QCOM_IFE_BG_MAX_H)
++ * @v_regions: regions down the frame (1 to QCOM_IFE_BG_MAX_V)
++ *
++ * The grid covers the whole frame (regions of frame width / h_regions by
++ * frame height / v_regions pixels, rounded down to even, at most 512 rows).
++ */
++struct qcom_ife_params_bg_config {
++	struct v4l2_isp_block_header header;
++	__u16 h_regions;
++	__u16 v_regions;
++	__u32 reserved;
++} __attribute__((aligned(8)));
++
++enum qcom_ife_bhist_channel {
++	QCOM_IFE_BHIST_R = 1,
++	QCOM_IFE_BHIST_GR = 2,
++	QCOM_IFE_BHIST_B = 3,
++	QCOM_IFE_BHIST_GB = 4,
++};
++
++/**
++ * struct qcom_ife_params_bhist_config - Bayer histogram channel
++ * @header: type QCOM_IFE_PARAM_BHIST_CONFIG
++ * @channel: one of enum qcom_ife_bhist_channel
++ */
++struct qcom_ife_params_bhist_config {
++	struct v4l2_isp_block_header header;
++	__u8 channel;
++	__u8 reserved[7];
++} __attribute__((aligned(8)));
++
++#define QCOM_IFE_PARAMS_MAX_SIZE					\
++	(sizeof(struct qcom_ife_params_wb_gain) +			\
++	 sizeof(struct qcom_ife_params_black_level) +			\
++	 sizeof(struct qcom_ife_params_ccm) +				\
++	 sizeof(struct qcom_ife_params_bg_config) +			\
++	 sizeof(struct qcom_ife_params_bhist_config))
++
++/* Statistics blocks (V4L2_META_FMT_QCOM_IFE_STATS) */
++enum qcom_ife_stats_block_type {
++	QCOM_IFE_STATS_BG,
++	QCOM_IFE_STATS_BHIST,
++};
++
++/*
++ * One BG region as the hardware writes it: five 64 bit words for the R, Gr,
++ * Gb, B and Y channels, each holding the sum of the 10 bit samples in bits
++ * [47:8] and their count in bits [63:48], then 40 bytes of threshold counts.
++ * Y is 10/32 R + 12/32 G + 10/32 B.
++ */
++#define QCOM_IFE_BG_SUM(v)		(((v) >> 8) & 0xffffffffffULL)
++#define QCOM_IFE_BG_COUNT(v)		((__u32)((v) >> 48))
++
++struct qcom_ife_bg_region {
++	__u64 ch[5];
++	__u32 thresh[10];
++};
++
++/**
++ * struct qcom_ife_stats_bg - AWB Bayer grid
++ * @header: type QCOM_IFE_STATS_BG
++ * @h_regions: regions across
++ * @v_regions: regions down
++ * @region: h_regions * v_regions entries, row major; the rest is unused
++ */
++struct qcom_ife_stats_bg {
++	struct v4l2_isp_block_header header;
++	__u16 h_regions;
++	__u16 v_regions;
++	__u32 reserved;
++	struct qcom_ife_bg_region region[QCOM_IFE_BG_MAX_H * QCOM_IFE_BG_MAX_V];
++} __attribute__((aligned(8)));
++
++/**
++ * struct qcom_ife_stats_bhist - Bayer histogram of one channel
++ * @header: type QCOM_IFE_STATS_BHIST
++ * @channel: the channel (enum qcom_ife_bhist_channel)
++ * @log2: sample counts in power of two bins of a 20 bit value: bin 0 holds
++ *	  zeros, bin n values from 2^(n-1) to 2^n - 1; 10 bit data fills bins 10
++ *	  to 19 (bin 10 + k holds 10 bit values from 2^k to 2^(k+1) - 1)
++ * @fine: the hardware's 1024 linear bins (not configured yet, zero)
++ */
++struct qcom_ife_stats_bhist {
++	struct v4l2_isp_block_header header;
++	__u8 channel;
++	__u8 reserved[7];
++	__u32 fine[1024];
++	__u32 log2[20];
++} __attribute__((aligned(8)));
++
++#define QCOM_IFE_STATS_MAX_SIZE						\
++	(sizeof(struct qcom_ife_stats_bg) + sizeof(struct qcom_ife_stats_bhist))
++
++#endif /* _UAPI_QCOM_CAMSS_IFE_CONFIG_H */
+diff --git a/include/linux/media/v4l2-isp.h b/include/linux/media/v4l2-isp.h
+index 0cfc4ab..60a7161 100644
+--- a/include/linux/media/v4l2-isp.h
++++ b/include/linux/media/v4l2-isp.h
+@@ -13,25 +13,33 @@
+ #include <linux/types.h>
+ 
+ /**
+- * enum v4l2_isp_params_version - V4L2 ISP parameters versioning
++ * enum v4l2_isp_version - V4L2 ISP serialization format versioning
+  *
+- * @V4L2_ISP_PARAMS_VERSION_V0: First version of the V4L2 ISP parameters format
+- *				(for compatibility)
+- * @V4L2_ISP_PARAMS_VERSION_V1: First version of the V4L2 ISP parameters format
++ * @V4L2_ISP_VERSION_V0: First version of the V4L2 ISP serialization format
++ *                       (for compatibility)
++ * @V4L2_ISP_VERSION_V1: First version of the V4L2 ISP serialization format
+  *
+  * V0 and V1 are identical in order to support drivers compatible with the V4L2
+- * ISP parameters format already upstreamed which use either 0 or 1 as their
+- * versioning identifier. Both V0 and V1 refers to the first version of the
+- * V4L2 ISP parameters format.
++ * ISP format already upstreamed which use either 0 or 1 as their versioning
++ * identifier. Both V0 and V1 refers to the first version of the V4L2 ISP
++ * serialization format.
+  *
+- * Future revisions of the V4L2 ISP parameters format should start from the
++ * Future revisions of the V4L2 ISP serialization format should start from the
+  * value of 2.
+  */
+-enum v4l2_isp_params_version {
+-	V4L2_ISP_PARAMS_VERSION_V0 = 0,
+-	V4L2_ISP_PARAMS_VERSION_V1
++enum v4l2_isp_version {
++	V4L2_ISP_VERSION_V0 = 0,
++	V4L2_ISP_VERSION_V1
+ };
+ 
++/*
++ * Compatibility with existing users of v4l2_isp_params which pre-date the
++ * introduction of v4l2_isp_stats.
++ */
++#define v4l2_isp_params_version			v4l2_isp_version
++#define V4L2_ISP_PARAMS_VERSION_V0		V4L2_ISP_VERSION_V0
++#define V4L2_ISP_PARAMS_VERSION_V1		V4L2_ISP_VERSION_V1
++
+ #define V4L2_ISP_PARAMS_FL_BLOCK_DISABLE	(1U << 0)
+ #define V4L2_ISP_PARAMS_FL_BLOCK_ENABLE		(1U << 1)
+ 
+@@ -39,64 +47,89 @@ enum v4l2_isp_params_version {
+  * Reserve the first 8 bits for V4L2_ISP_PARAMS_FL_* flag.
+  *
+  * Driver-specific flags should be defined as:
+- * #define DRIVER_SPECIFIC_FLAG0     ((1U << V4L2_ISP_PARAMS_FL_DRIVER_FLAGS(0))
+- * #define DRIVER_SPECIFIC_FLAG1     ((1U << V4L2_ISP_PARAMS_FL_DRIVER_FLAGS(1))
++ * #define DRIVER_SPECIFIC_FLAG0     ((1U << V4L2_ISP_FL_DRIVER_FLAGS(0))
++ * #define DRIVER_SPECIFIC_FLAG1     ((1U << V4L2_ISP_FL_DRIVER_FLAGS(1))
+  */
+-#define V4L2_ISP_PARAMS_FL_DRIVER_FLAGS(n)       ((n) + 8)
++#define V4L2_ISP_FL_DRIVER_FLAGS(n)		((n) + 8)
+ 
+ /**
+- * struct v4l2_isp_params_block_header - V4L2 extensible parameters block header
+- * @type: The parameters block type (driver-specific)
++ * struct v4l2_isp_block_header - V4L2 extensible block header
++ * @type: The parameters or statistics block type (driver-specific)
+  * @flags: A bitmask of block flags (driver-specific)
+- * @size: Size (in bytes) of the parameters block, including this header
++ * @size: Size (in bytes) of the block, including this header
+  *
+- * This structure represents the common part of all the ISP configuration
+- * blocks. Each parameters block shall embed an instance of this structure type
+- * as its first member, followed by the block-specific configuration data.
++ * This structure represents the common part of all the ISP configuration or
++ * statistic blocks. Each block shall embed an instance of this structure type
++ * as its first member, followed by the block-specific configuration or
++ * statistic data.
+  *
+  * The @type field is an ISP driver-specific value that identifies the block
+- * type. The @size field specifies the size of the parameters block.
++ * type. The @size field specifies the size of the block, including this
++ * header.
+  *
+- * The @flags field is a bitmask of per-block flags V4L2_PARAMS_ISP_FL_* and
+- * driver-specific flags specified by the driver header.
++ * The @flags field is a bitmask of per-block flags. If a block is used for
++ * configuration parameters this field can be a combination of
++ * V4L2_ISP_PARAMS_FL_* and driver-specific flags. If a block is used
++ * for statistics this fields is used to report optional
++ * driver-specific flags, if any.
+  */
+-struct v4l2_isp_params_block_header {
++struct v4l2_isp_block_header {
+ 	__u16 type;
+ 	__u16 flags;
+ 	__u32 size;
+ } __attribute__((aligned(8)));
+ 
+ /**
+- * struct v4l2_isp_params_buffer - V4L2 extensible parameters configuration
+- * @version: The parameters buffer version (driver-specific)
+- * @data_size: The configuration data effective size, excluding this header
+- * @data: The configuration data
++ * v4l2_isp_params_block_header - V4L2 extensible parameters block header
++ *
++ * Compatibility with existing users of v4l2_isp_params_block_header
++ * which pre-date the introduction of v4l2_isp_block_header.
++ */
++#define v4l2_isp_params_block_header v4l2_isp_block_header
++
++/**
++ * struct v4l2_isp_buffer - V4L2 extensible buffer
++ * @version: The extensible buffer version (driver-specific)
++ * @data_size: The data effective size, excluding this header
++ * @data: The configuration or statistics data
+  *
+- * This structure contains the configuration parameters of the ISP algorithms,
+- * serialized by userspace into a data buffer. Each configuration parameter
+- * block is represented by a block-specific structure which contains a
+- * :c:type:`v4l2_isp_params_block_header` entry as first member. Userspace
+- * populates the @data buffer with configuration parameters for the blocks that
+- * it intends to configure. As a consequence, the data buffer effective size
+- * changes according to the number of ISP blocks that userspace intends to
+- * configure and is set by userspace in the @data_size field.
++ * This structure contains ISP configuration parameters or ISP hardware
++ * statistics serialized into a data buffer. Each block is represented by a
++ * block-specific structure which contains a :c:type:`v4l2_isp_block_header`
++ * entry as first member.
+  *
+- * The parameters buffer is versioned by the @version field to allow modifying
+- * and extending its definition. Userspace shall populate the @version field to
+- * inform the driver about the version it intends to use. The driver will parse
+- * and handle the @data buffer according to the data layout specific to the
+- * indicated version and return an error if the desired version is not
++ * When used for ISP parameters, userspace populates the @data buffer with
++ * configuration parameters for the blocks that it intends to configure. As a
++ * consequence, the data buffer effective size changes according to the number
++ * of ISP blocks that userspace intends to configure.
++ *
++ * When used to report ISP statistics, the driver populates the @data buffer
++ * with statistics for each supported measurement block.
++ *
++ * The buffer is versioned by the @version field to allow modifying
++ * and extending its definition. The writer shall populate the @version field
++ * to inform the reader about the version it intends to use. The reader will
++ * parse and handle the @data buffer according to the data layout specific to
++ * the indicated version and return an error if the desired version is not
+  * supported.
+  *
+- * For each ISP block that userspace wants to configure, a block-specific
+- * structure is appended to the @data buffer, one after the other without gaps
+- * in between. Userspace shall populate the @data_size field with the effective
+- * size, in bytes, of the @data buffer.
++ * For each ISP block, a block-specific structure is appended to the @data
++ * buffer, one after the other without gaps in between. The writer shall
++ * populate the @data_size field with the effective size, in bytes, of the
++ * @data buffer.
+  */
+-struct v4l2_isp_params_buffer {
++struct v4l2_isp_buffer {
+ 	__u32 version;
+ 	__u32 data_size;
+ 	__u8 data[] __counted_by(data_size);
+ };
+ 
++/**
++ * v4l2_isp_params_buffer - V4L2 extensible parameters compatibility
++ *
++ * Compatibility with existing users of v4l2_isp_params_buffer which
++ * pre-date the introduction of v4l2_isp_buffer.
++ */
++#define v4l2_isp_params_buffer v4l2_isp_buffer
++
+ #endif /* _V4L2_ISP_H_ */
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 53414e7..4b8e490 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <iterator>
+ #include <list>
+ #include <map>
+@@ -23,6 +24,7 @@
+ #include <vector>
+ 
+ #include <linux/media-bus-format.h>
++#include <linux/media/qcom/camss-ife-config.h>
+ 
+ #include <libcamera/base/log.h>
+ 
+@@ -41,7 +43,9 @@
+ #include "libcamera/internal/delayed_controls.h"
+ #include "libcamera/internal/device_enumerator.h"
+ #include "libcamera/internal/formats.h"
++#include "libcamera/internal/framebuffer.h"
+ #include "libcamera/internal/global_configuration.h"
++#include "libcamera/internal/mapped_framebuffer.h"
+ #include "libcamera/internal/media_device.h"
+ #include "libcamera/internal/pipeline_handler.h"
+ #include "libcamera/internal/request.h"
+@@ -363,6 +367,24 @@ public:
+ 	std::unique_ptr<SoftwareIsp> swIsp_;
+ 	SimpleFrames frameInfo_;
+ 
++	/*
++	 * Hardware ISP mode: the capture node is a hardware ISP output with
++	 * parameters and statistics nodes next to it (Qualcomm CAMSS IFE:
++	 * msm_vfeN_video3, msm_vfeN_params, msm_vfeN_stats). The software ISP's
++	 * IPA runs on the hardware statistics and its results are sent to the
++	 * hardware as parameters; nothing is processed on the CPU.
++	 */
++	std::unique_ptr<V4L2VideoDevice> hwParams_;
++	std::unique_ptr<V4L2VideoDevice> hwStats_;
++	std::vector<std::unique_ptr<FrameBuffer>> hwParamsBuffers_;
++	std::vector<std::unique_ptr<FrameBuffer>> hwStatsBuffers_;
++	std::queue<FrameBuffer *> hwParamsFree_;
++	bool hwIsp_ = false;
++
++	void hwStatsReady(FrameBuffer *buffer);
++	void hwParamsDone(FrameBuffer *buffer);
++	void hwQueueParams();
++
+ private:
+ 	void tryPipeline(unsigned int code, const Size &size);
+ 	static std::vector<const MediaPad *> routedSourcePads(MediaPad *sink);
+@@ -374,6 +396,7 @@ private:
+ 	void ispStatsReady(uint32_t frame, uint32_t bufferId);
+ 	void metadataReady(uint32_t frame, const ControlList &metadata);
+ 	void setSensorControls(const ControlList &sensorControls);
++	void initHwIsp();
+ };
+ 
+ class SimpleCameraConfiguration : public CameraConfiguration
+@@ -654,6 +677,7 @@ int SimpleCameraData::init()
+ 			swIsp_->ispStatsReady.connect(this, &SimpleCameraData::ispStatsReady);
+ 			swIsp_->metadataReady.connect(this, &SimpleCameraData::metadataReady);
+ 			swIsp_->setSensorControls.connect(this, &SimpleCameraData::setSensorControls);
++			initHwIsp();
+ 		}
+ 	}
+ 
+@@ -1069,6 +1093,175 @@ void SimpleCameraData::metadataReady(uint32_t frame, const ControlList &metadata
+ 	tryCompleteRequest(info->request);
+ }
+ 
++void SimpleCameraData::initHwIsp()
++{
++	const MediaEntity *capture = entities_.back().entity;
++	const std::string &name = capture->name();
++	const std::string suffix = "_video3";
++
++	if (name.size() <= suffix.size() ||
++	    name.compare(name.size() - suffix.size(), suffix.size(), suffix))
++		return;
++
++	std::string prefix = name.substr(0, name.size() - suffix.size());
++	const MediaDevice *media = capture->device();
++	MediaEntity *params = media->getEntityByName(prefix + "_params");
++	MediaEntity *stats = media->getEntityByName(prefix + "_stats");
++	if (!params || !stats)
++		return;
++
++	hwParams_ = std::make_unique<V4L2VideoDevice>(params);
++	hwStats_ = std::make_unique<V4L2VideoDevice>(stats);
++	if (hwParams_->open() || hwStats_->open()) {
++		LOG(SimplePipeline, Error) << "Cannot open " << prefix << " parameters and statistics";
++		hwParams_.reset();
++		hwStats_.reset();
++		return;
++	}
++
++	swIsp_->ispParamsReady.connect(this, &SimpleCameraData::hwQueueParams);
++	hwIsp_ = true;
++	LOG(SimplePipeline, Info) << "Hardware ISP 3A through " << prefix << "_params and _stats";
++}
++
++/* The IPA's results for the next frame: send them to the hardware */
++void SimpleCameraData::hwQueueParams()
++{
++	if (!hwIsp_ || hwParamsFree_.empty())
++		return;
++
++	FrameBuffer *buffer = hwParamsFree_.front();
++	MappedFrameBuffer map(buffer, MappedFrameBuffer::MapFlag::Write);
++	if (!map.isValid())
++		return;
++
++	const DebayerParams &p = swIsp_->ispParams();
++	auto *buf = reinterpret_cast<struct v4l2_isp_buffer *>(map.planes()[0].data());
++	size_t off = 0;
++
++	buf->version = V4L2_ISP_VERSION_V1;
++
++	auto *wb = reinterpret_cast<struct qcom_ife_params_wb_gain *>(buf->data + off);
++	*wb = {};
++	wb->header.type = QCOM_IFE_PARAM_WB_GAIN;
++	wb->header.size = sizeof(*wb);
++	for (unsigned int i = 0; i < 3; i++)
++		wb->gain[i] = std::clamp<int>(std::lround(p.gains[i] * 2048), 0, 0xffff);
++	off += sizeof(*wb);
++
++	auto *bls = reinterpret_cast<struct qcom_ife_params_black_level *>(buf->data + off);
++	*bls = {};
++	bls->header.type = QCOM_IFE_PARAM_BLACK_LEVEL;
++	bls->header.size = sizeof(*bls);
++	float black = (p.blackLevel[0] + p.blackLevel[1] + p.blackLevel[2]) / 3;
++	bls->level = std::clamp<int>(std::lround(black * 1023), 0, 1023);
++	bls->scale = std::clamp<int>(std::lround(2048 / std::max(1.0f - black, 0.25f)), 0, 0xffff);
++	off += sizeof(*bls);
++
++	if (swIsp_->ccmEnabled()) {
++		auto *ccm = reinterpret_cast<struct qcom_ife_params_ccm *>(buf->data + off);
++		*ccm = {};
++		ccm->header.type = QCOM_IFE_PARAM_CCM;
++		ccm->header.size = sizeof(*ccm);
++		for (unsigned int r = 0; r < 3; r++)
++			for (unsigned int c = 0; c < 3; c++)
++				ccm->coeff[r][c] = std::clamp<int>(std::lround(p.combinedMatrix[r][c] * 128),
++								   -2048, 2047);
++		off += sizeof(*ccm);
++	}
++
++	auto *bg = reinterpret_cast<struct qcom_ife_params_bg_config *>(buf->data + off);
++	*bg = {};
++	bg->header.type = QCOM_IFE_PARAM_BG_CONFIG;
++	bg->header.size = sizeof(*bg);
++	bg->h_regions = QCOM_IFE_BG_MAX_H;
++	bg->v_regions = QCOM_IFE_BG_MAX_V;
++	off += sizeof(*bg);
++
++	buf->data_size = off;
++	buffer->_d()->metadata().planes()[0].bytesused =
++		offsetof(struct v4l2_isp_buffer, data) + off;
++
++	if (hwParams_->queueBuffer(buffer) == 0)
++		hwParamsFree_.pop();
++}
++
++void SimpleCameraData::hwParamsDone(FrameBuffer *buffer)
++{
++	hwParamsFree_.push(buffer);
++}
++
++/*
++ * Turn the IFE's AWB Bayer grid into the software ISP statistics the IPA
++ * expects (8 bit sums, a 64 bin luminance histogram and the chromaticity
++ * histogram), one sample per region weighted by its pixel count.
++ */
++void SimpleCameraData::hwStatsReady(FrameBuffer *buffer)
++{
++	if (buffer->metadata().status != FrameMetadata::FrameSuccess) {
++		if (buffer->metadata().status != FrameMetadata::FrameCancelled)
++			hwStats_->queueBuffer(buffer);
++		return;
++	}
++
++	uint32_t frame = buffer->metadata().sequence;
++	SwIspStats stats{};
++
++	{
++		MappedFrameBuffer map(buffer, MappedFrameBuffer::MapFlag::Read);
++		const auto *buf = reinterpret_cast<const struct v4l2_isp_buffer *>(map.planes()[0].data());
++		size_t off = 0;
++
++		while (map.isValid() && off + sizeof(struct v4l2_isp_block_header) <= buf->data_size) {
++			const auto *h = reinterpret_cast<const struct v4l2_isp_block_header *>(buf->data + off);
++			if (h->type == QCOM_IFE_STATS_BG) {
++				const auto *bg = reinterpret_cast<const struct qcom_ife_stats_bg *>(h);
++				unsigned int n = bg->h_regions * bg->v_regions;
++
++				for (unsigned int i = 0; i < n; i++) {
++					const struct qcom_ife_bg_region &r = bg->region[i];
++					uint32_t cnt = QCOM_IFE_BG_COUNT(r.ch[0]);
++					if (!cnt)
++						continue;
++					/* 10 bit means to 8 bit; G is the mean of Gr and Gb */
++					double red = QCOM_IFE_BG_SUM(r.ch[0]) / (4.0 * cnt);
++					double green = (QCOM_IFE_BG_SUM(r.ch[1]) + QCOM_IFE_BG_SUM(r.ch[2])) /
++						       (8.0 * cnt);
++					double blue = QCOM_IFE_BG_SUM(r.ch[3]) / (4.0 * cnt);
++
++					stats.sum_.r() += std::lround(red * cnt);
++					stats.sum_.g() += std::lround(green * cnt);
++					stats.sum_.b() += std::lround(blue * cnt);
++
++					double y = (red * 77 + green * 150 + blue * 29) / 256;
++					unsigned int bin = std::min<unsigned int>(y * SwIspStats::kYHistogramSize / 256,
++										 SwIspStats::kYHistogramSize - 1);
++					stats.yHistogram[bin] += cnt;
++
++					/* chromaticity, black level 16 of 255 as in swstats_cpu */
++					if (red > 250 || green > 250 || blue > 250)
++						continue;
++					double rr = red - 16, gg = green - 16, bb = blue - 16;
++					if (gg < 12 || rr < 3 || bb < 3)
++						continue;
++					const int nb = SwIspStats::kChromaBins;
++					int x = std::clamp<int>((std::log2(rr / gg) - SwIspStats::kChromaMin) /
++								SwIspStats::kChromaStep, 0, nb - 1);
++					int yy = std::clamp<int>((std::log2(bb / gg) - SwIspStats::kChromaMin) /
++								 SwIspStats::kChromaStep, 0, nb - 1);
++					stats.chroma[yy * nb + x] += cnt;
++				}
++				stats.valid = true;
++			}
++			off += h->size;
++		}
++	}
++
++	hwStats_->queueBuffer(buffer);
++	if (stats.valid)
++		swIsp_->processHwStats(frame, stats, delayedCtrls_->get(frame));
++}
++
+ void SimpleCameraData::setSensorControls(const ControlList &sensorControls)
+ {
+ 	delayedCtrls_->push(sensorControls);
+@@ -1624,8 +1817,14 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 			data->rawStream_ = &data->streams_[i];
+ 	}
+ 
+-	if (outputCfgs.empty())
++	if (outputCfgs.empty()) {
++		if (data->hwIsp_ && !data->useConversion_) {
++			ipa::soft::IPAConfigInfo configInfo;
++			configInfo.sensorControls = data->sensor_->controls();
++			return data->swIsp_->configureIpa(configInfo);
++		}
+ 		return 0;
++	}
+ 
+ 	StreamConfiguration inputCfg;
+ 	inputCfg.pixelFormat = videoFormat.toPixelFormat();
+@@ -1708,6 +1907,33 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
+ 						      &DelayedControls::applyControls);
+ 	}
+ 
++	if (data->hwIsp_ && !data->useConversion_) {
++		ret = data->hwParams_->allocateBuffers(4, &data->hwParamsBuffers_);
++		if (ret >= 0)
++			ret = data->hwStats_->allocateBuffers(4, &data->hwStatsBuffers_);
++		if (ret < 0) {
++			stop(camera);
++			return ret;
++		}
++		for (auto &b : data->hwParamsBuffers_)
++			data->hwParamsFree_.push(b.get());
++		for (auto &b : data->hwStatsBuffers_)
++			data->hwStats_->queueBuffer(b.get());
++		data->hwParams_->bufferReady.connect(data, &SimpleCameraData::hwParamsDone);
++		data->hwStats_->bufferReady.connect(data, &SimpleCameraData::hwStatsReady);
++		ret = data->swIsp_->start();
++		if (ret >= 0)
++			ret = data->hwParams_->streamOn();
++		if (ret >= 0)
++			ret = data->hwStats_->streamOn();
++		if (ret < 0) {
++			stop(camera);
++			return ret;
++		}
++		/* first parameters: the IPA's start values */
++		data->hwQueueParams();
++	}
++
+ 	ret = video->streamOn();
+ 	if (ret < 0) {
+ 		stop(camera);
+@@ -1758,6 +1984,19 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
+ 	video->streamOff();
+ 	video->releaseBuffers();
+ 
++	if (data->hwIsp_ && !data->useConversion_) {
++		data->swIsp_->stop();
++		data->hwStats_->streamOff();
++		data->hwParams_->streamOff();
++		data->hwStats_->bufferReady.disconnect(data, &SimpleCameraData::hwStatsReady);
++		data->hwParams_->bufferReady.disconnect(data, &SimpleCameraData::hwParamsDone);
++		data->hwStats_->releaseBuffers();
++		data->hwParams_->releaseBuffers();
++		data->hwStatsBuffers_.clear();
++		data->hwParamsBuffers_.clear();
++		data->hwParamsFree_ = {};
++	}
++
+ 	video->bufferReady.disconnect(data, &SimpleCameraData::imageBufferReady);
+ 
+ 	data->frameInfo_.clear();
+@@ -1792,6 +2031,8 @@ int SimplePipelineHandler::queueRequestDevice(Camera *camera, Request *request)
+ 	}
+ 
+ 	data->frameInfo_.create(request, metadataRequired);
++	if (data->hwIsp_ && !data->useConversion_)
++		data->swIsp_->queueRequest(request->sequence(), request->controls());
+ 	if (data->useConversion_) {
+ 		data->conversionQueue_.push({ request, std::move(buffers) });
+ 		if (data->swIsp_)
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index c73a16c..db61974 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -182,6 +182,8 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 
+ SoftwareIsp::~SoftwareIsp()
+ {
++	if (hwStats_)
++		munmap(hwStats_, sizeof(*hwStats_));
+ 	/* make sure to destroy the DebayerCpu before the ispWorkerThread_ is gone */
+ 	debayer_.reset();
+ }
+@@ -434,6 +436,51 @@ void SoftwareIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *outpu
+ void SoftwareIsp::saveIspParams()
+ {
+ 	debayerParams_ = *sharedParams_;
++	ispParamsReady.emit();
++}
++
++/**
++ * \brief Configure the IPA only, for a pipeline whose hardware does the processing
++ * \param[in] configInfo The IPA configuration data
++ *
++ * With a hardware ISP the debayering is done in hardware, but the IPA's
++ * algorithms (AGC, AWB, CCM, black level) still run: the pipeline handler
++ * feeds them hardware statistics with processHwStats() and turns the results
++ * (ispParams(), signalled by ispParamsReady) into hardware parameters.
++ *
++ * \return 0 on success, a negative errno on failure
++ */
++int SoftwareIsp::configureIpa(const ipa::soft::IPAConfigInfo &configInfo)
++{
++	ASSERT(ipa_);
++	return ipa_->configure(configInfo);
++}
++
++/**
++ * \brief Run the IPA on statistics computed by a hardware ISP
++ * \param[in] frame The frame number
++ * \param[in] stats The statistics, in the software ISP's layout
++ * \param[in] sensorControls The sensor controls the frame was captured with
++ *
++ * The statistics are written into the buffer shared with the IPA, then the IPA
++ * processes them and computes the parameters for the next frame.
++ */
++void SoftwareIsp::processHwStats(uint32_t frame, const SwIspStats &stats,
++				 const ControlList &sensorControls)
++{
++	if (!hwStats_) {
++		void *mem = mmap(nullptr, sizeof(SwIspStats), PROT_READ | PROT_WRITE,
++				 MAP_SHARED, debayer_->getStatsFD().get(), 0);
++		if (mem == MAP_FAILED) {
++			LOG(SoftwareIsp, Error) << "Cannot map the statistics buffer";
++			return;
++		}
++		hwStats_ = static_cast<SwIspStats *>(mem);
++	}
++
++	*hwStats_ = stats;
++	ipa_->processStats(frame, 0, sensorControls);
++	ipa_->computeParams(frame + 1);
+ }
+ 
+ void SoftwareIsp::setSensorCtrls(const ControlList &sensorControls)
+-- 
+2.50.1 (Apple Git-155)
+

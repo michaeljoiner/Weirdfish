@@ -1,0 +1,31 @@
+From: resets lane <ovaltine@localhost>
+Subject: [PATCH] nvmem: qcom-spmi-sdam: expose the whole data area
+
+The driver accepts offsets SDAM_MEM_START (0x40) to 0x40 + size - 1, but
+registers the nvmem device with size = data size, so the core cuts every
+access at offset size - 1. On a 128 byte SDAM only 0x40-0x7f is reachable;
+0x80-0xbf (half the data) is not. On the OnePlus 10T the PMK8350 PON event
+log (SDAM 0x7400, FIFO 0x4c-0xbf) is half hidden, so the PMIC reset trigger
+and reset type of the last reset are often out of reach from userspace.
+
+Make the nvmem size cover the data area by its register offsets. Offsets
+below 0x40 stay rejected by sdam_is_valid(), so reads of that range still
+fail with -EINVAL as before. Cells defined in DT keep their offsets.
+
+Signed-off-by: resets lane <ovaltine@localhost>
+---
+ drivers/nvmem/qcom-spmi-sdam.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/nvmem/qcom-spmi-sdam.c b/drivers/nvmem/qcom-spmi-sdam.c
+--- a/drivers/nvmem/qcom-spmi-sdam.c
++++ b/drivers/nvmem/qcom-spmi-sdam.c
+@@ -144,7 +144,7 @@ static int sdam_probe(struct platform_device *pdev)
+ 	sdam->sdam_config.owner = THIS_MODULE;
+ 	sdam->sdam_config.add_legacy_fixed_of_cells = true;
+ 	sdam->sdam_config.stride = 1;
+-	sdam->sdam_config.size = sdam->size;
++	sdam->sdam_config.size = SDAM_MEM_START + sdam->size;
+ 	sdam->sdam_config.word_size = 1;
+ 	sdam->sdam_config.reg_read = sdam_read;
+ 	sdam->sdam_config.reg_write = sdam_write;

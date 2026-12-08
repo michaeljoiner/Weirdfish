@@ -1,0 +1,22 @@
+#!/bin/sh
+# wifi-up SSID PASSWORD: join a WPA2 network on wlan0 and get an address.
+# The config lives in /tmp (RAM only).
+[ $# -ge 2 ] || { echo "usage: wifi-up SSID PASSWORD"; exit 1; }
+killall wpa_supplicant udhcpc 2>/dev/null
+umask 077
+cat > /tmp/wpa.conf <<CONF
+ctrl_interface=/tmp/wpa_ctrl
+network={
+	ssid="$1"
+	psk="$2"
+	key_mgmt=WPA-PSK
+	ieee80211w=1
+}
+CONF
+ip link set wlan0 up
+wpa_supplicant -B -i wlan0 -c /tmp/wpa.conf -D nl80211 >/dev/null || exit 1
+for i in $(seq 30); do
+  iw dev wlan0 link | grep -q "Connected to" && break; sleep 1
+done
+iw dev wlan0 link | head -3
+udhcpc -i wlan0 -s /etc/udhcpc.script -q -t 10 -n && ip -4 addr show dev wlan0 | grep inet

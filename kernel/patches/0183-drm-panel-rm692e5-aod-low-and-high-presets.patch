@@ -1,0 +1,156 @@
+From: agent30 <agent30@ovaltine>
+Subject: [PATCH] drm/panel: rm692e5: AOD low and high presets (sysfs aod 1 and 2)
+
+Measured 2026-11-08 (board #125, passcode lane, the owner in a dark room): in lp1 the panel ignores
+the DBV (light sensor 9, 6 and 5 lux at DBV 70, 1000 and 3515); the page-74 AOD preset alone sets
+the light, and 0014 always sent the low one. "aod" now takes 0 (nolp), 1 (low preset, as before) or
+2 (high preset: stock's qcom,mdss-dsi-lp1-command with ec/ed 77, ef..f3 ff, and its final
+51 0f fe). A change between 1 and 2 while in lp1 rewrites page 74 only (and the 51 for high), with
+no nolp/lp1 cycle, so bin/aod can follow the light sensor. Leaving the high preset writes the
+backlight device's DBV back first, so the panel does not come out of lp1 at full brightness.
+
+Applies after 0163 (the last patch to this file). For the build after #182 (or a #182 rebuild).
+---
+diff --git a/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c b/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
+index 45c8967..d148202 100644
+--- a/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
++++ b/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
+@@ -52,7 +52,7 @@ struct oneplus_boe_rm692e5 {
+ 	 */
+ 	struct mutex aod_lock;
+ 	bool prepared;
+-	bool aod;
++	u8 aod;		/* 0 off, 1 low preset, 2 high preset (the panel is in lp1 when non-zero) */
+ 	/*
+ 	 * Refresh switching. drm_panel has no mode argument and no connector pointer, so the
+ 	 * connector handed to get_modes() is kept and its committed CRTC state is read in
+@@ -378,23 +378,55 @@ static int oneplus_boe_rm692e5_off(struct oneplus_boe_rm692e5 *ctx)
+  *   fe 40; 84 24; b3 4f; fe 00; 38 (exit idle mode); wait 23 ms.
+  * The dim variant, qcom,mdss-dsi-aod-low-mode-command, only changes page 74 to
+  *   ec 11; ed 11; ef 98; f0 98; f2 98; f3 98.
+- * The low variant is used here, and the 0x51 write is left out so the DBV level the shell
+- * set (bin/aod) stays. UNTESTED: whether the stock 51 0f fe is needed in AOD is unknown.
++ * Measured 2026-11-08 (board #125, passcode lane, owner in a dark room): in lp1 the DBV does nothing
++ * (light sensor 9, 6, 5 lux at DBV 70, 1000, 3515); the page-74 preset alone sets the light. So "aod"
++ * takes the preset: 1 = low (the aod-low-mode set, as before), 2 = high (stock's lp1 set plus its
++ * final 51 0f fe). A change between 1 and 2 while in lp1 rewrites page 74 only (and the 51 for high),
++ * with no nolp/lp1 cycle, so bin/aod can follow the light sensor without a flash.
+  */
+-static int oneplus_boe_rm692e5_set_aod(struct oneplus_boe_rm692e5 *ctx, bool on)
++static void oneplus_boe_rm692e5_aod_preset(struct mipi_dsi_multi_context *dsi_ctx, u8 level)
++{
++	static const u8 regs[] = { 0xec, 0xed, 0xef, 0xf0, 0xf2, 0xf3 };
++	u8 a = level == 2 ? 0x77 : 0x11, b = level == 2 ? 0xff : 0x98;
++	unsigned int i;
++
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0x74);
++	for (i = 0; i < ARRAY_SIZE(regs); i++) {
++		u8 cmd[2] = { regs[i], i < 2 ? a : b };
++
++		mipi_dsi_dcs_write_buffer_multi(dsi_ctx, cmd, sizeof(cmd));
++	}
++}
++
++/*
++ * Leaving the high preset: put back the DBV the backlight device holds (the high preset set 0x0ffe),
++ * so the panel does not come out of lp1 at full brightness before the shell restores its level.
++ */
++static void oneplus_boe_rm692e5_restore_dbv(struct oneplus_boe_rm692e5 *ctx,
++					    struct mipi_dsi_multi_context *dsi_ctx)
++{
++	u16 bl = ctx->panel.backlight ? backlight_get_brightness(ctx->panel.backlight) : 0;
++	u8 cmd[3] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, bl >> 8, bl & 0xff };
++
++	mipi_dsi_dcs_write_buffer_multi(dsi_ctx, cmd, sizeof(cmd));
++}
++
++static int oneplus_boe_rm692e5_set_aod(struct oneplus_boe_rm692e5 *ctx, u8 level)
+ {
+ 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+ 
+ 	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+ 
+-	if (on) {
+-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x74);
+-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xec, 0x11);
+-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xed, 0x11);
+-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xef, 0x98);
+-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x98);
+-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf2, 0x98);
+-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf3, 0x98);
++	if (level && ctx->aod) {
++		/* already in lp1: a preset change only */
++		oneplus_boe_rm692e5_aod_preset(&dsi_ctx, level);
++		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
++		if (level == 2)
++			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0x0f, 0xfe);
++		else if (ctx->aod == 2)
++			oneplus_boe_rm692e5_restore_dbv(ctx, &dsi_ctx);
++	} else if (level) {
++		oneplus_boe_rm692e5_aod_preset(&dsi_ctx, level);
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x40);
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x84, 0x22);
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb3, 0x50);
+@@ -402,11 +434,15 @@ static int oneplus_boe_rm692e5_set_aod(struct oneplus_boe_rm692e5 *ctx, bool on)
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_ENTER_IDLE_MODE);
+ 		/* stock lp1 wait: 17 / 23 / 34 ms at 120 / 90 / 60 Hz (two frames) */
+ 		mipi_dsi_msleep(&dsi_ctx, ctx->aod_wait_ms);
++		if (level == 2)
++			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0x0f, 0xfe);
+ 	} else {
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x40);
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x84, 0x24);
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb3, 0x4f);
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
++		if (ctx->aod == 2)
++			oneplus_boe_rm692e5_restore_dbv(ctx, &dsi_ctx);
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_EXIT_IDLE_MODE);
+ 		mipi_dsi_msleep(&dsi_ctx, 23);
+ 	}
+@@ -427,20 +463,23 @@ static ssize_t aod_store(struct device *dev, struct device_attribute *attr,
+ 			 const char *buf, size_t len)
+ {
+ 	struct oneplus_boe_rm692e5 *ctx = dev_get_drvdata(dev);
+-	bool on;
++	u8 level;
+ 	int ret;
+ 
+-	ret = kstrtobool(buf, &on);
++	/* 0 = off (nolp), 1 = AOD with the low preset, 2 = AOD with the high preset */
++	ret = kstrtou8(buf, 0, &level);
+ 	if (ret)
+ 		return ret;
++	if (level > 2)
++		return -EINVAL;
+ 
+ 	mutex_lock(&ctx->aod_lock);
+ 	if (!ctx->prepared) {
+ 		ret = -ENODEV;		/* panel is off (dpms off): nothing to switch */
+-	} else if (on != ctx->aod) {
+-		ret = oneplus_boe_rm692e5_set_aod(ctx, on);
++	} else if (level != ctx->aod) {
++		ret = oneplus_boe_rm692e5_set_aod(ctx, level);
+ 		if (!ret)
+-			ctx->aod = on;
++			ctx->aod = level;
+ 	}
+ 	mutex_unlock(&ctx->aod_lock);
+ 
+@@ -783,7 +822,7 @@ static int oneplus_boe_rm692e5_prepare(struct drm_panel *panel)
+ 	ret = oneplus_boe_rm692e5_on(ctx, ctx->bd);
+ 	if (!ret) {
+ 		ctx->prepared = true;
+-		ctx->aod = false;
++		ctx->aod = 0;
+ 	}
+ 	mutex_unlock(&ctx->aod_lock);
+ 	if (ret < 0) {
+@@ -814,7 +853,7 @@ static int oneplus_boe_rm692e5_unprepare(struct drm_panel *panel)
+ 		return 0;
+ 	}
+ 	ctx->prepared = false;
+-	ctx->aod = false;
++	ctx->aod = 0;
+ 	ret = oneplus_boe_rm692e5_off(ctx);
+ 	mutex_unlock(&ctx->aod_lock);
+ 	if (ret < 0)

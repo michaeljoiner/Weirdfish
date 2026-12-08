@@ -1,0 +1,45 @@
+/* name: Ember, mode: dark, accent: #FF8A3D */
+:root {
+  --bg: #12100E;
+  --bg-outer: #0A0908;
+  --surface: #1B1815;
+  --surface-2: #2A2520;
+  --surface-3: #1C1916;
+  --card: #171412;
+  --border: #2B2621;
+  --border-2: #332D27;
+  --track: #2B2621;
+  --dot-off: #403830;
+  --text: #F0E9E1;
+  --text-dim: #9A8F84;
+  --text-dim-2: #B3A89C;
+  --text-dim-3: #948D83;
+  --text-dim-4: #938B80;
+  --text-dim-5: #958C80;
+  --text-label: #D2C8BC;
+  --accent: #FF8A3D;
+  --accent-text: #1A0E05;
+  --danger: #FF6B5B;
+  --ok: #8FD16A;
+  --tile-from: #3A332C;
+  --tile-to: #1E1A16;
+  --tile-border: rgba(255, 255, 255, 0.07);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --wallpaper: linear-gradient(var(--bg), var(--bg));
+}

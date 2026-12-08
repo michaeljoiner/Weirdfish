@@ -1,0 +1,265 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: MIT
+# First-light initramfs for the OnePlus 10T (ovaltine) mainline port.
+#
+# Brings up a USB gadget (ACM serial console + NCM ethernet), shows progress
+# on the framebuffer console, pets the hardware watchdog, and reboots the
+# phone on its own if the host stops talking to it. A reboot always lands in
+# stock Android, because the kernel was started with `fastboot boot`.
+
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin
+
+mkdir -p /proc /sys /dev /tmp /run /config /mnt
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
+mount -t configfs configfs /config 2>/dev/null || mount -t configfs configfs /sys/kernel/config
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+mount -t tmpfs tmpfs /tmp
+
+# Text goes to the kernel log and to VT 3. The panel shows the boot splash
+# (VT 1), so VT 3 is hidden until text_mode() switches to it. Without the
+# fbcon=vc:2-6 cmdline, VT 3 is just as hidden as before: nothing breaks.
+log() { echo "[ovaltine] $*" > /dev/kmsg; echo "[ovaltine] $*" > /dev/tty3 2>/dev/null; }
+# Release images (vendor_boot-release.img, cmdline ovaltine.release=1): no root shell over USB (telnet or the ACM
+# serial console), no Volume Down rescue shell. The boot attempt counter and the Volume Up rollback stay.
+RELEASE=0
+case " $(cat /proc/cmdline 2>/dev/null) " in *" ovaltine.release=1 "*) RELEASE=1 ;; esac
+
+# Boot splash: one image on the panel, no text, until the shell's first
+# frame. Failure is harmless (no splash, boot goes on). ovaltine.nosplash on
+# the cmdline skips it; the rescue and error paths below call text_mode.
+case " $(cat /proc/cmdline) " in
+  *" ovaltine.nosplash "*) ;;
+  *) [ -x /bin/splash ] && /bin/splash /etc/splash/boot.pam ;;
+esac
+text_mode() { [ -x /bin/splash ] && { /bin/splash --text; /bin/splash --vt 3; }; }
+
+log "initramfs up, kernel $(uname -r)"
+
+# reboot2 passes a reason ABL understands: "bootloader" lands in fastboot
+# on slot B, which the host can see. Fall back to a plain reboot.
+to_fastboot() { sync; /bin/reboot2 bootloader; echo b > /proc/sysrq-trigger; }
+
+# Smoke test: prove the kernel reached userspace, then go straight to
+# fastboot. ovaltine.smoke=N waits N seconds first (default 3).
+case " $(cat /proc/cmdline) " in
+  *" ovaltine.smoke="*)
+    n=$(sed -n 's/.*ovaltine\.smoke=\([0-9]*\).*/\1/p' /proc/cmdline)
+    log "smoke test: reached init, fastboot in ${n:-3}s"
+    sleep "${n:-3}"
+    to_fastboot ;;
+esac
+
+# --- Dead-man switch -------------------------------------------------------
+# Reboot unless /tmp/alive was touched within DEADMAN seconds. The host
+# touches it on every command; `touch /tmp/hold` disables the switch.
+DEADMAN=${DEADMAN:-600}
+touch /tmp/alive
+(
+  while :; do
+    sleep 15
+    [ -e /tmp/hold ] && continue
+    now=$(date +%s); last=$(stat -c %Y /tmp/alive)
+    if [ $((now - last)) -gt "$DEADMAN" ]; then
+      log "dead-man: no host contact for ${DEADMAN}s, rebooting to fastboot"
+      to_fastboot
+    fi
+  done
+) &
+
+# --- Hardware watchdog -----------------------------------------------------
+# Pet it from userspace: if the kernel wedges, the watchdog resets the phone.
+if [ -e /dev/watchdog ]; then
+  watchdog -t 5 -T 30 /dev/watchdog && log "watchdog armed (30s)"
+fi
+
+# --- USB gadget ------------------------------------------------------------
+G=/config/usb_gadget/g1
+gadget_up() {
+  udc=$(ls /sys/class/udc 2>/dev/null | head -1)
+  [ -n "$udc" ] || return 1
+  mkdir -p $G && cd $G || return 1
+  echo 0x1d6b > idVendor          # Linux Foundation
+  echo 0x0104 > idProduct         # Multifunction Composite Gadget
+  echo 0x0200 > bcdUSB
+  echo 0xEF > bDeviceClass; echo 0x02 > bDeviceSubClass; echo 0x01 > bDeviceProtocol
+  mkdir -p strings/0x409
+  echo "ovaltine-$(cat /proc/sys/kernel/random/boot_id | cut -c1-8)" > strings/0x409/serialnumber
+  echo "OnePlus" > strings/0x409/manufacturer
+  echo "OnePlus 10T mainline" > strings/0x409/product
+  mkdir -p configs/c.1/strings/0x409
+  echo "ACM + NCM" > configs/c.1/strings/0x409/configuration
+  echo 250 > configs/c.1/MaxPower
+  mkdir -p functions/acm.usb0 functions/ncm.usb0
+  echo "02:4f:50:31:30:54" > functions/ncm.usb0/host_addr 2>/dev/null
+  echo "02:4f:50:31:30:55" > functions/ncm.usb0/dev_addr 2>/dev/null
+  ln -s functions/acm.usb0 configs/c.1/ 2>/dev/null
+  ln -s functions/ncm.usb0 configs/c.1/ 2>/dev/null
+  echo "$udc" > UDC && log "gadget bound to $udc"
+  cd /
+}
+
+i=0
+until gadget_up; do
+  i=$((i + 1))
+  [ $i -gt 120 ] && { log "no UDC after 120s"; break; }
+  sleep 1
+done
+
+# NCM: fixed IPv4 plus a fixed IPv6 link-local, and a DHCP server so the
+# host can configure itself without root.
+if ip link show usb0 >/dev/null 2>&1; then
+  ip link set usb0 up
+  ip addr add 172.16.42.1/24 dev usb0
+  ip -6 addr add fe80::1/64 dev usb0 2>/dev/null
+  cat > /tmp/udhcpd.conf <<EOF
+start 172.16.42.2
+end 172.16.42.2
+interface usb0
+option subnet 255.255.255.0
+option lease 3600
+max_leases 1
+lease_file /tmp/udhcpd.leases
+EOF
+  touch /tmp/udhcpd.leases
+  udhcpd /tmp/udhcpd.conf
+  # Shell for the host over the USB cable only: bound to the point-to-point
+  # gadget address, never to any other interface (there is no other network
+  # in this initramfs, and nothing is routed).
+  [ "$RELEASE" = 1 ] || telnetd -l /bin/sh -p 23 -b 172.16.42.1
+  log "usb0 172.16.42.1 / fe80::1, telnet on 172.16.42.1:23 (USB link only)"
+fi
+
+# Serial console on the ACM port, restarted whenever it exits (development images only).
+[ "$RELEASE" = 1 ] || (
+  while :; do
+    if [ -e /dev/ttyGS0 ]; then
+      setsid sh -c 'exec sh </dev/ttyGS0 >/dev/ttyGS0 2>&1'
+    fi
+    sleep 1
+  done
+) &
+
+log "ready"
+
+# --- Optional: boot the real root filesystem -------------------------------
+# ovaltine.root=<device> (e.g. /dev/disk/by-partlabel/userdata or a path
+# under /dev/mapper) mounts it and switch_roots to its systemd. Anything
+# wrong leaves us here, in the initramfs, with the gadget and dead-man up.
+ROOT=$(sed -n 's/.*ovaltine\.root=\([^ ]*\).*/\1/p' /proc/cmdline)
+if [ -n "$ROOT" ]; then
+  case "$ROOT" in PARTLABEL=*) ROOT=/dev/disk/by-partlabel/${ROOT#PARTLABEL=} ;; esac
+  log "root: waiting for $ROOT"
+  mdev -s 2>/dev/null
+  for _ in $(seq 30); do
+    [ -b "$ROOT" ] && break
+    # devtmpfs has no by-partlabel links; resolve PARTNAME from sysfs
+    case "$ROOT" in /dev/disk/by-partlabel/*)
+      want=${ROOT##*/}
+      for u in /sys/class/block/*/uevent; do
+        grep -qx "PARTNAME=$want" "$u" 2>/dev/null && { d=$(dirname "$u"); ROOT=/dev/$(basename "$d"); break; }
+      done ;;
+    esac
+    [ -b "$ROOT" ] && break
+    sleep 1
+  done
+  mkdir -p /newroot /top
+  # Volume Down held while booting: stay here (USB shell) for repairs.
+  if [ "$RELEASE" = 1 ] && keyheld 114; then
+    log "rescue shell is off on release images; booting (hold Volume Up to roll back instead)"
+  elif keyheld 114; then
+    text_mode
+    log "rescue: Volume Down held, staying in the initramfs (USB serial and telnet)"
+    touch /tmp/hold
+    ROOT=
+  fi
+  # btrfs root: subvolume @ is /, snapshots live in @snapshots (snapper).
+  # Count boot attempts; userspace resets the count once the phone shell is
+  # up (phone-boot-ok). Three failed boots in a row, or Volume Up held,
+  # roll @ back to the last snapshot that booted (/var/lib/phone-boot/good).
+  if [ -n "$ROOT" ] && [ -b "$ROOT" ] && mount -t btrfs -o subvolid=5 "$ROOT" /top 2>/dev/null; then
+    B=/top/@/var/lib/phone-boot
+    mkdir -p "$B"
+    # The Mac's deploy tool asks for fastboot by leaving this flag and
+    # rebooting any way it can: a reboot from the full system does not
+    # always keep the "bootloader" reason, this early one always does.
+    if [ -e "$B/fastboot-next" ]; then
+      rm -f "$B/fastboot-next"; sync; umount /top
+      log "fastboot requested (fastboot-next), rebooting to the bootloader"
+      to_fastboot
+    fi
+    attempts=$(cat "$B/attempts" 2>/dev/null); attempts=${attempts:-0}
+    # A kernel update that has not booted healthy twice in a row (phone-kernel-update, release images): put the
+    # saved kernel back on slot B and reboot into it. Modules: the update kept the old ones as <release>.old.
+    K=/top/@/var/lib/phone-kernel
+    if [ "$RELEASE" = 1 ] && [ -f "$K/pending" ] && [ "$attempts" -ge 2 ] && [ -f "$K/prev/boot.img" ] && [ -f "$K/prev/vendor_boot.img" ]; then
+      log "kernel update $(cut -d' ' -f1 "$K/pending") failed to boot twice: restoring the saved kernel"
+      rel=$(sed -n 's/^release=//p' "$K/prev/KERNEL")
+      M=/top/@/usr/lib/modules
+      if [ -n "$rel" ] && [ -d "$M/$rel.old" ]; then rm -rf "$M/$rel.bad"; mv "$M/$rel" "$M/$rel.bad"; mv "$M/$rel.old" "$M/$rel"; fi
+      ok=1
+      for p in boot vendor_boot; do
+        dev=
+        for u in /sys/class/block/*/uevent; do grep -qx "PARTNAME=${p}_b" "$u" 2>/dev/null && dev=/dev/$(basename "$(dirname "$u")"); done
+        [ -n "$dev" ] && dd if="$K/prev/$p.img" of="$dev" bs=1048576 2>/dev/null || ok=0
+      done
+      if [ $ok = 1 ]; then
+        rm -f "$K/pending"; echo "$(date +%Y%m%d-%H%M%S) reverted" > "$K/reverted"; echo 0 > "$B/attempts"; sync; umount /top
+        log "saved kernel restored, rebooting"; reboot -f
+      fi
+      log "restoring the saved kernel failed; continuing"
+    fi
+    good=$(cat "$B/good" 2>/dev/null)
+    want=
+    [ "$attempts" -ge 3 ] && want="after $attempts failed boots"
+    keyheld 115 && want="Volume Up held"
+    if [ -n "$want" ] && [ -n "$good" ] && [ -d "/top/@snapshots/$good/snapshot" ]; then
+      ts=$(date +%Y%m%d-%H%M%S)
+      log "rollback ($want): @ -> @broken-$ts, restoring snapshot $good"
+      if mv /top/@ "/top/@broken-$ts" && btrfs-snap "/top/@snapshots/$good/snapshot" /top @; then
+        mkdir -p /top/@/var/lib/phone-boot
+        echo 0 > /top/@/var/lib/phone-boot/attempts
+        echo "$ts $good $want" > /top/@/var/lib/phone-boot/rolled-back
+        log "rollback done; the broken root is kept as @broken-$ts"
+      else
+        log "rollback failed, booting what is there"
+        [ -d /top/@ ] || mv "/top/@broken-$ts" /top/@
+      fi
+    else
+      echo $((attempts + 1)) > "$B/attempts"
+    fi
+    sync; umount /top
+    ROOTOPTS="-t btrfs -o rw,noatime,compress=zstd:1,subvol=/@"
+  else
+    ROOTOPTS="-t ext4 -o rw"
+  fi
+  if [ -n "$ROOT" ] && [ -b "$ROOT" ] && mount $ROOTOPTS "$ROOT" /newroot && [ -x /newroot/sbin/init ] || [ -L /newroot/sbin/init ]; then
+    if [ -x /newroot/usr/lib/systemd/systemd ]; then
+      log "root: $ROOT mounted, switching to its systemd"
+      # Hand the watchdog over: magic-close ours (systemd re-arms it via
+      # RuntimeWatchdogSec), stop the dead-man and our console loops.
+      # SIGTERM to every process but PID 1: the dead-man and console loops,
+      # telnetd, udhcpd, and busybox watchdog (which magic-closes on it).
+      kill -TERM -1 2>/dev/null; sleep 0.3 2>/dev/null || sleep 1; kill -KILL -1 2>/dev/null
+      umount /sys/kernel/debug 2>/dev/null
+      mount --move /dev /newroot/dev 2>/dev/null
+      mount --move /proc /newroot/proc; mount --move /sys /newroot/sys
+      exec switch_root /newroot /usr/lib/systemd/systemd
+    fi
+    text_mode
+    log "root: no systemd on $ROOT, staying in the initramfs"
+    umount /newroot 2>/dev/null
+  else
+    text_mode
+    log "root: could not mount $ROOT, staying in the initramfs"
+  fi
+fi
+
+# Keep PID 1 alive; show a heartbeat on screen.
+while :; do
+  sleep 30
+  log "alive $(cut -d' ' -f1 /proc/uptime)s"
+done

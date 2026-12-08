@@ -1,0 +1,67 @@
+From: hygiene lane <draft>
+Subject: [PATCH] clk: qcom: gpucc-sm8450: leave the GMU-sequenced GX clocks to the GMU
+
+Replaces 0007 (which forced the gfx3d branch on in hardware: not needed, the mechanism below shows the
+GMU switches it). 2026-10-18 20:57: keep both hunks (E3a/E3b skipped, BOOTLIST-138.md).
+
+On SM8475 with DRM_MSM built in and the Adreno firmware in the initramfs,
+the GPU is bound and the GMU booted during device initcalls ("Loaded GMU
+firmware v4.0.7" at 6.3687 s), 5 ms before clk_disable_unused() runs
+(6.3742 s). The GMU has GX up at that moment, so gpu_cc_pll0 reads enabled
+(OPMODE RUN and OUTCTRL, which Linux never set: clk_lucid_ole_pll_configure()
+at probe leaves the PLL in STANDBY with OUTCTRL clear) and the sweep switches
+it off under the GMU. The next GMU power transition then times out (HFI
+PREPARE_SLUMBER), and the GPU hangs. With the clocks left alone, or after
+a reset where the sweep found them off, the GMU runs fine.
+
+Neither clock has a Linux consumer and neither may be switched by Linux
+while the GMU runs, so exclude them from the unused-clock sweep. The GMU
+collapses GX, and with it this PLL, when the GPU is idle, so the flag has
+no idle cost (check: clk_summary shows gpu_cc_pll0 disabled while
+3d00000.gpu runtime_status is suspended).
+
+The same exposure exists on gpucc-sm8550/sm8650 (both register gpu_cc_pll0,
+sm8650 also gx_gfx3d) whenever the GPU driver starts before late_initcall;
+upstream defconfig builds DRM_MSM as a module, which hides it.
+---
+--- a/drivers/clk/qcom/gpucc-sm8450.c
++++ b/drivers/clk/qcom/gpucc-sm8450.c
+@@ -63,6 +63,14 @@
+ 	.user_ctl_hi_val = 0x00000005,
+ };
+ 
++/*
++ * PLL0 feeds the GX (gfx3d) clock, which the GMU firmware switches and scales
++ * on its own; no Linux driver is a consumer. With the GPU driver built in,
++ * the GMU is already running when clk_disable_unused() runs, and switching
++ * the PLL off under it leaves the GMU unable to finish its next power
++ * transition (HFI PREPARE_SLUMBER timeout). The GMU turns the PLL off itself
++ * when it collapses GX, so leaving it alone costs nothing at idle.
++ */
+ static struct clk_alpha_pll gpu_cc_pll0 = {
+ 	.offset = 0x0,
+ 	.vco_table = lucid_evo_vco,
+@@ -75,6 +83,7 @@
+ 				.index = DT_BI_TCXO,
+ 			},
+ 			.num_parents = 1,
++			.flags = CLK_IGNORE_UNUSED,
+ 			.ops = &clk_alpha_pll_lucid_evo_ops,
+ 		},
+ 	},
+@@ -507,6 +516,7 @@
+ 	},
+ };
+ 
++/* GMU-sequenced like gpu_cc_pll0, see there. */
+ static struct clk_branch gpu_cc_gx_gfx3d_clk = {
+ 	.halt_reg = 0x90a8,
+ 	.halt_check = BRANCH_HALT,
+@@ -515,6 +525,7 @@
+ 		.enable_mask = BIT(0),
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "gpu_cc_gx_gfx3d_clk",
++			.flags = CLK_IGNORE_UNUSED,
+ 			.ops = &clk_branch2_ops,
+ 		},
+ 	},

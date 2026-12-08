@@ -1,0 +1,70 @@
+# Maintainer: OnePlus 10T Linux port (kernel lane, board task #22, 2026-11-03)
+#
+# Steam for the release image WITHOUT any Valve file in the package. The image carries only:
+#   steam          our first-run wrapper (/usr/bin/steam), a plain desktop entry and our own icon
+#   steam-devices  Valve's udev rules for controllers (MIT), from Valve's launcher tarball at build time
+# On first launch the wrapper tells the user that Steam is Valve software under the Steam Subscriber Agreement,
+# then downloads Valve's launcher tarball and Valve's native arm64 client from Valve's servers, checks both
+# against the sha256 pinned here, and starts the client, which then updates itself from Valve.
+# Valve's files are fetched by the user's phone from Valve; this package does not redistribute them.
+# Derived from omarchy-pkgs pkgbuilds/steam (MIT, kept in omarchy/ for reference), which packs the client.
+
+pkgbase=steam
+pkgname=(steam steam-devices)
+pkgver=1.0.0.87
+pkgrel=2
+_client=1788652215
+_client_zip=bins_linuxarm64_linuxarm64.zip.dc817d33f8308815bf4fde6a3cb61fd4529728c8
+_client_sha256=c2d7c0ecb8de7e209504cd657b785127cd1ac3d905668c296e87c360b2b54163
+_launcher_sha256=649375d2f9377f8009aaf3e2ff09978041eb9114897d9c5a3886f1d82e27ba1f
+pkgdesc="Steam first-run downloader: fetches Valve's arm64 Steam client from Valve on first launch"
+url='https://store.steampowered.com/'
+arch=('aarch64')
+license=('MIT')
+# Build time only: the launcher tarball is read for steam-devices' MIT udev rules; nothing else from it is packaged.
+source=(
+  "https://repo.steampowered.com/$pkgbase/archive/beta/${pkgbase}_$pkgver.tar.gz"
+  steam.sh
+  steam.desktop
+  steam-icon.png
+)
+sha256sums=("$_launcher_sha256"
+            SKIP
+            SKIP
+            SKIP)
+
+prepare() {
+  # pin the Valve download names and checksums into the wrapper
+  sed -e "s|@LAUNCHER_URL@|https://repo.steampowered.com/$pkgbase/archive/beta/${pkgbase}_$pkgver.tar.gz|" \
+      -e "s|@LAUNCHER_SHA256@|$_launcher_sha256|" \
+      -e "s|@CLIENT_URL@|https://client-update.steamstatic.com/$_client_zip|" \
+      -e "s|@CLIENT_SHA256@|$_client_sha256|" \
+      "$srcdir/steam.sh" > "$srcdir/steam.pinned"
+  grep -q '@[A-Z_]*@' "$srcdir/steam.pinned" && { echo "unpinned placeholder left in steam.sh"; return 1; } || true
+}
+
+package_steam() {
+  # What Valve's arm64 client links from the host (as omarchy's list), plus what the wrapper uses to fetch it.
+  depends=(
+    alsa-lib at-spi2-core bash cairo coreutils curl dbus fontconfig freetype2 gdk-pixbuf2 glib2 glibc gtk2
+    hicolor-icon-theme libarchive libcups libdrm libgcc libglvnd libibus libnm libpipewire libpulse libsm libstdc++
+    libva libvdpau libx11 libxcomposite libxdamage libxext libxfixes libxi libxinerama libxkbcommon libxrandr
+    libxrender libxtst lsof mesa nss openal pango sdl2-compat systemd-libs tar ttf-font vulkan-driver
+    vulkan-icd-loader xdg-user-dirs xz
+  )
+  optdepends=('xdg-desktop-portal-impl: file & folder picker' 'xorg-fonts-misc: for non-latin locales')
+  depends+=(steam-devices)
+  install -Dm755 "$srcdir/steam.pinned" "$pkgdir/usr/bin/steam"
+  install -Dm644 "$srcdir/steam.desktop" "$pkgdir/usr/share/applications/steam.desktop"
+  install -Dm644 "$srcdir/steam-icon.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/phone-steam.png"
+}
+
+package_steam-devices() {
+  pkgdesc="List of devices Steam and SteamVR will want read/write permissions on"
+  license=(MIT)
+  depends=(udev)
+  cd "$srcdir/$pkgbase-launcher/subprojects/steam-devices"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 60-steam-input.rules "$pkgdir/usr/lib/udev/rules.d/60-steam-input.rules"
+  install -Dm644 60-steam-vr.rules "$pkgdir/usr/lib/udev/rules.d/60-steam-vr.rules"
+}

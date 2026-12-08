@@ -1,0 +1,63 @@
+From: camfocus lane <noreply@localhost>
+Subject: [PATCH] media: qcom: camss: csid-680: let one RDI take a sensor metadata data type
+
+The IMX766 sends its phase detection data (4096x768, RAW10 packed) on
+virtual channel 0 with data type 0x30 next to the image (0x2b). No RDI takes
+that data type, so CSID drops it. Two module parameters, meta_dt and
+meta_port (default 1), make one RDI take a user defined data type instead of
+the one of its pad format. Read at each stream start, writable at run time.
+Rebased form of the camhw 0001 test patch (2026-10-18), without the
+packet counter dump.
+
+diff --git a/drivers/media/platform/qcom/camss/camss-csid-680.c b/drivers/media/platform/qcom/camss/camss-csid-680.c
+index a2199ce..ac0bf3c 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid-680.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-680.c
+@@ -14,6 +14,20 @@
+ #include "camss-csid.h"
+ #include "camss-csid-gen2.h"
+ 
++/*
++ * Sensors such as the Sony IMX766 send phase detection (PDAF) data on the
++ * image's virtual channel with a user defined data type (0x30 to 0x37). There
++ * is no media bus code for it, so an RDI can be told to take that data type
++ * instead of the one of its pad format. Read at every stream start, so it can
++ * be set at run time: echo 0x30 > /sys/module/qcom_camss/parameters/meta_dt
++ */
++static unsigned int meta_dt;
++module_param(meta_dt, uint, 0644);
++MODULE_PARM_DESC(meta_dt, "CSI-2 data type for RDI meta_port, 0x30-0x37 (0 = off, use the pad format)");
++static unsigned int meta_port = 1;
++module_param(meta_port, uint, 0644);
++MODULE_PARM_DESC(meta_port, "CSID source port (RDI) that takes meta_dt (default 1)");
++
+ #define CSID_TOP_IO_PATH_CFG0(csid)				(0x4 * (csid))
+ #define		CSID_TOP_IO_PATH_CFG0_INTERNAL_CSID		BIT(0)
+ #define		CSID_TOP_IO_PATH_CFG0_SFE_0			BIT(1)
+@@ -292,12 +306,17 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8
+ 								   csid->res->formats->nformats,
+ 								   input_format->code);
+ 	u8 lane_cnt = csid->phy.lane_cnt;
++	unsigned int mdt = READ_ONCE(meta_dt);
++	u32 dt = format->data_type;
+ 	u8 dt_id;
+ 	u32 val;
+ 
+ 	if (!lane_cnt)
+ 		lane_cnt = 4;
+ 
++	if (port == READ_ONCE(meta_port) && mdt >= 0x30 && mdt <= 0x37)
++		dt = mdt;
++
+ 	val = 0;
+ 	writel(val, csid->base + CSID_RDI_FRM_DROP_PERIOD(port));
+ 
+@@ -317,7 +336,7 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8
+ 
+ 	/* note: for non-RDI path, this should be format->decode_format */
+ 	val |= DECODE_FORMAT_PAYLOAD_ONLY << RDI_CFG0_DECODE_FORMAT;
+-	val |= format->data_type << RDI_CFG0_DATA_TYPE;
++	val |= dt << RDI_CFG0_DATA_TYPE;
+ 	val |= vc << RDI_CFG0_VIRTUAL_CHANNEL;
+ 	val |= dt_id << RDI_CFG0_DT_ID;
+ 	writel(val, csid->base + CSID_RDI_CFG0(port));

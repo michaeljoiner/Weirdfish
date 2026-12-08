@@ -1,0 +1,33 @@
+# 81voltd: the AP side of VoLTE on Qualcomm modems. The modem runs the IMS stack itself and asks the AP, over the
+# IMS Data QMI service (770) on QRTR, to bring up the "ims" data connection; 81voltd answers that and creates the
+# bearer through ModemManager. Upstream: https://gitlab.postmarketos.org/modem/81voltd (GPL-2.0-or-later), v1.2.0
+# plus two logging fixes, pinned to the commit below.
+# The unit is installed but not enabled: phone-cellular starts it once a SIM is ready (board #223).
+# Build: tools/pkgbuild/build-pkg voltd (the folder is "voltd" because build-pkg makes a shell variable from it).
+# qrtr is a local package; the "localdeps" file tells the container build to install it from rootfs/pkgs first.
+# Or on the phone:
+#   makepkg -f && sudo pacman -U 81voltd-*.pkg.tar.*
+pkgname=81voltd
+pkgver=1.2.0.r2.ga7794dd
+pkgrel=1
+pkgdesc="IMS Data service on QMI/QRTR (VoLTE helper for Qualcomm modems)"
+arch=(aarch64)
+license=(GPL-2.0-or-later)
+url=https://gitlab.postmarketos.org/modem/81voltd
+depends=(glib2 libqmi libmm-glib modemmanager qrtr)
+makedepends=(meson git)
+source=("81voltd::git+https://gitlab.postmarketos.org/modem/81voltd.git#commit=a7794dd6c8ac216a97dc5a931edab2dfc46eca2a"
+        phone.conf)
+sha256sums=(SKIP SKIP)
+
+build() {
+    arch-meson 81voltd build
+    meson compile -C build
+}
+
+package() {
+    DESTDIR="$pkgdir" meson install --no-rebuild -C build
+    rm -rf "$pkgdir/etc/init.d"                      # OpenRC script, not used here
+    rmdir "$pkgdir/etc" 2>/dev/null || true
+    install -Dm644 phone.conf "$pkgdir/usr/lib/systemd/system/81voltd.service.d/phone.conf"
+}

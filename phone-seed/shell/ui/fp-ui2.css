@@ -1,0 +1,85 @@
+/* fp-ui2.css: v3 visuals for the under-display fingerprint sensor (board #52: A moved toward the Pixel UDFPS, Android 17).
+   Loaded by fp-ui.js. Keep-out (fp-ui.js FP_KEEPOUT, r 120 around the sensor): every layer is the 240 px box around the
+   sensor centre and no layer scales past 1, so nothing draws outside the circle. Only the print moves sideways (the
+   miss shake, at most 6 px, and the AOD walk, at most 4 px): the print reaches r 95, so it stays inside r 106.
+   The unlock ripple (.fp3-rip) is the one exception, played after a match on the lock screen only.
+   Rules: transform and opacity only while animating; the frosted backdrop is static (shown only at rest, dropped at once
+   on a touch); nothing here touches the white capture disc (the host draws it, fp-ui blackout).
+   State classes on .fp2: held, cap-wait, dwell, enroll, aod, dim, rm, blur, unlock; one-shots: stage, ok, fail. */
+
+.fp2 {
+  --s: calc(1px * var(--fp2-k, 1));       /* one panel px */
+  --g: 1;                                  /* gain: lower in the dark */
+  position: fixed; z-index: 99995;          /* above the blackout (99990) */
+  width: 0; height: 0; pointer-events: none; contain: layout style;
+}
+.fp2.dim { --g: .55; }
+/* The burn-in shift (fp-ui2.js placeShift, every 40 s in the always-on view) jumps: no glide. The 6 s linear glide made
+   WebKit re-composite the lock surface at the always-on view's 30 Hz for 6 s every 40 s (Agent 30's GPU trace: 862 GPU
+   jobs in ~4 s, 2026-11-08 01:17), and the move back after a wake glided for 6 s on the lit lock too. Burn-in needs the
+   new position, not the motion (the always-on view's own shift, lock.js renderAod, jumps once a minute). */
+.fp2-shift { position: absolute; left: 0; top: 0; width: 0; height: 0; transition: none; will-change: transform; }
+.fp2-shake { position: absolute; left: 0; top: 0; width: 0; height: 0; will-change: transform; }
+.fp3-l { position: absolute; display: block; left: calc(-120 * var(--s)); top: calc(-120 * var(--s)); width: calc(240 * var(--s)); height: calc(240 * var(--s));
+  opacity: 0; user-select: none; -webkit-user-drag: none; will-change: transform, opacity; backface-visibility: hidden; transition: opacity .25s ease; }
+.fp3-segw .fp3-seg { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; transition: opacity .18s ease; }
+
+/* ---- at rest: the button and the print ---- */
+.fp3 .fp3-disc { opacity: var(--g); }
+.fp3 .fp3-glyph { opacity: calc(.96 * var(--g)); }
+.fp3-frost { left: calc(-114 * var(--s)); top: calc(-114 * var(--s)); width: calc(228 * var(--s)); height: calc(228 * var(--s)); border-radius: 50%; }
+.fp3.blur .fp3-frost { opacity: 1; -webkit-backdrop-filter: blur(10px) saturate(1.25); backdrop-filter: blur(10px) saturate(1.25); }
+
+/* ---- finger down: the print, button and frost off at once (no transition). From the touch until the frame is taken
+   (cap-wait) every other layer is off too: no light beside the white disc while the sensor exposes. ---- */
+.fp3.held .fp3-disc, .fp3.held .fp3-frost, .fp3.held .fp3-glyph, .fp3.held .fp3-err, .fp3.held .fp3-check { opacity: 0 !important; transition: none !important; animation: none !important; }
+.fp3.held .fp3-frost { -webkit-backdrop-filter: none; backdrop-filter: none; }
+.fp3.cap-wait .fp3-l, .fp3.cap-wait .fp3-seg { opacity: 0 !important; transition: none !important; animation: none !important; }
+/* the frame is taken: the dwell ripple grows around the finger and breathes while it rests */
+.fp3.held.dwell .fp3-dwell { animation: fp3-dwell-in .42s cubic-bezier(.2, .8, .3, 1) both, fp3-dwell-hold 1.6s .42s ease-in-out infinite; }
+@keyframes fp3-dwell-in { 0% { transform: scale(.84); opacity: 0; } 100% { transform: scale(1); opacity: var(--g); } }
+@keyframes fp3-dwell-hold { 0%, 100% { opacity: var(--g); } 50% { opacity: calc(.72 * var(--g)); } }
+
+/* ---- enrol: dim track and 48 segments; a passed stage blooms the ripple out ---- */
+.fp3.enroll .fp3-track { opacity: var(--g); }
+.fp3.enroll .fp3-segw { opacity: 1; }
+.fp3.enroll .fp3-segw.on .fp3-seg { opacity: var(--g); }
+.fp3.stage .fp3-dwell { animation: fp3-out .5s cubic-bezier(.3, .7, .4, 1) both; }
+@keyframes fp3-out { 0% { opacity: var(--g); } 100% { opacity: 0; } }
+
+/* ---- a match: the ripple fades out; the print goes, and the check pops (not on the lock screen: the ripple) ---- */
+.fp3.ok .fp3-dwell { animation: fp3-out .5s cubic-bezier(.3, .7, .4, 1) both; }
+.fp3.ok .fp3-glyph { animation: fp3-glyph-out .28s ease-in both; }
+.fp3.ok:not(.unlock) .fp3-check { animation: fp3-pop 1.4s cubic-bezier(.25, .9, .3, 1) both; }
+.fp3.ok.unlock .fp3-disc, .fp3.ok.unlock .fp3-frost { opacity: 0; }
+@keyframes fp3-glyph-out { 0% { transform: scale(1); opacity: calc(.96 * var(--g)); } 100% { transform: scale(.7); opacity: 0; } }
+@keyframes fp3-pop { 0% { transform: scale(.5); opacity: 0; } 20% { transform: scale(1.06); opacity: var(--g); } 32% { transform: scale(1); } 82% { opacity: var(--g); } 100% { opacity: 0; } }
+.fp3-rip { position: fixed; z-index: 99994; width: 0; height: 0; pointer-events: none; --s: calc(1px * var(--fp2-k, 1)); }
+.fp3-rip img { position: absolute; left: calc(-500 * var(--s)); top: calc(-500 * var(--s)); width: calc(1000 * var(--s)); height: calc(1000 * var(--s)); opacity: 0; will-change: transform, opacity; }
+.fp3-rip.go img { animation: fp3-rip 1.1s cubic-bezier(.25, .6, .3, 1) both; }
+@keyframes fp3-rip { 0% { transform: scale(.24); opacity: 0; } 8% { opacity: 1; } 70% { opacity: .9; } 100% { transform: scale(3.6); opacity: 0; } }
+
+/* ---- a miss: the ripple retracts into the sensor, the print flashes red with a short shake ---- */
+.fp3.fail .fp3-dwell { animation: fp3-retract .34s cubic-bezier(.4, 0, .6, 1) both; }
+.fp3.fail .fp3-glyph { opacity: 0; transition: none; }
+.fp3.fail .fp3-err { animation: fp3-err 1.1s ease both; }
+.fp3.fail .fp2-shake { animation: fp3-shake .48s .12s cubic-bezier(.36, .07, .19, .97) both; }
+@keyframes fp3-retract { 0% { transform: scale(1); opacity: var(--g); } 100% { transform: scale(.84); opacity: 0; } }
+@keyframes fp3-err { 0% { opacity: 0; } 10% { opacity: var(--g); } 75% { opacity: var(--g); } 100% { opacity: 0; } }
+@keyframes fp3-shake { 0%, 100% { transform: translateX(0); } 18% { transform: translateX(calc(-6 * var(--s))); } 36% { transform: translateX(calc(5 * var(--s))); }
+  54% { transform: translateX(calc(-3 * var(--s))); } 72% { transform: translateX(calc(1.5 * var(--s))); } }
+
+/* ---- always-on view: the thin print only, dim; fp-ui2.js walks .fp2-shift a few px every 40 s ---- */
+.fp3.aod .fp3-l, .fp3.aod .fp3-seg { opacity: 0 !important; animation: none !important; }
+.fp3.aod .fp3-frost { -webkit-backdrop-filter: none; backdrop-filter: none; }
+.fp3.aod .fp3-aod { opacity: .4 !important; }
+
+/* ---- reduced motion: crossfades only ---- */
+.fp3.rm .fp3-l, .fp3.rm .fp2-shake, .fp3.rm .fp2-shift { animation-name: none !important; transform: none; transition-property: opacity; }
+.fp3.rm.held.dwell .fp3-dwell { opacity: var(--g); }
+.fp3.rm.ok:not(.unlock) .fp3-check, .fp3.rm.fail .fp3-err { opacity: var(--g); }
+.fp3-rip.rm img, .rm ~ .fp3-rip img { animation: none; }
+
+/* ---- shell wiring (fp-ui.js ring()) ---- */
+.fp-ring2 { position: fixed; z-index: 99980; border-radius: 50%; pointer-events: none; }     /* the hit target only: draws nothing */
+html:has(#lock-pin.in) .fp2.lock { opacity: 0; visibility: hidden; }                       /* passcode keyboard covers the sensor */

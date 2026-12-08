@@ -1,0 +1,7 @@
+[Unit]
+Description=Save the RTC offset after an NTP sync (issue #671)
+
+[Service]
+Type=oneshot
+StateDirectory=phone-rtc
+ExecStart=/usr/lib/ovaltine/ovaltine-rtc-offset save sync

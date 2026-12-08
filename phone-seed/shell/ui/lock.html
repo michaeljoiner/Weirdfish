@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en" class="boot-lock locker">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <script src="sr-boot.js"></script>   <!-- Screen reader (#200): first, so its touch hold comes before every page gesture; inert while off -->
+  <title>Lock</title>
+  <!-- Only this phone's own server for everything (docs/SECURITY.md R6, 2026-11-04): a notification's icon or any
+       string that ends up in a CSS url() cannot make the lock screen fetch from elsewhere. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <!-- The lock screen as its own page: phone-locker.py shows it on the Wayland session lock surface
+       (ext-session-lock-v1), so nothing else on the phone is drawn or gets input while it is up.
+       Same markup and styles as the home page's #lock and #aod (index.html, style.css); lock.js is the
+       lock part of app.js, with the PIN checked by the server through PAM (docs/SECURITY.md). -->
+  <link rel="stylesheet" href="/theme/fonts.css">
+  <link rel="stylesheet" id="theme-link" href="/theme/theme.css">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="glass.css">
+  <link rel="stylesheet" href="lock.css">
+  <link rel="stylesheet" href="mediacard.css">
+  <link rel="stylesheet" href="passcode.css">
+  <link rel="stylesheet" href="clocks.css">
+  <link rel="stylesheet" href="locklayouts.css">
+  <link rel="stylesheet" href="lockedit.css">
+  <link rel="preload" as="image" href="keys/glow.png">
+  <link rel="preload" as="image" href="keys/back.png">
+  <link rel="preload" as="image" href="keys/lock.png">
+  <!-- Mods (docs/MODS.md): the owner's enabled customizations for this page, one sheet, kept last by mods.js -->
+  <link rel="stylesheet" id="mods-link" href="/mods/lock.css">
+  <script src="mods.js" data-page="lock"></script>
+</head>
+<body>
+  <section id="lock" aria-hidden="true">
+    <header><div id="lock-status" class="sb-right" data-part="lock-status-icons"></div></header>
+    <div class="lock-mid">
+      <div id="lock-date" data-part="lock-date"></div>
+      <div id="lock-clock" data-part="lock-clock">--:--</div>
+      <div id="lock-weather"></div>
+      <div id="lock-widgets" class="lock-widgets" hidden></div>   <!-- the widget row (appearance lockWidgets, board #43) -->
+    </div>
+    <div id="lock-notifs" aria-live="polite"></div>
+    <div id="lock-media" class="mc-box lock-mc" hidden></div>
+    <div class="spacer"></div>
+    <div class="lock-foot">
+      <div id="lock-charge" class="lock-charge" hidden></div>
+      <div id="lock-unseen" class="mono" hidden><i></i><span></span></div>
+      <div id="lock-hint" class="lock-hint"></div>
+      <div id="lock-indicator" class="pill-zone" data-part="nav-pill"></div>
+    </div>
+    <!-- Corner shortcuts (issue #986, boards #42 and #43): touch and hold. Each corner is empty (nothing drawn) until the owner
+         picks a shortcut in the lock screen editor (touch and hold the lock, then tap the corner; appearance.lockCorners). -->
+    <button id="lock-qa-left" class="lock-qa empty" type="button" data-side="left" aria-label="No shortcut"><i></i></button>
+    <button id="lock-qa-right" class="lock-qa empty" type="button" data-side="right" aria-label="No shortcut"><i></i></button>
+    <div id="lock-fp" hidden aria-hidden="true"></div>
+  </section>
+  <!-- The passcode pane sits beside #lock, not in it (#169, 2026-11-21): inside, it moved with the lock's spring back while
+       it faded in, a full-screen layer fading and moving at once, which WebKit drew into a new offscreen texture each frame. -->
+  <div id="lock-pin" hidden></div>
+
+  <section id="aod" aria-hidden="true">
+    <div id="aod-in">
+      <div id="aod-date"></div>
+      <div id="aod-clock" data-part="aod-clock">--:--</div>
+      <div id="aod-batt"></div>
+      <div id="aod-icons"></div>
+      <div id="aod-run" hidden></div>
+    </div>
+  </section>
+
+  <div id="toast" hidden></div>
+  <script type="module" src="lock.js"></script>
+  <!-- The power menu (ui lane, #53): the power key held with the screen on; lock.js passes it the events. -->
+  <script type="module" src="powermenu.js"></script>
+</body>
+</html>

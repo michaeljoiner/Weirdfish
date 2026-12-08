@@ -1,0 +1,122 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# install-firmware  (--partitions [--slot a|b] | --from DIR)  [--root DIR] [--accept-other-build] [--check]
+#
+# Puts the proprietary Qualcomm/OnePlus firmware (the "oem" rows of manifest.tsv) into a firmware-free image.
+# The published image ships none of it; every phone gets its own copy from one of two places:
+#   --partitions  read it from THIS phone's own stock partitions, read-only (fw-helper.sh: modem, dsp, bluetooth
+#                 mounted ro; vendor and odm read out of super through a read-only device-mapper table). Runs as root
+#                 on the phone; ovaltine-firmware.service does this on the first boot. --slot defaults to the slot
+#                 the phone booted from.
+#   --from DIR    a tree in the port's layout (initramfs/firmware, rootfs/firmware, ...): what
+#                 tools/firmware/fetch-firmware writes on the Mac (from your phone over adb or ssh, a local folder or
+#                 a firmware repository).
+#   --root DIR    install into the root filesystem mounted at DIR instead of / (fetch-firmware --into-image).
+#   --check       verify only, install nothing.
+# Every file is checked against the manifest's sha256. An oem file that differs (another OxygenOS build) is refused
+# unless --accept-other-build. Only firmware partitions are ever read; persist, modemst, fsg, EFS and every other
+# partition are never opened, and no partition is ever written.
+# Writes ROOT/var/lib/ovaltine-firmware/installed (the report) when every file is in place.
+# Exit: 0 installed (or verified with --check), 1 files missing or differing, 2 usage, 3 source unreadable.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+M=$HERE/manifest.tsv
+MODE="" SLOT="" SRC="" ROOT=/ ACCEPT=0 CHECK=0
+usage() { sed -n '3,22p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+while [ $# -gt 0 ]; do
+  case $1 in
+    --partitions) MODE=partitions; shift ;;
+    --from) MODE=dir; SRC=${2:?}; shift 2 ;;
+    --slot) SLOT=${2:?}; shift 2 ;;
+    --root) ROOT=${2:?}; shift 2 ;;
+    --accept-other-build) ACCEPT=1; shift ;;
+    --check) CHECK=1; shift ;;
+    *) usage ;;
+  esac
+done
+[ -n "$MODE" ] || usage
+[ -f "$M" ] || { echo "install-firmware: no manifest at $M"; exit 2; }
+log() { echo "install-firmware: $*"; }
+sha() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+
+W=$(mktemp -d "${TMPDIR:-/tmp}/install-firmware.XXXXXX"); chmod 700 "$W"
+trap 'rm -rf "$W"' EXIT
+
+# 1. Gather the oem files into $W/own in the port's layout.
+if [ "$MODE" = partitions ]; then
+  [ "$(id -u)" = 0 ] || { log "--partitions needs root"; exit 2; }
+  if [ -z "$SLOT" ]; then
+    SLOT=$(sed -n 's/.*androidboot\.slot_suffix=_\([ab]\).*/\1/p' /proc/cmdline 2>/dev/null)
+    [ -n "$SLOT" ] || SLOT=$(sed -n 's/^androidboot\.slot_suffix = "_\([ab]\)"/\1/p' /proc/bootconfig 2>/dev/null)
+    SLOT=${SLOT:-a}
+  fi
+  case $SLOT in a|b) ;; *) log "slot must be a or b"; exit 2 ;; esac
+  awk -F'\t' '!/^#/ && $3=="oem" {print $4}' "$M" | sort -u > "$W/list"
+  mkdir -p "$W/x"
+  sh "$HERE/fw-helper.sh" "$SLOT" < "$W/list" | tar -x -C "$W/x" || { log "reading the stock partitions failed (slot $SLOT)"; exit 3; }
+  while IFS=$'\t' read -r path hash cls src; do
+    [ "$cls" = oem ] || continue
+    f=$W/x/${src%%:*}/${src#*:}
+    [ -f "$f" ] && mkdir -p "$W/own/$(dirname "$path")" && cp "$f" "$W/own/$path"
+  done < <(grep -v '^#' "$M")
+  OWN=$W/own; FROM="this phone's partitions (slot $SLOT)"
+else
+  [ -d "$SRC" ] || { log "no such folder: $SRC"; exit 3; }
+  OWN=$(cd "$SRC" && pwd); FROM=$OWN
+fi
+
+# 2. Verify every oem row.
+ok=0 miss=0 diff=0
+REP=$W/report
+echo "# install-firmware $(date '+%F %T %Z') from=$FROM accept-other-build=$ACCEPT" > "$REP"
+while IFS=$'\t' read -r path hash cls src; do
+  [ "$cls" = oem ] || continue
+  f=$OWN/$path
+  if [ ! -f "$f" ]; then miss=$((miss + 1)); echo "MISSING $path ($src)" >> "$REP"; continue; fi
+  if [ "$(sha "$f")" != "$hash" ]; then
+    diff=$((diff + 1)); echo "DIFFERS $path ($src)" >> "$REP"
+  fi
+  ok=$((ok + 1))
+done < <(grep -v '^#' "$M")
+log "$ok oem files found, $miss missing, $diff differing from the manifest" | tee -a "$REP"
+if [ $miss != 0 ] || { [ $diff != 0 ] && [ $ACCEPT = 0 ]; }; then
+  grep -E '^(MISSING|DIFFERS)' "$REP" | head -20
+  log "not installing (see the list above; --accept-other-build keeps files from another OxygenOS build)"
+  exit 1
+fi
+[ $CHECK = 0 ] || { log "check only: nothing installed"; exit 0; }
+
+# 3. Install, by the port path of each file (the same places rootfs/build-rootfs.sh uses).
+R=${ROOT%/}
+n=0
+while IFS=$'\t' read -r path hash cls src; do
+  [ "$cls" = oem ] || continue
+  case $path in
+    initramfs/firmware/*) dst=/usr/lib/firmware/${path#initramfs/firmware/} ;;
+    rootfs/firmware/*) dst=/usr/lib/firmware/${path#rootfs/firmware/} ;;
+    rootfs/firmware-modem/*) dst=/usr/lib/firmware-modem/${path#rootfs/firmware-modem/} ;;
+    rootfs/qcom-share/*) dst=/usr/share/qcom/${path#rootfs/qcom-share/} ;;
+    rootfs/phone-stock/*) dst=/var/lib/phone-stock/${path#rootfs/phone-stock/} ;;
+    *) log "manifest path with no install place: $path"; exit 1 ;;
+  esac
+  case $dst in */sensors/registry/*) continue ;; esac   # per phone, made by ovaltine-sensor-registry
+  mkdir -p "$R$(dirname "$dst")"
+  install -m 0644 "$OWN/$path" "$R$dst"; n=$((n + 1))
+done < <(grep -v '^#' "$M")
+chmod -R a+rX "$R/var/lib/phone-stock" 2>/dev/null || true
+# The fingerprint TA (uff_jv, uff_spi from odm's vendor/firmware): root-only copies where fpjv-backend loads them
+# (/usr/local/lib/fpjv/ta, FINGERPRINT-BACKEND.md). Its hash rows are above, so a wrong build never gets here.
+FPTA=$R/var/lib/phone-stock/odm/vendor/firmware
+if ls "$FPTA"/uff_*.mdt >/dev/null 2>&1; then
+  install -d -m 0755 "$R/usr/local/lib/fpjv"; install -d -m 0700 "$R/usr/local/lib/fpjv/ta"
+  for f in "$FPTA"/uff_*; do install -m 0600 "$f" "$R/usr/local/lib/fpjv/ta/"; done
+  log "fingerprint TA in place ($(ls "$FPTA"/uff_* | wc -l) files)"
+fi
+if [ -d "$R/usr/share/qcom/sm8475/OnePlus/ovaltine" ]; then
+  printf "hexagonrpcd_fw_dir=/usr/share/qcom/sm8475/OnePlus/ovaltine\n" > "$R/etc/conf.d/hexagonrpcd-sdsp" 2>/dev/null || true
+fi
+mkdir -p "$R/var/lib/ovaltine-firmware"
+echo "installed $n files" >> "$REP"
+install -m 0644 "$REP" "$R/var/lib/ovaltine-firmware/installed"
+log "installed $n files under ${ROOT}; reboot so the DSPs, modem and GPU load them"
+echo "INSTALL_FIRMWARE_OK"

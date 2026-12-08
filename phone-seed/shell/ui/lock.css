@@ -1,0 +1,226 @@
+/* The locker page (lock.html). Shares style.css with the home page; this only adds what the locker needs. */
+html.locker, html.locker body { background: #000; overflow: hidden; }
+/* The wallpaper stays still and only the lock's clock, cards and footer move with the swipe up and the unlock (iOS 16
+   on): it is the page's own background, as style.css body draws it on the home screen, and #lock has none here. Before
+   (#21, 2026-11-01) #lock carried it and slid off a black page, so every unlock swipe showed black under the lock. */
+html.locker body { background: var(--wallpaper), var(--bg); background-size: cover; background-position: center; background-repeat: no-repeat; }
+html.locker #lock { z-index: 1; background: transparent; }
+/* The fly-off is transform only and #lock stays at opacity 1 (lock.js finishUnlock; Reduce motion fades with WAAPI). A
+   layer that fades while it moves, with composited children (the glass cards), is drawn by WebKit through an offscreen
+   surface sized to its on-screen part, so a new texture every frame; the passcode pane did exactly that inside #lock
+   and cost ~200 MB and 15-35 ms frames per swipe at 120 Hz (#169, 2026-11-21; lock.html, lock.js requestUnlock). */
+html.locker #lock.leaving { transition: transform 200ms cubic-bezier(0.32, 0.72, 0, 1); }
+.lock-hint { min-height: calc(18px * var(--u)); font-size: calc(13px * var(--t)); color: var(--on-wall-dim, var(--text-dim-2)); text-align: center; padding: 0 calc(24px * var(--u)); }
+/* Fingerprint (phase 2, docs/SECURITY.md): the sensor sits under the glass at 540,2182 on the 1080x2412 panel.
+   While it reads, the page draws a bright circle there (the optical sensor lights the finger with the panel). */
+#lock-fp { position: absolute; z-index: 3; border-radius: 50%; background: #fff; pointer-events: none; box-shadow: 0 0 0 calc(2px * var(--u)) rgba(255,255,255,.9); }
+#lock-fp.ring { background: transparent; border: calc(2px * var(--u)) solid var(--on-wall-dim, rgba(255,255,255,.55)); box-shadow: none; }
+/* Calls (lock.js lockCall, shell/calls.mjs): the full incoming call screen and the in-call card. */
+.lock-callscreen { position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column; align-items: center; justify-content: space-between;
+  padding: calc(110px * var(--u)) calc(24px * var(--u)) calc(90px * var(--u)); background: linear-gradient(#1c2a24, #0b0f0d 75%); color: #fff; }
+.lcs-top { text-align: center; width: 100%; }
+.lcs-prov { font-size: calc(15px * var(--t)); color: rgba(255,255,255,.7); }
+.lcs-name { font-size: calc(36px * var(--t)); font-weight: 500; margin-top: calc(12px * var(--u)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lcs-num { font-size: calc(17px * var(--t)); color: rgba(255,255,255,.75); margin-top: calc(6px * var(--u)); min-height: 1.2em; }
+.lcs-row { width: 100%; display: flex; justify-content: space-around; }
+.lcs-b { display: flex; flex-direction: column; align-items: center; gap: calc(10px * var(--u)); font-size: calc(15px * var(--t)); }
+.lcs-round { width: calc(76px * var(--u)); height: calc(76px * var(--u)); border-radius: 50%; border: 0; position: relative; }
+.lcs-round.answer { background: #30d158; }
+.lcs-round.decline { background: #ff453a; }
+/* a handset drawn with borders: upright for Answer, turned down for Decline */
+.lcs-round::after { content: ""; position: absolute; left: 50%; top: 50%; width: calc(30px * var(--u)); height: calc(12px * var(--u));
+  border: calc(5px * var(--u)) solid #fff; border-bottom: 0; border-radius: calc(16px * var(--u)) calc(16px * var(--u)) 0 0; transform: translate(-50%, -60%); }
+.lcs-round.decline::after { transform: translate(-50%, -30%) rotate(180deg); }
+.lock-call .lc-app { font-size: calc(13px * var(--t)); color: var(--text-dim); text-align: center; margin-bottom: calc(-8px * var(--u)); font-variant-numeric: tabular-nums; }
+.lock-call .la-btns { flex-wrap: wrap; }
+.lock-call .la-btn { font-size: calc(15px * var(--t)); height: calc(48px * var(--u)); }
+.lock-call .la-btn:disabled { opacity: .4; }
+.lock-call .la-btn.decline { background: var(--danger); color: #fff; border-color: transparent; }
+.lc-pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: calc(8px * var(--u)); }
+.lc-pad .la-btn { height: calc(46px * var(--u)); font-size: calc(20px * var(--t)); }
+
+/* Glass notification cards and text fitted to the wallpaper (lockglass.js, issue #849): lock.js writes per card the
+   tint (--ln-bg), text colours and the blur from the OS glass level, so every card reads at 4.5:1 or better whatever is
+   behind it. Glass level 0 (root data-lock-glass="off"): solid cards, no blur. The selectors carry #lock twice over
+   glass.css's (html[data-glass] :is(#page-main, #lock) :is(.ln, ...)) so these win; lock.css loads after it. */
+/* Cards folded into "+N more" (lock.js fitNotifs: they would reach the fingerprint keep-out or the footer). */
+html.locker #lock #lock-notifs .ln.ln-cut { display: none; }
+/* The list's room (lock.js fitNotifs sets max-height): when even whole-card folding can't make it fit, the last
+   28 px fade out instead of cutting through a card (owner 2026-11-07). The list may still shrink in the column (the
+   foot must never be pushed off), and clips rather than spilling (fp-ui.css says the same once it has loaded). */
+html.locker #lock #lock-notifs { min-height: 0; overflow: hidden; }
+/* the list scrolls in its room (lock.js fitNotifs, listMove): a fade at each edge with more beyond it */
+html.locker #lock #lock-notifs.ln-fade-b { -webkit-mask-image: linear-gradient(#000 calc(100% - 28px * var(--u)), transparent); mask-image: linear-gradient(#000 calc(100% - 28px * var(--u)), transparent); }
+html.locker #lock #lock-notifs.ln-fade-t { -webkit-mask-image: linear-gradient(transparent var(--ln-pad, 0px), #000 calc(var(--ln-pad, 0px) + 28px * var(--u))); mask-image: linear-gradient(transparent var(--ln-pad, 0px), #000 calc(var(--ln-pad, 0px) + 28px * var(--u))); }
+html.locker #lock #lock-notifs.ln-fade-t.ln-fade-b { -webkit-mask-image: linear-gradient(transparent var(--ln-pad, 0px), #000 calc(var(--ln-pad, 0px) + 28px * var(--u)), #000 calc(100% - 28px * var(--u)), transparent); mask-image: linear-gradient(transparent var(--ln-pad, 0px), #000 calc(var(--ln-pad, 0px) + 28px * var(--u)), #000 calc(100% - 28px * var(--u)), transparent); }
+html.locker #lock #lock-notifs.ln-fade { -webkit-mask-image: linear-gradient(#000 calc(100% - 28px * var(--u)), transparent);
+  mask-image: linear-gradient(#000 calc(100% - 28px * var(--u)), transparent); }
+/* "+N more" (past the list's 50 cards): a small pill in the last card's fitted glass, so it reads over any wallpaper
+   like the cards do (issue #1042; lock.js fitListCards copies the vars). */
+html.locker #lock #lock-notifs .ln-more { width: max-content; margin: calc(6px * var(--u)) auto 0; padding: calc(5px * var(--u)) calc(14px * var(--u));
+  border-radius: 999px; background: var(--ln-bg, rgba(18,18,18,0.6)); color: var(--ln-fg2, var(--ln-fg, #fff)); font-weight: 600;
+  -webkit-backdrop-filter: blur(var(--ln-blur, 18px)); backdrop-filter: blur(var(--ln-blur, 18px)); }
+html.locker #lock :is(#lock-notifs .ln, .lock-alarm, .lock-act, #lock-media.lock-media) { background: var(--ln-bg, rgba(18,18,18,0.6)); color: var(--ln-fg, #fff);
+  border: 1px solid rgba(255,255,255,0.18); border-radius: calc(22px * var(--u)); box-shadow: 0 calc(6px * var(--u)) calc(24px * var(--u)) rgba(0,0,0,0.12);
+  -webkit-backdrop-filter: blur(var(--ln-blur, 18px)) saturate(var(--ln-sat, 1.4)); backdrop-filter: blur(var(--ln-blur, 18px)) saturate(var(--ln-sat, 1.4));
+  text-shadow: none; }
+html.locker #lock :is(#lock-notifs .ln, .lock-alarm, .lock-act, #lock-media.lock-media).ln-dark { border-color: rgba(255,255,255,0.10); }
+html.locker[data-lock-glass="off"] #lock :is(#lock-notifs .ln, .lock-alarm, .lock-act, #lock-media.lock-media) { -webkit-backdrop-filter: none; backdrop-filter: none; }
+html.locker #lock :is(#lock-notifs .ln-title, #lm-title, .lock-alarm .la-title) { color: var(--ln-fg, #fff); }
+html.locker #lock :is(#lock-notifs .ln-body, #lock-notifs .ln-top, #lm-artist) { color: var(--ln-fg2, rgba(255,255,255,0.88)); }
+html.locker #lock #lock-notifs .ln-icon { border-radius: calc(9px * var(--u)); background: rgba(127,127,127,0.28); color: var(--ln-fg, #fff); }
+html.locker #lock #lock-notifs .ln.ln-shadow .ln-text { text-shadow: 0 0 calc(8px * var(--u)) rgba(0,0,0,0.5); }
+/* Text on the wallpaper (lockglass.js solveLock, issue #849 round 4, the owner 2026-11-05: "No solid backgrounds.
+   Handle contrast like Android/iOS do"): no plate, scrim or card behind the clock, date, weather, status bar, charge
+   line or hint. lock.js writes per line --fit-fg (white, ink, or a tint of the wallpaper), --fit-shadow (a soft
+   text-shadow that follows the letters, its strength fitted) and --fit-drop (the same as a filter, for the status
+   icons, the outline style and the analog hands). Where that is not enough, #lock-veil below. */
+html.locker #lock #lock-clock { color: var(--fit-fg, var(--on-wall, #fff)); text-shadow: var(--fit-shadow, none); }
+html.locker #lock #lock-clock.clk-outline { -webkit-text-stroke-color: var(--fit-fg, #fff); text-shadow: none; filter: var(--fit-drop, none); }
+html.locker #lock :is(#lock-date, #lock-weather, #lock-charge, #lock-hint) { color: var(--fit-fg, var(--on-wall-dim, #fff)); text-shadow: var(--fit-shadow, none); }
+/* Clock, date and weather sit in boxes the size of their glyphs, so the fit sees exactly what is under the text. */
+/* #185 text size: date, weather and the media card grow at most 15% (as the control center's tiles, overlay.css), so
+   they stay one line under the fixed clock */
+html.locker #lock :is(#lock-date, #lock-weather, #lm-title, #lm-artist) { --t: min(var(--text-scale, 1), 1.15); }
+html.locker #lock :is(#lock-clock, #lock-date, #lock-weather) { width: fit-content; max-width: 100%; margin-left: auto; margin-right: auto; }
+html.locker #lock #lock-status { color: var(--fit-fg, var(--on-wall, #fff)); width: fit-content; margin-left: auto; text-shadow: none; filter: var(--fit-drop, none);
+  max-width: calc(50% - 22px * var(--u)); overflow: hidden; }   /* clear of the camera hole, top centre (ui, 2026-11-08) */
+html.locker #lock :is(#lock-charge, #lock-hint) { width: fit-content; margin-left: auto; margin-right: auto; }
+html.locker #lock :is(#lock-charge) .ico { filter: var(--fit-drop, none); }
+/* The analog clock: no dial face on the lock (it was a light disc behind the hands); the ticks and hands carry the
+   shadow. */
+html.locker #lock #lock-clock.clk-analog { text-shadow: none; }
+html.locker #lock #lock-clock.clk-analog .dial { background: none; box-shadow: none; filter: var(--fit-drop, none); }
+/* The veil (lockglass.js veil): the wallpaper blurred and dimmed, full width, from the screen edge past the text and
+   fading out, like iOS's top vignette; only on wallpapers where colour and shadow cannot reach the targets (busy
+   patterns, bright highlights). A still canvas between the wallpaper and the lock, so it costs one layer, no blur per
+   frame. It goes with the lock when the keypad or the unlock takes over. */
+#lock-veil { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; z-index: 0; pointer-events: none; transition: opacity 200ms ease; }
+#lock-veil[hidden] { display: none; }
+html.locker:has(#lock.leaving) #lock-veil { opacity: 0; }
+/* Corner shortcuts (issue #986, boards #59, #42 and #43): bottom left and bottom right, level with the fingerprint sensor
+   (540,2182 on the 1080x2412 panel) and well clear of its keep-out (x 420..660). Glass circles like the cards; touch
+   and hold to use them (lock.js qaHold), so a pocket or a stray tap does nothing. A corner draws nothing until the
+   owner picks a shortcut there in the lock screen editor (lockedit.js; .empty: nothing drawn, the touch is the lock's). The lit
+   flashlight turns white with a dark glyph (iOS). */
+html.locker.in-setup #lock .lock-qa { display: none; }     /* #31: none until the first-run setup is done (lock.js setupGate) */
+html.locker #lock .lock-qa { position: absolute; z-index: 1; width: calc(50px * var(--u)); height: calc(50px * var(--u)); padding: 0; border-radius: 50%;
+  top: calc(100vw * 2182 / 1080 - 25px * var(--u)); border: 1px solid rgba(255,255,255,0.18); color: #fff;
+  background: rgba(20,20,20,0.26); -webkit-backdrop-filter: blur(18px) saturate(1.4); backdrop-filter: blur(18px) saturate(1.4);
+  display: flex; align-items: center; justify-content: center; touch-action: none; -webkit-tap-highlight-color: transparent;
+  transition: transform 380ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 160ms ease, border-color 160ms ease, opacity 160ms ease; }
+html.locker #lock .lock-qa[hidden] { display: none; }
+html.locker #lock .lock-qa[data-side="left"] { left: calc(100vw * 160 / 1080 - 25px * var(--u)); }
+html.locker #lock .lock-qa[data-side="right"] { right: calc(100vw * 160 / 1080 - 25px * var(--u)); }
+html.locker #lock .lock-qa i { width: 46%; height: 46%; background: currentColor; -webkit-mask: var(--g) center / contain no-repeat; mask: var(--g) center / contain no-repeat; }
+html.locker #lock .lock-qa[data-action="flashlight"] i { --g: url(keys/torch.png); }
+html.locker #lock .lock-qa[data-action="flashlight"].on i { --g: url(keys/torch-on.png); }
+html.locker #lock .lock-qa[data-action="camera"] i { --g: url(keys/camera.png); }
+html.locker #lock .lock-qa[data-action="voice"] i { --g: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='9' y='2.5' width='6' height='12' rx='3'/><path d='M5 11a7 7 0 0 0 14 0M12 18v3.5'/></svg>"); }
+html.locker #lock .lock-qa.holding { transform: scale(1.14); background-color: rgba(20,20,20,0.40); }
+html.locker #lock .lock-qa.fired { transform: scale(1.2); transition-duration: 120ms; }
+html.locker #lock .lock-qa[data-action="flashlight"].on { background: rgba(255,255,255,0.92); color: #111; border-color: transparent; }
+html.locker[data-lock-glass="off"] #lock .lock-qa { -webkit-backdrop-filter: none; backdrop-filter: none; background: rgba(28,28,28,0.72); }
+html.locker[data-lock-glass="off"] #lock .lock-qa[data-action="flashlight"].on { background: #fff; }
+html.locker #lock .lock-qa.empty, html.locker[data-lock-glass="off"] #lock .lock-qa.empty { background: transparent; border-color: transparent; -webkit-backdrop-filter: none; backdrop-filter: none; }
+html.locker #lock .lock-qa.empty i { display: none; }
+html.locker #lock.pin-open .lock-qa, html.locker #lock.leaving .lock-qa { opacity: 0; pointer-events: none; }
+/* Bold text (Settings > Appearance, ui lane #55): the lock's lines, cards and keypad take it from style.css; the big clock
+   and the always-on clock keep their own weight, as iOS leaves its lock clock alone. The outline style and the always-on
+   stroke styles draw with a stroke of their own (clocks.css) and are left out of this. */
+html.locker[data-bold="1"] :is(#lock-clock, #aod-clock):not(.clk-outline):not(.aod) { -webkit-text-stroke-width: 0; }
+/* Live activities (lock.js lockActivities, board #61): timers and Quick Share transfers in one glass card under a
+   ringing alarm and over the notifications; the glass and text colours come from the card rules above. */
+html.locker #lock .lock-act { margin: calc(12px * var(--u)) calc(16px * var(--u)) 0; padding: calc(4px * var(--u)) calc(14px * var(--u)); display: flex; flex-direction: column; }
+html.locker #lock .lact { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: calc(6px * var(--u)) calc(12px * var(--u)); padding: calc(10px * var(--u)) 0; }
+html.locker #lock .lact + .lact { border-top: 1px solid rgba(255,255,255,0.14); }
+html.locker #lock .lact-text { min-width: 0; }
+html.locker #lock .lact-title { font-weight: 600; font-size: calc(15px * var(--t)); color: var(--ln-fg, #fff); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+html.locker #lock .lact-sub { font-size: calc(13px * var(--t)); color: var(--ln-fg2, rgba(255,255,255,0.85)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+html.locker #lock .lact-time { font-size: calc(30px * var(--t)); font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; color: var(--ln-fg, #fff); }
+html.locker #lock .lact-time.paused { opacity: 0.6; }
+html.locker #lock .lact-btns { grid-column: 1 / -1; display: flex; gap: calc(10px * var(--u)); }
+html.locker #lock .lact-btns .la-btn { height: calc(44px * var(--u)); font-size: calc(15px * var(--t)); }
+html.locker #lock .lact-pct { font-variant-numeric: tabular-nums; color: var(--ln-fg2, rgba(255,255,255,0.85)); font-size: calc(14px * var(--t)); }
+html.locker #lock .lact-bar { grid-column: 1 / -1; height: 4px; border-radius: 2px; background: rgba(127,127,127,0.35); overflow: hidden; }
+html.locker #lock .lact-bar i { display: block; height: 100%; background: var(--ln-fg, #fff); transform-origin: 0 50%; }
+/* Locked camera (lock.js lockCamOpen, board #64): a full-screen viewfinder over the lock, above the quick actions and
+   under the power menu (z 200). Black around a 3:4 picture; controls in white on dark glass, as the Camera app. */
+.lcv { position: fixed; inset: 0; z-index: 60; background: #000; color: #fff; opacity: 0; transition: opacity 180ms ease; touch-action: none; }
+.lcv.in { opacity: 1; }
+.lcv.flash::after { content: ""; position: absolute; inset: 0; background: #fff; opacity: .55; pointer-events: none; }
+.lcv-img { position: absolute; left: 0; right: 0; top: calc(64px * var(--u)); width: 100%; aspect-ratio: 3 / 4; object-fit: cover; background: #111; }
+.lcv-focus { position: absolute; width: calc(64px * var(--u)); height: calc(64px * var(--u)); margin: calc(-32px * var(--u)) 0 0 calc(-32px * var(--u)); border: 2px solid #ffd60a; border-radius: 6px; pointer-events: none; }
+.lcv-top { position: absolute; left: 0; right: 0; top: 0; height: calc(64px * var(--u)); display: flex; align-items: center; justify-content: space-between; padding: 0 calc(12px * var(--u)); }
+.lcv-close { min-height: 44px; padding: 0 calc(16px * var(--u)); border-radius: var(--radius-pill); background: rgba(255,255,255,0.14); color: #fff; font: inherit; font-size: calc(15px * var(--t)); font-weight: 600; }
+.lcv-rec { padding: 4px 10px; border-radius: 6px; background: #ff3b30; color: #fff; font-variant-numeric: tabular-nums; font-weight: 600; font-size: calc(15px * var(--t)); }
+.lcv-modes { position: absolute; left: 0; right: 0; bottom: calc(150px * var(--u)); display: flex; justify-content: center; gap: calc(8px * var(--u)); }
+.lcv-modes button { min-height: 44px; padding: 0 calc(16px * var(--u)); border-radius: var(--radius-pill); background: transparent; color: rgba(255,255,255,0.75); font: inherit; font-size: calc(14px * var(--t)); font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+.lcv-modes button.on { color: #ffd60a; background: rgba(255,255,255,0.10); }
+.lcv-bar { position: absolute; left: 0; right: 0; bottom: calc(36px * var(--u)); height: calc(96px * var(--u)); display: flex; align-items: center; justify-content: space-between; padding: 0 calc(32px * var(--u)); }
+.lcv-thumb { width: calc(54px * var(--u)); height: calc(54px * var(--u)); border-radius: calc(10px * var(--u)); background: rgba(255,255,255,0.12) center / cover no-repeat; border: 2px solid rgba(255,255,255,0.85); }
+.lcv-thumb:disabled { border-color: rgba(255,255,255,0.25); }
+.lcv-shutter { width: calc(78px * var(--u)); height: calc(78px * var(--u)); border-radius: 50%; border: calc(5px * var(--u)) solid #fff; background: transparent; position: relative; }
+.lcv-shutter::after { content: ""; position: absolute; inset: calc(4px * var(--u)); border-radius: 50%; background: #fff; transition: inset 160ms ease, border-radius 160ms ease, background-color 160ms ease; }
+.lcv-shutter:active::after, .lcv-shutter.busy::after { inset: calc(8px * var(--u)); }
+.lcv-shutter.video::after { background: #ff3b30; }
+.lcv-shutter.rec::after { inset: calc(20px * var(--u)); border-radius: calc(6px * var(--u)); background: #ff3b30; }
+.lcv-flip { width: calc(54px * var(--u)); height: calc(54px * var(--u)); border-radius: 50%; background: rgba(255,255,255,0.14); display: grid; place-items: center; }
+.lcv-flip i { width: 55%; height: 55%; background: #fff; -webkit-mask: url(keys/flip.png) center / contain no-repeat; mask: url(keys/flip.png) center / contain no-repeat; }
+.lcv-gallery { position: absolute; inset: 0; background: #000; display: flex; flex-direction: column; z-index: 2; }
+.lcv-gview { flex: 1; min-height: 0; display: grid; place-items: center; padding-top: calc(48px * var(--u)); }
+.lcv-gview img, .lcv-gview video { max-width: 100%; max-height: 100%; object-fit: contain; }
+.lcv-gnav { display: flex; align-items: center; justify-content: space-between; padding: calc(8px * var(--u)) calc(16px * var(--u)); }
+.lcv-gnav button, .lcv-gfoot button { min-height: 44px; padding: 0 calc(16px * var(--u)); border-radius: var(--radius-pill); background: rgba(255,255,255,0.14); color: #fff; font: inherit; font-size: calc(15px * var(--t)); font-weight: 600; }
+.lcv-count { color: rgba(255,255,255,0.8); font-variant-numeric: tabular-nums; }
+.lcv-gfoot { display: flex; gap: calc(10px * var(--u)); padding: calc(8px * var(--u)) calc(16px * var(--u)) calc(36px * var(--u)); }
+.lcv-gfoot button { flex: 1; }
+.lcv-gfoot button.primary { background: #fff; color: #000; }
+/* Lock taps (lock.js lockTap, board #94): the weather and charging lines keep their look and get an invisible hit box
+   of 44 px, centred and never smaller than the line (the kit's ::before way; the harness counts it). */
+html.locker #lock :is(#lock-weather, #lock-charge)[role="button"] { position: relative; }
+html.locker #lock :is(#lock-weather, #lock-charge)[role="button"]::before { content: ""; position: absolute;
+  top: min(0px, calc(50% - 22px)); bottom: min(0px, calc(50% - 22px)); left: min(0px, calc(50% - 22px)); right: min(0px, calc(50% - 22px)); }
+
+/* The screen is dark (lock.js quiet): nothing may draw, so every CSS animation and transition is taken off (they start
+   again on wake). Removed, not paused: a paused animation still kept WebKit's animation timeline waking at 2 Hz (ui's
+   #1076 measurement on the home page, 2026-11-08). */
+html.locker.quiet *, html.locker.quiet *::before, html.locker.quiet *::after { animation: none !important; transition: none !important; }
+/* Stacks (#294, docs/NOTIFICATIONS.md): a collapsed stack is one card with "+N" and the edges of two cards behind it;
+   an open one has a line above its cards (app, count, Show less) that folds it back. */
+html.locker #lock #lock-notifs .ln.ln-stack { margin-bottom: calc(8px * var(--u));
+  box-shadow: 0 calc(5px * var(--u)) 0 calc(-2px * var(--u)) color-mix(in srgb, var(--ln-bg, rgba(18,18,18,0.6)) 78%, transparent),
+    0 calc(10px * var(--u)) 0 calc(-5px * var(--u)) color-mix(in srgb, var(--ln-bg, rgba(18,18,18,0.6)) 48%, transparent); }
+html.locker #lock #lock-notifs .ln-top:has(.ln-count) { justify-content: flex-start; }
+html.locker #lock #lock-notifs .ln-count { flex: none; margin-right: auto; padding: 0 calc(7px * var(--u)); border-radius: 999px; background: rgba(127,127,127,0.32);
+  color: var(--ln-fg, #fff); font-weight: 600; font-variant-numeric: tabular-nums; text-transform: none; letter-spacing: 0; }
+html.locker #lock #lock-notifs .ln-fold { flex: none; display: flex; align-items: center; justify-content: space-between; gap: calc(12px * var(--u)); min-height: calc(44px * var(--u));
+  margin-bottom: calc(-4px * var(--u)); padding: 0 calc(14px * var(--u)); border-radius: 999px; background: var(--ln-bg, rgba(18,18,18,0.6)); color: var(--ln-fg, #fff);
+  font-size: calc(13px * var(--t)); font-weight: 600; -webkit-backdrop-filter: blur(var(--ln-blur, 18px)); backdrop-filter: blur(var(--ln-blur, 18px)); }
+html.locker #lock #lock-notifs .ln-fold-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html.locker #lock #lock-notifs .ln-fold-x { flex: none; color: var(--ln-fg2, rgba(255,255,255,0.88)); font-weight: 500; }
+html.locker[data-lock-glass="off"] #lock #lock-notifs .ln-fold { -webkit-backdrop-filter: none; backdrop-filter: none; }
+/* Lock-screen Session Pill and AOD one-line run status (#39 P1 / Decision 3). */
+html.locker #lock .lock-run { margin: calc(10px * var(--u)) calc(16px * var(--u)) 0; padding: calc(10px * var(--u)) calc(14px * var(--u));
+  border-radius: calc(22px * var(--u)); background: rgba(16,16,18,0.92); color: #fff; border: 1px solid rgba(255,255,255,0.14);
+  box-shadow: 0 calc(6px * var(--u)) calc(20px * var(--u)) rgba(0,0,0,0.28); display: flex; align-items: center; gap: calc(10px * var(--u));
+  min-height: 44px; text-align: left; }
+html.locker #lock .lock-run.needs { border-color: rgba(245,163,59,0.52); }
+html.locker #lock .lr-dot { flex: none; width: calc(8px * var(--u)); height: calc(8px * var(--u)); border-radius: 50%; background: var(--accent, #d9a58c); }
+html.locker #lock .lock-run.needs .lr-dot { background: #f5a33b; }
+html.locker #lock .lock-run.paused .lr-dot { background: rgba(255,255,255,0.55); }
+html.locker #lock .lr-text { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: calc(1px * var(--u)); }
+html.locker #lock .lr-place { font-size: calc(12px * var(--t)); color: rgba(255,255,255,0.56); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+html.locker #lock .lr-place:empty { display: none; }
+html.locker #lock .lr-label { font-size: calc(14px * var(--t)); font-weight: 500; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+html.locker #lock .lr-more { flex: none; font-size: calc(12px * var(--t)); color: rgba(255,255,255,0.56); font-variant-numeric: tabular-nums; }
+#aod-run { margin-top: calc(10px * var(--u)); max-width: 82vw; font-size: calc(13px * var(--t)); color: rgba(255,255,255,0.62);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }
+#aod-run[hidden] { display: none; }
+/* Media cards (board #50, mediacard.css): under the notifications, the shade's full card on a glass of its cover's
+   tint. Text grows at most 15%, as the date and the notifications here. */
+html.locker #lock #lock-media { margin: calc(12px * var(--u)) calc(16px * var(--u)) 0; --t: min(var(--text-scale, 1), 1.15); }
+html.locker #lock #lock-media .mc { background: color-mix(in srgb, var(--mc-bg) 86%, transparent); box-shadow: 0 calc(6px * var(--u)) calc(24px * var(--u)) rgba(0,0,0,0.14);
+  -webkit-backdrop-filter: blur(var(--ln-blur, 18px)) saturate(1.3); backdrop-filter: blur(var(--ln-blur, 18px)) saturate(1.3); text-shadow: none; }
+html.locker[data-lock-glass="off"] #lock #lock-media .mc { background: var(--mc-bg); -webkit-backdrop-filter: none; backdrop-filter: none; }
+html.locker #lock #lock-media .mc.drag { transition: none; }

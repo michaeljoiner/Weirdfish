@@ -1,0 +1,27 @@
+#!/bin/sh
+# thumb-grab: save a switcher thumbnail of the active app window, the same file
+# phone-shell.py writes when a finger lands on the home pill (~/.local/share/phone/thumbs/ADDR.jpg).
+# Called by `hypr home` so apps left by a script or POST /api/navigate get a card picture too.
+# Does nothing on the home screen, with the screen off, or when the grab takes over 1.5 s.
+# -s is relative to the logical size (360 px wide): 1.5 gives 540 x 1206.
+if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+  run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+  HYPRLAND_INSTANCE_SIGNATURE=$(ls -t "$run/hypr" 2>/dev/null | head -1)
+  export XDG_RUNTIME_DIR="$run" HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}
+fi
+# Locked: the screen shows the lock surface, not the app, and the lock path's `hypr home` comes right before dpms off:
+# no picture of the lock screen for the switcher card, and no screencopy just before the panel goes dark (#145)
+[ -e "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-locked" ] && exit 0
+w=$(hyprctl -j activewindow 2>/dev/null) || exit 0
+addr=$(printf %s "$w" | sed -n 's/.*"address": *"\([^"]*\)".*/\1/p' | head -1)
+cls=$(printf %s "$w" | sed -n 's/.*"class": *"\([^"]*\)".*/\1/p' | head -1)
+case "$addr" in 0x*) ;; *) exit 0 ;; esac
+case "$cls" in ''|phone.shell) exit 0 ;; esac
+dir=$HOME/.local/share/phone/thumbs
+mkdir -p "$dir"
+# one journal line per capture (window, exit code, ms), so a GPU freeze can be lined up against screencopy (2026-11-08)
+t0=$(date +%s%N)
+timeout 1.5 grim -s 1.5 -t jpeg -q 80 "$dir/$addr.jpg.tmp" 2>/dev/null; rc=$?
+[ $rc -eq 0 ] && mv "$dir/$addr.jpg.tmp" "$dir/$addr.jpg" || rm -f "$dir/$addr.jpg.tmp"
+logger -t phone-thumb "thumb-grab $addr $cls exit $rc $(( ($(date +%s%N) - t0) / 1000000 )) ms" 2>/dev/null
+exit 0

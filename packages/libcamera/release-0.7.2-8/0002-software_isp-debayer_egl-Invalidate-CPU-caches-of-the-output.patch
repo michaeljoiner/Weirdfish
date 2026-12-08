@@ -1,0 +1,51 @@
+From 436e48a1affb298fef21c14b39c34208e7748c18 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Fri, 16 Oct 2026 04:37:12 -0700
+Subject: [PATCH] software_isp: debayer_egl: Invalidate CPU caches of the
+ output
+
+The GPU debayer renders into dma-heap buffers that applications map
+cached. DebayerCpu::process() brackets its writes with a DmaSyncer, the
+GPU path only calls glFinish(), so on SoCs where the GPU is not
+coherent with the CPU caches (arm64 with Adreno and freedreno), a CPU
+reader such as cam's FileSink can read stale cache lines, for example
+the zeroes the heap wrote at allocation, instead of the frame.
+
+Issue a DMA_BUF_IOCTL_SYNC read start/end on each output plane after
+glFinish(), which invalidates the CPU caches for the buffer.
+
+Draft for the OnePlus 10T port (Adreno 730), not sent upstream.
+---
+ src/libcamera/software_isp/debayer_egl.cpp | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 02651fe..a262523 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -661,6 +661,22 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	inDmaSyncer.reset();
+ 
+ 	egl_.syncOutput();
++
++	/*
++	 * The GPU wrote the output behind the CPU caches. dma-heap buffers are
++	 * mapped cached, so invalidate the CPU caches for the output before
++	 * handing it to the application, as DebayerCpu::process() does with
++	 * its DmaSyncer. Without this, CPU readers on non-coherent SoCs
++	 * (arm64 with Adreno) can read stale lines, such as the zeroes the
++	 * heap wrote at allocation.
++	 */
++	{
++		std::vector<DmaSyncer> outDmaSyncers;
++
++		for (const FrameBuffer::Plane &plane : output->planes())
++			outDmaSyncers.emplace_back(plane.fd, DmaSyncer::SyncType::Read);
++	}
++
+ 	bench_.finishFrame();
+ 
+ 	outputBufferReady.emit(output);
+-- 
+2.50.1 (Apple Git-155)
+

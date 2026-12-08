@@ -1,0 +1,129 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# phone-kernel-update: install a kernel package (tools/kernel-package on the Mac) on this phone, with a way back.
+# Owner only (root, through the owner's own sudo); refuses to run under phone-sudo (agents).
+#
+#   phone-kernel-update --check PKG.tar    verify the package and show what would change (writes nothing)
+#   phone-kernel-update PKG.tar            install: save the running kernel, write slot B, then reboot to use it
+#   phone-kernel-update --rollback         put the saved kernel back on slot B (and its modules)
+#   phone-kernel-update --status           running build, saved build, pending update
+#
+# Design (docs/KERNEL-UPDATE.md): updates go to slot B, the slot the phone boots. Slot A keeps the kernel flashed at
+# install time and is never written here: from a computer, `fastboot --set-active=a` boots it if slot B is broken.
+# Before writing, the running boot images and modules are saved to /var/lib/phone-kernel/prev and a snapper snapshot
+# is taken. /var/lib/phone-kernel/pending marks an update not yet proven; phone-boot-ok clears it after a healthy boot.
+# On release images the initramfs puts the saved kernel back by itself after two failed boots with an update
+# pending (kernel/drafts/release). A kernel that panics before the initramfs runs needs a computer (fastboot).
+set -euo pipefail
+S=/var/lib/phone-kernel
+PREV=$S/prev
+PL=/dev/disk/by-partlabel
+die() { echo "phone-kernel-update: $*" >&2; exit 1; }
+say() { echo "phone-kernel-update: $*"; }
+[ "$(id -u)" = 0 ] || die "run as root (sudo)"
+# Agents get root only through phone-sudo, which marks what it runs with PHONE_SUDO=1 and does not look inside
+# root-owned scripts: refuse here, since this writes boot partitions.
+[ "${PHONE_SUDO:-}" != 1 ] || die "not for agents (phone-sudo); the owner runs this with their own sudo"
+
+# The active slot: this ABL passes no androidboot.slot_suffix, so read the Qualcomm A/B bits in the GPT entry of
+# boot_a and boot_b (bit 50 = active, 54 = successful, 55 = unbootable; 48-49 priority, 51-53 retries).
+slot_attrs() { # $1 = partition name -> its attribute bit list, e.g. "GUID:48,49,50,51,52,53"
+	local d b
+	d=$(readlink -f "$PL/$1"); b=$(basename "$d")
+	sfdisk --part-attrs "/dev/$(basename "$(dirname "$(readlink -f "/sys/class/block/$b")")")" "$(cat "/sys/class/block/$b/partition")" 2>/dev/null
+}
+slot() {
+	local s
+	for s in a b; do
+		case ",$(slot_attrs "boot_$s" | sed 's/^GUID://')," in *,50,*) echo "_$s"; return;; esac
+	done
+	echo "?"
+}
+kv() { sed -n "s/^$1=//p" "$2" | head -1; }   # $1 = key, $2 = KERNEL file (not sourced: it holds free text)
+running_build() { uname -v | sed -n 's/^#\([0-9]*\) .*/\1/p'; }
+part_sha() { # $1 = partition, $2 = byte count: sha256 of its first $2 bytes
+	head -c "$2" "$PL/$1" | sha256sum | cut -d' ' -f1
+}
+write_part() { # $1 = image, $2 = partition; write, then read back and compare
+	local n want
+	n=$(stat -c %s "$1"); want=$(sha256sum "$1" | cut -d' ' -f1)
+	[ "$n" -le "$(blockdev --getsize64 "$PL/$2")" ] || die "$1 is larger than $2"
+	dd if="$1" of="$PL/$2" bs=1M conv=fsync status=none
+	[ "$(part_sha "$2" "$n")" = "$want" ] || die "read-back of $2 does not match $(basename "$1"); run --rollback"
+}
+
+unpack() { # $1 = package -> $W (verified)
+	W=$(mktemp -d /var/tmp/phone-kernel.XXXXXX)
+	trap 'rm -rf "$W"' EXIT
+	tar -C "$W" -xf "$1" KERNEL SHA256SUMS boot.img vendor_boot.img modules.tar.gz || die "not a kernel package: $1"
+	( cd "$W" && sha256sum -c --quiet SHA256SUMS ) || die "package checksums do not match"
+	build=$(kv build "$W/KERNEL"); release=$(kv release "$W/KERNEL")
+	[ -n "${build:-}" ] && [ -n "${release:-}" ] || die "package has no build or release"
+	tar -tzf "$W/modules.tar.gz" "$release/modules.order" >/dev/null 2>&1 || die "modules are not for $release"
+}
+
+case "${1:-}" in
+--status)
+	say "running #$(running_build) ($(uname -r)), slot $(slot)"
+	[ -f "$PREV/KERNEL" ] && say "saved: #$(sed -n 's/^build=//p' "$PREV/KERNEL")" || say "saved: none"
+	[ -f "$S/pending" ] && say "pending: $(cat "$S/pending")" || say "pending: none"
+	exit 0 ;;
+--check)
+	[ -f "${2:-}" ] || die "usage: --check PKG.tar"
+	unpack "$2"
+	say "package #$build ($release), $(sed -n 's/^date=//p' "$W/KERNEL")"
+	say "phone runs #$(running_build), slot $(slot) (boot_a $(slot_attrs boot_a), boot_b $(slot_attrs boot_b))"
+	say "would save boot_b, vendor_boot_b and /usr/lib/modules/$(uname -r) to $PREV, then write slot B and the modules"
+	[ "$(slot)" = _b ] || say "WARNING: the phone booted slot $(slot); install refuses (it only writes slot B)"
+	for p in boot_b vendor_boot_b; do [ -b "$PL/$p" ] || die "no $PL/$p"; done
+	say "space for the saved kernel: $(df -h --output=avail /var/lib | tail -1 | tr -d ' ') free"
+	say "check OK, nothing written"
+	exit 0 ;;
+--rollback)
+	[ -f "$PREV/boot.img" ] && [ -f "$PREV/vendor_boot.img" ] && [ -f "$PREV/modules.tar.gz" ] || die "no saved kernel in $PREV"
+	build=$(kv build "$PREV/KERNEL"); release=$(kv release "$PREV/KERNEL")
+	write_part "$PREV/boot.img" boot_b
+	write_part "$PREV/vendor_boot.img" vendor_boot_b
+	rm -rf "/usr/lib/modules/$release.new"; mkdir -p "/usr/lib/modules/$release.new"
+	tar -xzf "$PREV/modules.tar.gz" -C "/usr/lib/modules/$release.new" --strip-components=1
+	rm -rf "/usr/lib/modules/$release.old"; mv "/usr/lib/modules/$release" "/usr/lib/modules/$release.old" 2>/dev/null || true
+	mv "/usr/lib/modules/$release.new" "/usr/lib/modules/$release"; depmod "$release"
+	rm -f "$S/pending"; sync
+	say "saved kernel #$build is back on slot B; reboot to use it"
+	exit 0 ;;
+-*|"")
+	sed -n '3,9p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
+
+PKG=$1
+[ -f "$PKG" ] || die "no such package: $PKG"
+[ "$(slot)" = _b ] || die "the phone booted slot $(slot), not b: fix the slots from a computer first (fastboot)"
+[ ! -f "$S/pending" ] || die "an update is still pending ($(cat "$S/pending")): reboot first, or --rollback"
+unpack "$PKG"
+say "installing #$build over #$(running_build)"
+
+# 1. Save what runs now: the slot B images (their current size) and this release's modules
+mkdir -p "$PREV.new"
+# Whole partitions: the length of the image on them is not recorded, and ABL reads only what the header says.
+for p in boot_b vendor_boot_b; do
+	dd if="$PL/$p" of="$PREV.new/${p%_b}.img" bs=1M status=none
+done
+# the running kernel's modules: its release, not the package's (they differ on every version bump)
+cur=$(uname -r)
+tar -C /usr/lib/modules -czf "$PREV.new/modules.tar.gz" "$cur"
+printf 'build=%s\nrelease=%s\nsaved=%s\n' "$(running_build)" "$cur" "$(date -Is)" > "$PREV.new/KERNEL"
+rm -rf "$PREV"; mv "$PREV.new" "$PREV"
+snapper --no-dbus -c root create --description "Before kernel #$build" --cleanup-algorithm number >/dev/null 2>&1 || say "no snapshot (snapper failed), continuing"
+
+# 2. Modules first (a failure here leaves the old kernel booting with its old modules restorable by --rollback)
+rm -rf "/usr/lib/modules/$release.new"; mkdir -p "/usr/lib/modules/$release.new"
+tar -xzf "$W/modules.tar.gz" -C "/usr/lib/modules/$release.new" --strip-components=1
+rm -rf "/usr/lib/modules/$release.old"; mv "/usr/lib/modules/$release" "/usr/lib/modules/$release.old" 2>/dev/null || true
+mv "/usr/lib/modules/$release.new" "/usr/lib/modules/$release"; depmod "$release"
+
+# 3. Boot images, read back
+printf '%s %s\n' "$build" "$(date -Is)" > "$S/pending"; sync
+write_part "$W/boot.img" boot_b
+write_part "$W/vendor_boot.img" vendor_boot_b
+sync
+say "kernel #$build is on slot B. Reboot to start it; the saved kernel stays available (--rollback)."

@@ -1,0 +1,2 @@
+# The virtual accelerometer from phone-accel-evdev: readable by the user's games (SDL), logind uaccess.
+SUBSYSTEM=="input", ATTRS{name}=="Ovaltine Accelerometer", TAG+="uaccess", MODE="0664"

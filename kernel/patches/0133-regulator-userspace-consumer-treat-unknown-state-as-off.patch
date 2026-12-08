@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Wed, 28 Oct 2026 10:40:00 -0700
+Subject: [PATCH] regulator: userspace-consumer: treat an unknown state as off
+
+qcom-rpmh-regulator cannot read a regulator's enable state back from
+RPMh and returns -EINVAL from is_enabled until the first enable or
+disable request. The userspace consumer reads the state at probe and
+fails with -EINVAL, so a regulator-output node on an RPMh supply never
+binds ("Failed to get regulator status").
+
+Start from off in that case. The first write of "enabled" to the state
+file then enables the supply for real, and "disabled" turns it off.
+Other errors still fail the probe.
+
+On the 10T this is the fingerprint sensor supply (pm8350c L11), see
+port/kernel/drafts/fingerprint.
+---
+diff --git a/drivers/regulator/userspace-consumer.c b/drivers/regulator/userspace-consumer.c
+--- a/drivers/regulator/userspace-consumer.c
++++ b/drivers/regulator/userspace-consumer.c
+@@ -178,7 +178,14 @@ static int regulator_userspace_consumer_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	ret = regulator_is_enabled(pdata->supplies[0].consumer);
+-	if (ret < 0) {
++	if (ret == -EINVAL) {
++		/*
++		 * Some drivers (qcom-rpmh-regulator) cannot read the state back
++		 * and report -EINVAL until the first enable or disable. Start
++		 * from off; the first write to "state" sets it for real.
++		 */
++		ret = 0;
++	} else if (ret < 0) {
+ 		dev_err(&pdev->dev, "Failed to get regulator status\n");
+ 		goto err_enable;
+ 	}

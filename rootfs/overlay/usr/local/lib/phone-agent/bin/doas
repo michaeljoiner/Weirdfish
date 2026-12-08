@@ -1,0 +1,3 @@
+#!/bin/sh
+# doas behaves like the sudo shim next to it.
+exec "${0%/*}/sudo" "$@"

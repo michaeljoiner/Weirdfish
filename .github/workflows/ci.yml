@@ -1,0 +1,75 @@
+# CI for the public tree (board #3, ROADMAP section 7). No secrets, read-only token, versions pinned.
+# Every path used here is in tools/release/public-allow.txt; nothing outside the published tree is read.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: unit tests (tools/test-all.sh)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-node@v4.1.0
+        with:
+          node-version: "22"
+      - name: Install test dependencies
+        # python3-gi: fpjvd, fprint-helper and fake-mmsd; dbus: fpjvd_test's private bus; rsync: public-tree
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-gi gir1.2-glib-2.0 dbus rsync
+      - name: Executable bits
+        # The tree is kept with core.filemode=false, so programs the tests start by path (phone-seed/bin/exec-argv,
+        # the overlay's fpjvd and its fake backend) may arrive as 0644. Every file that starts with "#!" is a program.
+        run: |
+          git ls-files -z | while IFS= read -r -d '' f; do
+            [ -f "$f" ] && [ "$(head -c 2 "$f" | tr -d '\0')" = '#!' ] && chmod +x "$f"
+          done; true
+      - name: Node, Python and tools/test-*.sh suites
+        run: TEST_LOGDIR="$RUNNER_TEMP/test-logs" bash tools/test-all.sh
+      - name: Logs of failing suites
+        if: failure()
+        run: for f in "$RUNNER_TEMP"/test-logs/*.log; do echo "::group::$f"; tail -n 80 "$f"; echo "::endgroup::"; done
+
+  shellcheck:
+    name: shellcheck (tools, tools/release, overlay)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - name: shellcheck
+        # The runner image ships shellcheck. Errors fail the job; warnings and style notes are printed but do not
+        # (the scripts predate any shellcheck run, so the gate starts at errors and can be raised later).
+        # Scripts are found by their shebang: most overlay programs have no .sh suffix. lib-phone-serial.sh has no
+        # shebang (it is sourced by bash), so it is checked as bash.
+        run: |
+          shellcheck --version
+          mapfile -t files < <(for f in tools/*.sh tools/release/* $(find rootfs/overlay -type f); do
+            [ -f "$f" ] || continue
+            case $(head -c 128 "$f" | head -n 1 | tr -d '\0') in '#!'*/sh|'#!'*/bash|'#!'*'env bash'|'#!'*'env sh') echo "$f";; esac
+          done)
+          echo "${#files[@]} scripts"
+          shellcheck -S warning -f gcc "${files[@]}" || true
+          shellcheck -S error "${files[@]}"
+          shellcheck -S error -s bash tools/lib-phone-serial.sh
+
+  public-tree:
+    name: public-tree scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - name: Allow list and leak scan
+        # --scan-public runs every check of --scan. The two that need private/release-deny.txt and
+        # private/owner-patterns.txt (the phone's identifiers, the owner's identity: never published) print "skip"
+        # here; they run on the private tree before staging. Every allow-list path must also be in this tree.
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends rsync
+          out=$(bash tools/release/public-tree --list | tail -n 1)
+          echo "$out"
+          case $out in *", 0 allow-list paths missing") ;; *) exit 1 ;; esac
+          bash tools/release/public-tree --scan-public

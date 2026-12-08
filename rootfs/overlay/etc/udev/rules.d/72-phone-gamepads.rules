@@ -1,0 +1,17 @@
+# Game controllers: the session user gets their hidraw nodes, over Bluetooth (bus 0005) and USB (0003). Steam Input
+# reads pads through hidraw for the gyro, the touchpad, the right button glyphs and rumble (DualSense, DualShock 4,
+# Switch Pro, Joy-Con, Steam Controller), and SDL's HIDAPI drivers do the same. steam-devices (60-steam-input.rules)
+# covers Valve's list; this adds GameSir and 8BitDo, the Xbox pads over Bluetooth, and Sony and Nintendo pads by vendor,
+# so a model newer than that list works too. Matched on the HID id (KERNELS "BUS:VENDOR:PRODUCT.N") of the
+# hidraw node's HID device (hid-core names it %04X:%04X:%04X.%04X). Numbered below 73-seat-late.rules, which turns
+# the uaccess tag into an ACL. Steam lane 2026-11-03, docs/STEAM.md "Controllers".
+SUBSYSTEM!="hidraw", GOTO="phone_gamepads_end"
+# Sony (DualShock 4, DualSense, DualSense Edge)
+KERNELS=="0005:054C:*|0003:054C:*", TAG+="uaccess"
+# Nintendo (Switch Pro, Joy-Con L/R, NES/SNES/N64 pads)
+KERNELS=="0005:057E:*|0003:057E:*", TAG+="uaccess"
+# Microsoft Xbox pads only (product ids 02xx and 0Bxx), not its keyboards and mice
+KERNELS=="0005:045E:02*|0003:045E:02*|0005:045E:0B*|0003:045E:0B*", TAG+="uaccess"
+# Valve (Steam Controller, Steam Deck pads), GameSir, 8BitDo
+KERNELS=="0005:28DE:*|0003:28DE:*|0005:3537:*|0003:3537:*|0005:2DC8:*|0003:2DC8:*", TAG+="uaccess"
+LABEL="phone_gamepads_end"

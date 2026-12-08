@@ -1,0 +1,87 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Subject: [PATCH] power: supply: qcom_battmgr: oplus: stock's screen-off thermal input steps
+
+Stock's charger HAL steps the input current down by adapter type as the phone warms
+(odm /firmware/fastchg/<project>/charging_thermal_config_default.txt, SCREENOFF scenario;
+the VOOC, SVOOC and PPS rows do not apply to this driver): PD and QC 1.5 A from 40.0 C
+and 1.0 A from 41.0 C, DCP 1.5 A from 39.0 C and 1.0 A from 41.0 C, CDP 1.0 A from
+41.0 C, SDP 0.5 A from 40.0 C, 1.0 C hysteresis. With the screen on, the 35 and 37 C
+caps (patch 0041) are stricter, so the steps only change the screen-off case, where the
+input otherwise stayed at 2 A until 45 C. The temperature is the battery's, the same
+input the bands use (the HAL reads a battery and a shell temperature; which one the
+table is keyed on is not in the file, the battery is the more conservative while charging).
+---
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -182,6 +182,54 @@
+ #define OPLUS_TEMP_HYST			20	/* 0.1 C below a warm band before leaving it */
+ 
+ /*
++ * Stock's screen-off input steps by adapter type (odm /firmware/fastchg/<project>/
++ * charging_thermal_config_default.txt, SCREENOFF scenario, the non-VOOC rows: temperature in 0.1 C,
++ * current in mA, hysteresis 1.0 C). With the screen on stock's gear table and the 35 and 37 C caps
++ * above apply instead, which are stricter, so these only matter with the screen off.
++ */
++struct oplus_off_step {
++	int temp;		/* 0.1 C */
++	unsigned int cap_ua;
++};
++static const struct oplus_off_step oplus_off_pd[] = { { 400, 1500000 }, { 410, 1000000 } };	/* PD, QC */
++static const struct oplus_off_step oplus_off_dcp[] = { { 390, 1500000 }, { 410, 1000000 } };
++static const struct oplus_off_step oplus_off_cdp[] = { { 410, 1000000 } };
++static const struct oplus_off_step oplus_off_sdp[] = { { 400, 500000 } };
++#define OPLUS_OFF_HYST			10
++
++/* Input cap for @temp with the screen off; @cur is the step in use (0 = none), updated in place */
++static unsigned int qcom_battmgr_oplus_off_cap(unsigned int type, int temp, int *cur)
++{
++	const struct oplus_off_step *st;
++	int n, i, step = 0;
++
++	switch (type) {
++	case POWER_SUPPLY_USB_TYPE_SDP:
++		st = oplus_off_sdp; n = ARRAY_SIZE(oplus_off_sdp);
++		break;
++	case POWER_SUPPLY_USB_TYPE_CDP:
++		st = oplus_off_cdp; n = ARRAY_SIZE(oplus_off_cdp);
++		break;
++	case POWER_SUPPLY_USB_TYPE_DCP:
++	case POWER_SUPPLY_USB_TYPE_ACA:
++	case POWER_SUPPLY_USB_TYPE_C:
++	case POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID:
++		st = oplus_off_dcp; n = ARRAY_SIZE(oplus_off_dcp);
++		break;
++	default:	/* PD and QC (HVDCP) */
++		st = oplus_off_pd; n = ARRAY_SIZE(oplus_off_pd);
++		break;
++	}
++
++	for (i = 0; i < n; i++)
++		if (temp >= st[i].temp || (i < *cur && temp > st[i].temp - OPLUS_OFF_HYST))
++			step = i + 1;
++	*cur = step;
++
++	return step ? st[step - 1].cap_ua : UINT_MAX;
++}
++
++/*
+  * USB connector overheat protection, as stock oplus_chg's usbtemp monitor
+  * (oplus_battery_sm8450.c, oplus_usbtemp_monitor_main and
+  * oplus_usbtemp_dischg_action; values from its default "HIGH" set, which this
+@@ -596,6 +644,7 @@
+ 	bool oplus_9v;
+ 	bool oplus_9v_failed;
+ 	int oplus_band;
++	int oplus_off_step;		/* screen-off thermal input step in use (0 = none) */
+ 	unsigned int oplus_icl_ua;
+ 	unsigned int oplus_fcc_ua;
+ 	unsigned int oplus_fw_fcc_ua;
+@@ -2453,6 +2502,8 @@
+ 	/* bands 4 and 5 are stock's screen-on caps; the warm and hot caps always apply */
+ 	if ((band != OPLUS_BAND_LED_WARM && band != OPLUS_BAND_LED_HIGH) || READ_ONCE(oplus_screen_on))
+ 		target = min(target, oplus_band_icl_cap_ua[band]);
++	if (!READ_ONCE(oplus_screen_on))
++		target = min(target, qcom_battmgr_oplus_off_cap(type, temp, &battmgr->oplus_off_step));
+ 	if (battmgr->usbtemp_limited)
+ 		target = min(target, USBTEMP_LIMIT_UA);
+ 

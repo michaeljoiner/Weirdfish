@@ -1,0 +1,188 @@
+From: resets lane <ovaltine@localhost>
+Subject: [PATCH] drm/panel: rm692e5: "recover" sysfs for a full power cycle at the next screen off
+
+Board #194, issue #53f511fb. On 2026-11-14 23:15 (boot c7ccb046) the display wedged at runtime: DPU
+frame done and kickoff timeouts, "ctl 1 reset failure", wait_for_idle -110, an msm_dpu devcoredump every
+10 to 40 s for 19 minutes, until a crash. The screen was never cycled in that window. A normal screen off
+already runtime-suspends the MDSS and the DPU (mdss_gdsc and mmcx go off, checked 2026-11-15) and drops
+the panel's rails, so an off/on through the compositor is the full DPU and panel power cycle Android's
+display HAL does on an ESD/TE timeout. Two things could stop it from being one: in AOD with doze_suspend
+the panel stays powered (retained), and the off sequence's DCS writes to a wedged link time out first.
+
+New sysfs attribute "recover" on the panel's DSI device (root):
+  write 1   the next unprepare() is a full one: no doze retain, no display off / sleep in commands
+            (reset asserted, vout low, rails off at once); the next prepare() keeps the rails down for
+            at least power_off_ms (default 100) from that unprepare, then runs the stock power-on.
+  write 0   cancels a pending request.
+  read      "<completed recoveries>[ pending]".
+
+It does not turn the screen off itself: the compositor's DPMS off and on is what powers the DPU, the DSI
+host and the MDSS down with it. phone-flightd's display watchdog (board #194 draft) writes 1, then
+cycles the screen through bin/power-key.
+
+Applies after 0184 (uses its cycled and power_off_ms context); numbered 0187 because 0186 is the freeze154 bark patch in build #186. Compile-checked only; not flashed.
+
+Signed-off-by: resets lane <ovaltine@localhost>
+---
+diff --git a/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c b/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
+index dec3d33..90c073c 100644
+--- a/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
++++ b/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
+@@ -18,6 +18,7 @@
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/input.h>
++#include <linux/ktime.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -88,6 +89,21 @@ struct oneplus_boe_rm692e5 {
+ 	 * and the panel keeps whatever state the last kernel left it in. See power_cycle().
+ 	 */
+ 	bool cycled;
++	/*
++	 * Runtime recovery (sysfs "recover", issue #53f511fb, board #194). The DPU can wedge
++	 * at runtime (frame done and kickoff timeouts, "ctl reset failure", wait_for_idle -110)
++	 * and stay wedged until something power cycles it; on 2026-11-14 that went on for 19
++	 * minutes. Userspace (phone-flightd) writes 1 here, then turns the screen off and on.
++	 * The off is then a full one even in AOD with doze_suspend (no retained panel), skips
++	 * the display off and sleep in commands (a wedged link only times them out), and the
++	 * next prepare() keeps the rails down for at least power_off_ms counted from the
++	 * unprepare. recover_pending is set by the write and cleared by the unprepare that
++	 * acts on it; recover_off holds that unprepare's time until the next prepare.
++	 * recoveries counts completed ones (read back from the same file). Under aod_lock.
++	 */
++	bool recover_pending;
++	ktime_t recover_off;
++	unsigned int recoveries;
+ };
+ 
+ /*
+@@ -868,12 +884,51 @@ static ssize_t doze_suspend_store(struct device *dev, struct device_attribute *a
+ }
+ static DEVICE_ATTR_RW(doze_suspend);
+ 
++static ssize_t recover_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct oneplus_boe_rm692e5 *ctx = dev_get_drvdata(dev);
++	unsigned int n;
++	bool pending;
++
++	mutex_lock(&ctx->aod_lock);
++	n = ctx->recoveries;
++	pending = ctx->recover_pending || ctx->recover_off;
++	mutex_unlock(&ctx->aod_lock);
++	return sysfs_emit(buf, "%u%s\n", n, pending ? " pending" : "");
++}
++
++/*
++ * "1": the next screen off powers the panel all the way down and the next screen on
++ * brings it up from a cold reset (see recover_pending). It does not turn the screen off by
++ * itself: the off has to come through the compositor (DPMS) so the DPU, the DSI host and
++ * the MDSS power down with it and come back from their own reset.
++ */
++static ssize_t recover_store(struct device *dev, struct device_attribute *attr,
++			     const char *buf, size_t len)
++{
++	struct oneplus_boe_rm692e5 *ctx = dev_get_drvdata(dev);
++	bool on;
++	int ret;
++
++	ret = kstrtobool(buf, &on);
++	if (ret)
++		return ret;
++	mutex_lock(&ctx->aod_lock);
++	ctx->recover_pending = on;
++	mutex_unlock(&ctx->aod_lock);
++	if (on)
++		dev_warn(dev, "recover: full power cycle at the next screen off\n");
++	return len;
++}
++static DEVICE_ATTR_RW(recover);
++
+ static struct attribute *oneplus_boe_rm692e5_attrs[] = {
+ 	&dev_attr_aod.attr,
+ 	&dev_attr_refresh.attr,
+ 	&dev_attr_refresh_max.attr,
+ 	&dev_attr_touch_raise.attr,
+ 	&dev_attr_doze_suspend.attr,
++	&dev_attr_recover.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(oneplus_boe_rm692e5);
+@@ -911,6 +966,8 @@ static int oneplus_boe_rm692e5_prepare(struct drm_panel *panel)
+ 	struct oneplus_boe_rm692e5 *ctx = to_oneplus_boe_rm692e5(panel);
+ 	struct device *dev = &ctx->dsi->dev;
+ 	int ret, check, attempt;
++	ktime_t off_at;
++	s64 held;
+ 
+ 	/*
+ 	 * Doze suspend left the panel powered, out of reset and in lp1: the DSI host is up again
+@@ -925,8 +982,18 @@ static int oneplus_boe_rm692e5_prepare(struct drm_panel *panel)
+ 		dev_dbg(dev, "doze: panel taken back in lp1\n");
+ 		return 0;
+ 	}
++	off_at = ctx->recover_off;
++	ctx->recover_off = 0;
+ 	mutex_unlock(&ctx->aod_lock);
+ 
++	if (off_at) {
++		held = ktime_ms_delta(ktime_get(), off_at);
++		if (held < power_off_ms)
++			msleep(power_off_ms - held);
++		dev_info(dev, "recover: rails were off %lld ms\n",
++			 max_t(s64, held, power_off_ms));
++	}
++
+ 	if (!ctx->cycled) {
+ 		ret = oneplus_boe_rm692e5_power_cycle(ctx);
+ 		if (ret < 0)
+@@ -948,6 +1015,8 @@ static int oneplus_boe_rm692e5_prepare(struct drm_panel *panel)
+ 		if (!ret && (!check || attempt)) {
+ 			ctx->prepared = true;
+ 			ctx->aod = 0;
++			if (off_at)
++				ctx->recoveries++;
+ 		}
+ 		mutex_unlock(&ctx->aod_lock);
+ 
+@@ -975,10 +1044,12 @@ static int oneplus_boe_rm692e5_unprepare(struct drm_panel *panel)
+ {
+ 	struct oneplus_boe_rm692e5 *ctx = to_oneplus_boe_rm692e5(panel);
+ 	struct device *dev = &ctx->dsi->dev;
+-	int ret;
++	bool recover;
++	int ret = 0;
+ 
+ 	mutex_lock(&ctx->aod_lock);
+-	if (oneplus_boe_rm692e5_dozing(ctx)) {
++	recover = ctx->recover_pending;
++	if (!recover && oneplus_boe_rm692e5_dozing(ctx)) {
+ 		/* no display off, no sleep in, rails and reset left as they are */
+ 		ctx->prepared = false;
+ 		ctx->retained = true;
+@@ -988,8 +1059,8 @@ static int oneplus_boe_rm692e5_unprepare(struct drm_panel *panel)
+ 	}
+ 	ctx->prepared = false;
+ 	ctx->aod = 0;
+-	ret = oneplus_boe_rm692e5_off(ctx);
+-	mutex_unlock(&ctx->aod_lock);
++	if (!recover)
++		ret = oneplus_boe_rm692e5_off(ctx);
+ 	if (ret < 0)
+ 		dev_err(dev, "Failed to un-initialize panel: %d\n", ret);
+ 
+@@ -997,6 +1068,12 @@ static int oneplus_boe_rm692e5_unprepare(struct drm_panel *panel)
+ 	gpiod_set_value_cansleep(ctx->vout_gpio, 0);
+ 	regulator_bulk_disable(ARRAY_SIZE(oneplus_boe_rm692e5_supplies),
+ 			       ctx->supplies);
++	if (recover) {
++		ctx->recover_pending = false;
++		ctx->recover_off = ktime_get();
++		dev_warn(dev, "recover: panel powered down\n");
++	}
++	mutex_unlock(&ctx->aod_lock);
+ 
+ 	return 0;
+ }

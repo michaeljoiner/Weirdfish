@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Weather</title>
+<link rel="stylesheet" href="/theme/fonts.css">
+<link rel="stylesheet" href="/theme/theme.css">
+<link rel="stylesheet" href="/theme/app-kit.css">
+<link rel="stylesheet" href="style.css">
+</head><body>
+<div id="sky"><div class="sk" id="skA"></div><div class="sk" id="skB"></div>
+  <div id="glow"></div><div id="clouds"><i></i><i></i><i></i></div>
+  <canvas id="fx"></canvas><div id="flash"></div></div>
+<main id="pager"></main>
+<nav id="bar"><span class="sp"></span><div id="dots"></div><button id="listBtn" class="pk-ib" aria-label="Places"><b></b></button></nav>
+<section id="list" aria-hidden="true">
+  <div class="pk-header">
+    <div class="pk-nav">
+      <div class="pk-seg" id="units"><button data-u="us">&deg;F</button><button data-u="metric">&deg;C</button></div>
+      <span class="pk-grow"></span>
+      <button id="closeList" class="pk-tb">Done</button>
+    </div>
+    <h1 class="pk-title">Weather</h1>
+    <label class="pk-search"><input id="q" type="search" placeholder="Search for a city" autocomplete="off" autocapitalize="words" enterkeyhint="search"></label>
+  </div>
+  <div class="pk-scroll" id="lscroll">
+    <button id="gpsBtn" class="pk-btn pk-block" hidden>Update My Location from GPS</button>
+    <div id="rows"></div>
+    <!-- the app's settings (2026-11-25): My Location, then alerts and which of them notify -->
+    <h2 class="pk-section-h">Location</h2>
+    <div class="pk-group set"><label class="pk-row"><span class="pk-main"><span class="pk-label">Use my current location</span><span class="pk-detail" id="hereDetail">Shows the weather where you are first</span></span><input type="checkbox" id="hereSw" class="pk-switch" aria-label="Use my current location"></label></div>
+    <h2 class="pk-section-h">Alerts</h2>
+    <div class="pk-group set">
+      <label class="pk-row"><span class="pk-main"><span class="pk-label">Weather alerts</span><span class="pk-detail">National Weather Service warnings and advisories on each place, US only</span></span><input type="checkbox" id="alertsSw" class="pk-switch" aria-label="Weather alerts"></label>
+      <label class="pk-row nrow"><span class="pk-main"><span class="pk-label">Notify for warnings</span><span class="pk-detail">Once per warning, updates arrive quietly. Only life-threatening ones (tornado, flash flood) stay on screen and break through Do Not Disturb</span></span><input type="checkbox" id="nSevere" class="pk-switch" aria-label="Notify for warnings"></label>
+      <label class="pk-row nrow"><span class="pk-main"><span class="pk-label">Notify for advisories</span><span class="pk-detail">Wind, frost, surf and the like, for My Location only, quietly in the notification list</span></span><input type="checkbox" id="nAdv" class="pk-switch" aria-label="Notify for advisories"></label>
+      <button class="pk-row pk-chev nrow" id="notifMore"><span class="pk-main"><span class="pk-label">Banners, sounds and lock screen</span></span></button>
+    </div>
+  </div>
+</section>
+<script src="/theme/app-kit.js"></script>
+<script src="app.js"></script>
+</body></html>

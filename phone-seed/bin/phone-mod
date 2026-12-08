@@ -1,0 +1,692 @@
+#!/usr/bin/env node
+// phone-mod: mods from a shell, for agents in Terminal (docs/MODS-V2.md "phone-mod", docs/MODS.md, task #266).
+// A thin command over the /api/mods routes of phone-server with the token header read for it; the checks are the
+// server's. Plain CommonJS so any node runs it. Exit codes: 0 done, 1 usage or no server, 2 refused by a check,
+// 3 waiting for the owner's OK, 4 the owner said no, 5 switched off by safe mode, 6 no such mod.
+"use strict";
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const { execFileSync } = require("node:child_process");
+
+const HELP = `phone-mod: make and manage the phone's mods (personal tweaks kept apart from the stock OS)
+
+  phone-mod list [--json]                     every mod: id, kinds, state, name
+  phone-mod show <id> [--code] [--json]       one mod: parts, state, who asked, its code with --code
+  phone-mod hooks [page] [--json]             what mods may hook: parts, slots, reads, actions, permissions
+  phone-mod status [--json]                   stock look, mods waiting for the OK, suspended mods
+
+  phone-mod make css    --name N [--target home,overlay,lock,status,apps,app:ID|all] [--desc D] [--off] FILE|-
+  phone-mod make script --name N [--target home] [--access sandbox|page] [--permission P]... [--desc D] FILE|-
+  phone-mod make service --name N [--id ID] [--memory MB] [--cpu PCT] [--permission run:background] [--desc D] DIR
+                                              a background program: DIR holds main.mjs, main.js, main.py or main
+  phone-mod make patch  --name N [--id ID] [--desc D] [--dry-run] [PATH...]
+                                              capture your edits to those files in ~/phone (all changed files without
+                                              PATH) into a patch mod and put the stock files back; saved off until the
+                                              owner's OK. Files that can't be patched are listed: they need a stock change
+  phone-mod make patch  --name N [--id ID] --from-diff FILE|-    a unified diff against the OS as it is now
+  phone-mod rebase <id>                       a patch mod that no longer fits: shows the OS's and the mod's change and
+                                              writes the merge, with conflict markers, into the files in ~/phone
+  phone-mod rebase <id> --save                after fixing those files: saves them into the mod, puts stock back
+  phone-mod adopt [--base REF] [--apply [--leave-out]]
+                                              the local commits and edits in ~/phone (which stop shell updates) as
+                                              patch mods, one per group of commits sharing files; a dry run without
+                                              --apply. --apply asks the owner, keeps a backup branch, sets ~/phone back
+                                              to the publisher's commit and saves the mods off until the owner's OK
+  phone-mod edit <id> [--name N] [--desc D] [--target T] [--css FILE|-] [--script FILE|-] [FILE]
+  phone-mod check [<id>] [--css FILE] [--script FILE] [FILE]   the server's checks, nothing saved
+
+  phone-mod enable <id>                       a mod that runs code asks the owner on the phone (exit 3)
+  phone-mod disable <id>
+  phone-mod delete <id> --yes                 only when the owner asks to remove it
+  phone-mod stock on|off                      Stock look: every mod paused, none deleted
+  phone-mod wait <id> [--timeout S]           until the owner's OK and a clean safe-mode watch (default 300 s)
+
+  phone-mod export [<id>...] [-o FILE] [--with-request]
+                                              one JSON file, format 2 (stdout without -o); the owner's request text
+                                              and turn ids only with --with-request, when the owner asks
+  phone-mod import FILE|- [--preview] [--enable]
+                                              every mod comes in off; --preview shows what it would make, saves nothing
+  phone-mod backup [-o FILE] [--no-apps]      full personal backup (.tar.gz) of all mods (options + store) and user apps
+  phone-mod restore FILE [--preview] [--no-apps] [--no-mods]
+                                              restore a personal backup (asks the owner to confirm)
+
+Options: --asked "the owner's words" records the request when no agent turn is running (the running turn wins);
+$PHONE_AGENT names the agent (claude, codex, opencode, ...). --json prints the server's answer.
+Exit codes: 0 done, 1 usage or no server, 2 refused by a check (the reason on stderr), 3 waiting for the owner's OK,
+4 the owner said no, 5 switched off by safe mode, 6 no such mod.
+A FILE ending in .js is a script, anything else css (for edit and check without --css or --script).
+The loop: phone-mod hooks home, write the file, phone-mod make css ..., look at the screen, tell the owner the mod's
+name and that the Mods app switches it off.`;
+
+const EXIT = { ok: 0, usage: 1, refused: 2, waiting: 3, no: 4, suspended: 5, missing: 6 };
+class Exit extends Error { constructor(code, msg) { super(msg || ""); this.code = code; } }
+
+// ---- arguments ----
+const BOOL = new Set(["json", "code", "off", "yes", "enable", "help", "dry-run", "save", "with-request", "preview", "apply", "leave-out", "no-apps", "no-mods"]);
+const MULTI = new Set(["permission"]);
+function parse(argv) {
+  const opts = { permission: [] }, args = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "-h") { opts.help = true; continue; }
+    if (a === "-o") { opts.o = argv[++i]; continue; }
+    if (a === "-" || !a.startsWith("--")) { args.push(a); continue; }
+    let [k, v] = a.slice(2).split(/=(.*)/s);
+    if (BOOL.has(k)) { opts[k] = true; continue; }
+    if (v === undefined) { v = argv[++i]; if (v === undefined) throw new Exit(EXIT.usage, `--${k} needs a value`); }
+    if (MULTI.has(k)) opts[k].push(...v.split(",").filter(Boolean)); else opts[k] = v;
+  }
+  return { opts, args };
+}
+
+// make service: every file under DIR (no dot files), as {rel: text} or {rel: {base64}} (#280)
+async function makeService(o, dir) {
+  if (!o.name && !o.id) throw new Exit(EXIT.usage, "--name is required");
+  if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Exit(EXIT.usage, "give the folder with the program (main.mjs, main.js, main.py or main)");
+  const files = {};
+  const walk = (d, rel) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      if (e.name.startsWith(".") || e.name === "node_modules") continue;
+      const r = rel ? rel + "/" + e.name : e.name;
+      if (e.isDirectory()) walk(path.join(d, e.name), r);
+      else if (e.isFile()) {
+        const buf = fs.readFileSync(path.join(d, e.name));
+        files[r] = buf.includes(0) ? { base64: buf.toString("base64") } : buf.toString("utf8");
+      }
+    }
+  };
+  walk(dir, "");
+  const num = (v, k) => { if (v === undefined) return undefined; const n = Number(v); if (!Number.isInteger(n)) throw new Exit(EXIT.usage, `--${k} is a whole number`); return n; };
+  const b = { ...(o.id ? { id: o.id } : {}), ...(o.name ? { name: o.name } : {}), files, ...(o.desc ? { description: o.desc } : {}), ...asked(o) };
+  if (o.memory !== undefined) b.memoryMB = num(o.memory, "memory");
+  if (o.cpu !== undefined) b.cpuPercent = num(o.cpu, "cpu");
+  if (o.permission.length) b.permissions = o.permission;
+  if (o.off) b.enabled = false;
+  const d = must(await api("POST", "/api/mods/service", b));
+  if (o.json) return json(d);
+  out(`Made ${d.mod.id} ("${d.mod.name}") with a background part, ${d.mod.enabled ? "on" : "off"}.`);
+  if (d.needsOk) out(`It runs a program, so it is off until the owner allows it with the passcode: phone-mod enable ${d.mod.id} asks on the phone's screen.`);
+  out(`Its routes: $PHONE_API/api/mod/${d.mod.id}/...`);
+}
+
+// ---- patch mods (#277): ~/phone's working tree <-> a mod ----
+// The tree is ~/phone ($PHONE_DIR). make patch reads the edited files, checks the paths with the server, puts the
+// stock files back (git checkout HEAD) and sends the edits; if the server refuses, the edits are written back.
+const TREE = path.resolve(process.env.PHONE_DIR || path.join(os.homedir(), "phone"));
+function git(args, opts = {}) {
+  try { return execFileSync("git", ["-C", TREE, "-c", "safe.directory=" + TREE, ...args], { encoding: "utf8", maxBuffer: 16 << 20, stdio: ["ignore", "pipe", "pipe"], ...opts }); }
+  catch (e) { if (opts.soft) return null; throw new Exit(EXIT.usage, `git in ${TREE}: ${String(e.stderr || e.message).trim().split("\n")[0]}`); }
+}
+// a path as given (relative to here, to ~/phone, or absolute) -> relative to ~/phone
+function treePath(p) {
+  const real = (f) => { try { return fs.realpathSync(f); } catch { return f; } };
+  const abs = path.resolve(p);
+  for (const [root, f] of [[TREE, abs], [real(TREE), real(abs)]]) if (f.startsWith(root + path.sep)) return path.relative(root, f).split(path.sep).join("/");
+  if (!path.isAbsolute(p) && !p.split("/").includes("..")) return p.replace(/^\.\//, "");   // relative to ~/phone
+  throw new Exit(EXIT.usage, `${p} is not in ${TREE}`);
+}
+// changed paths of the tree: {modified: [...], other: [{path, why}]} (new, deleted, renamed files need a stock change)
+function treeChanges(only) {
+  const out = git(["status", "--porcelain=v1", "-z", "--untracked-files=all", ...(only && only.length ? ["--", ...only] : [])]);
+  const modified = [], other = [];
+  const ents = out.split("\0").filter(Boolean);
+  for (let i = 0; i < ents.length; i++) {
+    const xy = ents[i].slice(0, 2), p = ents[i].slice(3);
+    if (xy[0] === "R" || xy[0] === "C") { i++; other.push({ path: p, why: "a renamed file" }); continue; }
+    if (xy === "??" || xy.includes("A")) other.push({ path: p, why: "a new file" });
+    else if (xy.includes("D")) other.push({ path: p, why: "a deleted file" });
+    else if (xy.includes("M") || xy.includes("T")) modified.push(p);
+  }
+  return { modified, other };
+}
+const headText = (p) => git(["show", "HEAD:" + p], { soft: true });
+async function capture(o, paths, { id, name }) {
+  const given = paths.map(treePath);
+  if (!git(["rev-parse", "--is-inside-work-tree"], { soft: true })) throw new Exit(EXIT.usage, `${TREE} is not a git work tree`);
+  const ch = treeChanges(given);
+  const refusedOut = ch.other.map((x) => ({ path: x.path, error: `${x.path} is ${x.why}` }));
+  const under = (q, p) => q === p || q.startsWith(p.replace(/\/?$/, "/"));
+  for (const p of given) if (![...ch.modified, ...ch.other.map((x) => x.path)].some((q) => under(q, p))) refusedOut.push({ path: p, error: `${p} has no change against the OS`, quiet: true });
+  let candidates = ch.modified;
+  if (candidates.length) {
+    const d = must(await api("POST", "/api/mods/patch", { checkPaths: candidates }));
+    for (const x of d.paths) if (!x.ok) refusedOut.push({ path: x.path, error: x.error });
+    candidates = d.paths.filter((x) => x.ok).map((x) => x.path);
+  }
+  const tell = () => { for (const x of refusedOut) process.stderr.write(`  ${x.path}: ${x.error}${x.quiet ? "" : "; " + "this needs a stock change"}\n`); };
+  if (!candidates.length) { tell(); throw new Exit(EXIT.refused, "nothing to capture: no edited file here can be a patch mod"); }
+  const files = candidates.map((p) => ({ path: p, changed: fs.readFileSync(path.join(TREE, p), "utf8") }));
+  const body = { ...(id ? { id } : {}), ...(name ? { name } : {}), files, ...(o.desc ? { description: o.desc } : {}), ...asked(o), ...(o.off ? { enabled: false } : {}) };
+  if (o["dry-run"]) {
+    const d = must(await api("POST", "/api/mods/patch", { ...body, files: files.map((f) => ({ ...f, base: headText(f.path) ?? "" })), dryRun: true }));
+    if (o.json) return json(d);
+    out(`OK: ${d.files.join(", ")} can be a patch mod${d.restart ? " (the server restarts to load it once it is on)" : ""}; nothing saved, the files are as you left them.`);
+    tell();
+    return;
+  }
+  // stock back first: the server takes each file's base from the stock file as it is now
+  git(["checkout", "HEAD", "--", ...candidates]);
+  let d;
+  try { d = await api("POST", "/api/mods/patch", body); }
+  catch (e) { putBack(files); throw e; }
+  if (!d || d.ok === false) { putBack(files); process.stderr.write("phone-mod: your edits are back in the files\n"); fail(d || {}); }
+  const left = treeChanges(candidates);
+  if (o.json) return json({ ...d, restored: candidates, refused: refusedOut, clean: !left.modified.length });
+  out(`${id ? "Changed" : "Made"} ${d.mod.id} ("${d.mod.name}") from ${d.files.join(", ")}, ${d.mod.enabled ? "on" : "off"}. The stock files are back in ${TREE}.`);
+  if (d.needsOk) out(`It changes the OS's code, so it is off until the owner allows it: phone-mod enable ${d.mod.id} asks on the phone's screen.`);
+  if (Object.values(d.levels || {}).includes("B")) out("It changes the server, which restarts by itself to load it once it is on.");
+  const lc = Object.entries(d.levels || {}).filter(([, l]) => l === "C").map(([p]) => p);
+  if (lc.some((p) => p !== "hypr/hyprland.lua")) out("It changes a native program, which restarts by itself to run it once it is on.");
+  if (lc.includes("hypr/hyprland.lua")) out("It changes the window manager's settings, which reload by themselves once it is on (no restart).");
+  if (refusedOut.length) { process.stderr.write("Left as they are:\n"); tell(); }
+}
+function putBack(files) { for (const f of files) fs.writeFileSync(path.join(TREE, f.path), f.changed); }
+
+function diffText(a, b, label) {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "phone-mod-"));
+  try {
+    fs.writeFileSync(path.join(d, "a"), a); fs.writeFileSync(path.join(d, "b"), b);
+    let t = "";
+    try { execFileSync("git", ["diff", "--no-index", "--no-color", "--", "a", "b"], { cwd: d, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); }
+    catch (e) { t = String(e.stdout || ""); }
+    return t.replace(/^diff --git .*\n(?:index .*\n)?--- a\n\+\+\+ b\n/m, `--- ${label}\n`);
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+}
+
+// ---- adopt (#286): the phone's local commits and edits in ~/phone -> patch mods, so shell updates run again ----
+// The publisher's commit: --base REF, else the branch of /etc/phone/shell-update.conf, fetched. Local changes are
+// everything between the merge base (the publisher's commit the phone was on) and the work tree. Files edited by the
+// same commits (or by uncommitted edits) form one mod, named from its commit messages. New, deleted or renamed files
+// and files no patch can reach are listed apart (`left`); new apps under apps/<id> too (there is no owner's apps
+// folder yet). Dry run by default. --apply: the owner's OK ("Confirm it's you"), a backup ref of everything
+// (refs/heads/local-before-adopt-<time>, and refs/phone/adopt-<time>-edits for uncommitted edits), `git reset --hard`
+// to the merge base, then each group saved as a patch mod against it (off until the owner's OK, as any patch), then
+// the restarts. It never installs the publisher's newer commits: Software update does that, signature checked.
+function publisherRef(o) {
+  if (o.base) {
+    const c = git(["rev-parse", "--verify", "--quiet", o.base + "^{commit}"], { soft: true });
+    if (!c) throw new Exit(EXIT.usage, `${o.base} is not a commit in ${TREE}`);
+    return { ref: o.base, commit: c.trim() };
+  }
+  const conf = readOr(process.env.SHELL_UPDATE_CONF || "/etc/phone/shell-update.conf");
+  const val = (k) => { const m = new RegExp(`^${k}=["']?([^"'\\n]*)`, "m").exec(conf); return m ? m[1].trim() : ""; };
+  const remote = val("REMOTE"), branch = val("BRANCH") || "main";
+  if (!remote) throw new Exit(EXIT.usage, "shell updates are off on this phone (no publisher in /etc/phone/shell-update.conf): pass --base REF");
+  git(["fetch", "--quiet", "--no-tags", remote, branch]);
+  return { ref: `${branch} of ${remote}`, commit: git(["rev-parse", "FETCH_HEAD"]).trim() };
+}
+async function adoptPlan(o) {
+  if (!git(["rev-parse", "--is-inside-work-tree"], { soft: true })) throw new Exit(EXIT.usage, `${TREE} is not a git work tree`);
+  const pub = publisherRef(o);
+  const head = git(["rev-parse", "HEAD"]).trim();
+  const mb = git(["merge-base", "HEAD", pub.commit], { soft: true });
+  if (!mb) throw new Exit(EXIT.refused, `${TREE} shares no history with the publisher's ${pub.ref}`);
+  const base = mb.trim();
+  const commits = git(["rev-list", "--reverse", "--no-merges", "--format=%H %s", `${base}..HEAD`]).split("\n")
+    .filter((l) => l && !l.startsWith("commit ")).map((l) => ({ hash: l.slice(0, 40), subject: l.slice(41) }));
+  const merges = git(["rev-list", "--merges", `${base}..HEAD`]).split("\n").filter(Boolean);
+  const z = (t) => t.split("\0").filter(Boolean);
+  // what each commit touched (any status), and the uncommitted edits as one more "commit"
+  const touched = commits.map((c) => {
+    const parts = z(git(["diff-tree", "--no-commit-id", "-r", "-z", "--name-only", "--no-renames", c.hash]));
+    return { ...c, files: parts };
+  });
+  const dirtyFiles = z(git(["diff", "--name-only", "-z", "--no-renames", "HEAD"]));
+  if (dirtyFiles.length) touched.push({ hash: null, subject: "Edits not committed", files: dirtyFiles });
+  // the net change from the merge base to the work tree, file by file
+  const net = z(git(["diff", "--name-status", "-z", "--no-renames", base]));
+  const status = new Map();
+  for (let i = 0; i < net.length; i += 2) status.set(net[i + 1], net[i]);
+  const left = [], apps = new Set(), modified = [], skipped = [];
+  for (const [p, s] of status) {
+    // documentation and tests change nothing on the phone: not a mod, and nothing to keep in the tree
+    if (/^docs\/|\.md$/.test(p)) { skipped.push({ path: p, why: "documentation" }); continue; }
+    if (/^shell\/test\//.test(p)) { skipped.push({ path: p, why: "a test" }); continue; }
+    if (s[0] === "M") { modified.push(p); continue; }
+    const m = /^apps\/([^/]+)\//.exec(p);
+    if (s[0] === "A" && m && git(["cat-file", "-e", `${base}:apps/${m[1]}`], { soft: true }) === null) { apps.add(m[1]); continue; }
+    left.push({ path: p, why: s[0] === "A" ? "a new file" : s[0] === "D" ? "a deleted file" : "a changed file type" });
+  }
+  if (modified.length) {
+    const d = must(await api("POST", "/api/mods/patch", { checkPaths: modified }));
+    for (const x of d.paths) if (!x.ok) left.push({ path: x.path, why: x.error });
+  }
+  const leftSet = new Set(left.map((x) => x.path));
+  const patchable = modified.filter((p) => !leftSet.has(p));
+  // group: commits that share a patchable file are one mod (union-find over the commits)
+  const parent = touched.map((_, i) => i);
+  const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  const owner = new Map();
+  touched.forEach((c, i) => { for (const f of c.files) { if (!patchable.includes(f)) continue; if (owner.has(f)) parent[find(i)] = find(owner.get(f)); else owner.set(f, i); } });
+  const groups = new Map();
+  for (const f of patchable) {
+    const r = find(owner.get(f));
+    if (!groups.has(r)) groups.set(r, { commits: touched.map((c, i) => [c, i]).filter(([, i]) => find(i) === r).map(([c]) => c), files: [] });
+    groups.get(r).files.push(f);
+  }
+  const named = [...groups.values()].map((g) => {
+    const subj = g.commits.map((c) => c.subject.trim()).filter(Boolean);
+    let name = (subj[0] || "Local change").replace(/\s+/g, " ");
+    const more = subj.length > 1 ? ` (and ${subj.length - 1} more)` : "", room = 60 - more.length;   // a mod's name is 60 at most
+    if (name.length > room) name = name.slice(0, room - 3).replace(/\s+\S*$/, "").replace(/[\s,.;:(-]+$/, "") + "...";
+    name += more;
+    return { name, commits: g.commits.map((c) => ({ hash: c.hash ? c.hash.slice(0, 12) : null, subject: c.subject })), files: g.files.sort() };
+  });
+  for (const x of left) x.commits = touched.filter((c) => c.files.includes(x.path)).map((c) => (c.hash ? c.hash.slice(0, 12) : "edits"));
+  return { publisher: pub.ref, publisherCommit: pub.commit.slice(0, 12), base: base.slice(0, 12), baseFull: base, head: head.slice(0, 12),
+    ahead: commits.length + merges.length, dirty: dirtyFiles.length, merges: merges.map((h) => h.slice(0, 12)),
+    mods: named, left, skipped, apps: [...apps].sort(), behind: Number(git(["rev-list", "--count", `${base}..${pub.commit}`]).trim()) };
+}
+// what to restart after the tree changed (bin/phone-shell-update restart_for; the server last, it answers this)
+function restartsFor(files) {
+  const units = new Set();
+  let server = false;
+  for (const f of files) {
+    if (/^(?:shell\/ui\/|shell\/test\/|apps\/|theme\/|docs\/)|\.md$/.test(f)) continue;
+    if (/^shell\/[^/]+\.(?:mjs|json)$|^shell\/.+\.mjs$/.test(f)) server = true;
+    else if (f === "shell/idled.py") units.add("phone-idled");
+    else if (f === "shell/rotate.py") units.add("phone-rotate");
+    else if (/^shell\/memd[^/]*\.py$/.test(f)) units.add("phone-memd");
+    else if (/^shell\/(?:thermald|notifyd|hapticd|autobright)\.py$/.test(f)) units.add("phone-" + f.slice(6, -3));
+    else if (/^shell\/[^/]+\.py$/.test(f) && f !== "shell/alarmd.py") units.add("phone-shell");
+    else if (f.startsWith("systemd/")) units.add("daemon-reload");
+    else if (f === "hypr/hyprland.lua") units.add("hyprctl-reload");
+  }
+  return [...units].sort((a, b) => (a === "daemon-reload" ? -1 : b === "daemon-reload" ? 1 : 0)).concat(server ? ["phone-server"] : []);
+}
+function runRestarts(list) {
+  if (process.env.PHONE_MOD_RESTART === "0") return list.map((u) => ({ unit: u, ok: true, skipped: true }));
+  return list.map((u) => {
+    const argv = u === "daemon-reload" ? ["systemctl", "--user", "daemon-reload"] : u === "hyprctl-reload" ? ["hyprctl", "reload"] : ["systemctl", "--user", "restart", u + ".service"];
+    try { execFileSync(argv[0], argv.slice(1), { stdio: "ignore", timeout: 60000 }); return { unit: u, ok: true }; } catch { return { unit: u, ok: false }; }
+  });
+}
+const USER_APPS_DIR = path.resolve(process.env.PHONE_USER_APPS_DIR || path.join(os.homedir(), ".local/share/phone/apps"));
+async function adopt(o) {
+  const plan = await adoptPlan(o);
+  const show = () => {
+    out(`~/phone is ${plan.ahead} commit${plan.ahead === 1 ? "" : "s"} ahead of the publisher's ${plan.base} (${plan.publisher}${plan.behind ? `, ${plan.behind} newer there` : ""}) with ${plan.dirty} edited file${plan.dirty === 1 ? "" : "s"} not committed.`);
+    if (!plan.mods.length && !plan.left.length && !plan.apps.length && !plan.skipped.length) { out("No local changes: nothing to adopt."); return; }
+    for (const m of plan.mods) out(`  mod "${m.name}": ${m.files.join(", ")}  (${m.commits.map((c) => c.hash || "edits").join(", ")})`);
+    for (const x of plan.left) out(`  left as it is: ${x.path}: ${x.why}`);
+    for (const a of plan.apps) out(`  a new app: apps/${a} (moved to ${USER_APPS_DIR}/${a} so updates don't touch it)`);
+    if (plan.skipped.length) out(`  not needed on the phone (documentation and tests, kept on the backup branch): ${plan.skipped.map((x) => x.path).join(", ")}`);
+  };
+  const nothing = !plan.ahead && !plan.dirty;
+  if (!o.apply) {
+    if (o.json) return json({ ok: true, dryRun: true, ...plan, baseFull: undefined });
+    show();
+    if (!nothing) out(`\nNothing changed. phone-mod adopt --apply asks the owner, keeps a backup branch, sets ~/phone back to ${plan.base} and saves the mods (off until the owner's OK).`);
+    return;
+  }
+  if (nothing) { if (o.json) return json({ ok: true, ...plan, baseFull: undefined, applied: false }); out("No local changes: nothing to adopt."); return; }
+  if (plan.left.length && !o["leave-out"]) {
+    if (!o.json) show();
+    throw new Exit(EXIT.refused, `${plan.left.length} change${plan.left.length === 1 ? "" : "s"} can't be a mod (listed above): they would leave the tree (kept on the backup branch). Pass --leave-out to go ahead`);
+  }
+  const n = plan.mods.length;
+  const ok = await api("POST", "/api/auth/confirm", { reason: `Turn the shell's ${plan.ahead + (plan.dirty ? 1 : 0)} local change${plan.ahead + (plan.dirty ? 1 : 0) === 1 ? "" : "s"} into ${n} mod${n === 1 ? "" : "s"} and set the shell back to the publisher's version, so updates run again` });
+  if (!ok || ok.confirmed !== true) {
+    const why = ok && ok.reason;
+    throw new Exit(why === "locked" ? EXIT.refused : EXIT.no, why === "locked" ? "the phone is locked: ask the owner to unlock it" : `the owner did not confirm (${why || "no answer"}): nothing changed`);
+  }
+  // the backup first: every commit and edit stays reachable
+  const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-");
+  const branch = `local-before-adopt-${stamp}`;
+  git(["branch", branch, "HEAD"]);
+  let editsRef = null;
+  if (plan.dirty) {
+    const st = git(["stash", "create", "phone-mod adopt: edits not committed"]).trim();
+    if (st) { editsRef = `refs/phone/adopt-${stamp}-edits`; git(["update-ref", editsRef, st]); }
+  }
+  // move new apps out of ~/phone/apps into ~/.local/share/phone/apps before resetting ~/phone
+  const movedApps = [];
+  for (const a of plan.apps) {
+    const src = path.join(TREE, "apps", a), dst = path.join(USER_APPS_DIR, a);
+    if (fs.existsSync(src) && !fs.existsSync(dst)) {
+      fs.mkdirSync(USER_APPS_DIR, { recursive: true });
+      fs.cpSync(src, dst, { recursive: true });
+      movedApps.push(a);
+    }
+  }
+  // the content each mod wants: the work tree as it is now
+  const wanted = plan.mods.map((m) => ({ ...m, files: m.files.map((p) => ({ path: p, changed: fs.readFileSync(path.join(TREE, p), "utf8") })) }));
+  const touchedFiles = git(["diff", "--name-only", "-z", plan.baseFull]).split("\0").filter(Boolean);
+  git(["reset", "--quiet", "--hard", plan.baseFull]);
+  const made = [], failed = [];
+  for (const m of wanted) {
+    const body = { name: m.name, files: m.files, description: `Adopted from the shell's local change${m.commits.length > 1 ? "s" : ""} ${m.commits.map((c) => c.hash || "(not committed)").join(", ")}: ${m.commits.map((c) => c.subject).join("; ")}`.slice(0, 300), ...asked(o) };
+    let d;
+    try { d = await api("POST", "/api/mods/patch", body); } catch (e) { d = { ok: false, error: e.message }; }
+    if (d && d.ok !== false && d.mod) made.push({ id: d.mod.id, name: d.mod.name, files: m.files.map((f) => f.path) });
+    else failed.push({ name: m.name, files: m.files.map((f) => f.path), error: (d && d.error) || "refused" });
+  }
+  const restarts = runRestarts(restartsFor(touchedFiles));
+  const res = { ok: true, applied: true, ...plan, baseFull: undefined, backup: branch, ...(editsRef ? { editsRef } : {}), made, failed, movedApps, restarts };
+  if (o.json) return json(res);
+  out(`~/phone is back on the publisher's ${plan.base}; everything that was there is on the branch ${branch}${editsRef ? ` and ${editsRef}` : ""}.`);
+  for (const m of made) out(`  made ${m.id} ("${m.name}") from ${m.files.join(", ")}, off until the owner's OK: phone-mod enable ${m.id}`);
+  for (const f of failed) out(`  not made: "${f.name}" (${f.files.join(", ")}): ${f.error}; the change is on ${branch}`);
+  for (const a of movedApps) out(`  moved app: apps/${a} -> ${USER_APPS_DIR}/${a}`);
+  for (const x of plan.left) out(`  left out: ${x.path} (${x.why}); it is on ${branch}`);
+  if (restarts.length) out(`Restarted: ${restarts.map((r) => r.unit + (r.ok ? "" : " (failed)")).join(", ")}.`);
+  out("Software update can install the shell's updates again.");
+}
+
+// ---- the API ----
+const BASE = (process.env.PHONE_API || "http://127.0.0.1:7777").replace(/\/+$/, "");
+function token() {
+  if (process.env.PHONE_API_TOKEN) return process.env.PHONE_API_TOKEN.trim();
+  const f = process.env.PHONE_API_HEADER || path.join(process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid ? process.getuid() : 1000}`, "phone-api-header");
+  try { const m = /X-Phone-Token:\s*([0-9a-f]+)/i.exec(fs.readFileSync(f, "utf8")); return m ? m[1] : ""; } catch { return ""; }
+}
+async function api(method, p, body) {
+  const headers = { "X-Phone-Token": token() };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  let r;
+  try { r = await fetch(BASE + p, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(30000) }); }
+  catch (e) { throw new Exit(EXIT.usage, `phone-server did not answer at ${BASE} (${e.cause?.code || e.message})`); }
+  let data = null;
+  try { data = await r.json(); } catch { /* not JSON */ }
+  if (r.status === 401) throw new Exit(EXIT.usage, "the API token was refused (run this on the phone as its user, or set PHONE_API_TOKEN)");
+  if (r.status === 423) throw new Exit(EXIT.refused, "the phone is locked: ask the owner to unlock it");
+  if (!data) throw new Exit(EXIT.usage, `unexpected answer from phone-server (HTTP ${r.status})`);
+  return data;
+}
+// a refusal from the server as an exit code
+function fail(d) {
+  const msg = d.error || "refused";
+  if (d.code === 404 || /no such mod|no mod with that id/.test(msg)) throw new Exit(EXIT.missing, msg);
+  if (d.code === "needs-ok") throw new Exit(EXIT.waiting, `${msg}. The owner was asked on the phone's screen; run phone-mod wait ${d.mod ? d.mod.id : "<id>"}`);
+  if (d.code === "refused") throw new Exit(EXIT.no, msg);
+  throw new Exit(EXIT.refused, msg);
+}
+const must = (d) => { if (!d || d.ok === false) fail(d || {}); return d; };
+
+const readOr = (f) => { try { return fs.readFileSync(f, "utf8"); } catch { return ""; } };
+function readFile(f) {
+  if (f === "-") return fs.readFileSync(0, "utf8");
+  try { return fs.readFileSync(f, "utf8"); } catch (e) { throw new Exit(EXIT.usage, `can't read ${f}: ${e.code || e.message}`); }
+}
+const targets = (t) => (t ? t.split(",").map((x) => x.trim()).filter(Boolean) : undefined);
+function asked(o) {
+  const agent = process.env.PHONE_AGENT || undefined;
+  return o.asked || agent ? { asked: { ...(o.asked ? { prompt: o.asked } : {}), ...(agent ? { agent } : {}) } } : {};
+}
+// the code fields of edit and check: --css, --script, or one FILE by its extension
+function codeOf(o, args) {
+  const out = {};
+  if (o.css !== undefined) out.css = readFile(o.css);
+  if (o.script !== undefined) out.script = readFile(o.script);
+  if (args[0] !== undefined) { if (/\.m?js$/.test(args[0])) out.script = readFile(args[0]); else out.css = readFile(args[0]); }
+  return out;
+}
+const out = (s) => process.stdout.write(s + "\n");
+const json = (d) => out(JSON.stringify(d, null, 1));
+
+function state(m) {
+  if (m.unsupported) return "not on this OS";
+  if (m.enabled) return m.watching ? "on (watched)" : "on";
+  if (m.needsOk) return m.okWaiting ? "waiting for OK (locked)" : "needs OK";
+  if (m.suspended) return "off by safe mode";
+  return "off";
+}
+const kinds = (m) => (m.kinds || [m.kind]).join("+");
+
+// ---- commands ----
+const CMD = {
+  async list(o) {
+    const d = must(await api("GET", "/api/mods"));
+    if (o.json) return json(d);
+    if (d.stock) out(d.forced ? "Stock look is forced on (STOCK file or PHONE_MODS=off): no mod is shown." : "Stock look is on: no mod is shown.");
+    if (!d.mods.length) return out("No mods.");
+    const w = Math.max(...d.mods.map((m) => m.id.length), 2);
+    for (const m of d.mods) out(`${m.id.padEnd(w)}  ${kinds(m).padEnd(10)}  ${state(m).padEnd(16)}  ${m.name}`);
+  },
+
+  async show(o, [id]) {
+    if (!id) throw new Exit(EXIT.usage, "usage: phone-mod show <id> [--code]");
+    const d = must(await api("GET", "/api/mods/" + encodeURIComponent(id)));
+    if (o.json) return json(d);
+    const m = d.mod;
+    out(`${m.name} (${m.id})`);
+    if (m.description) out(m.description);
+    out(`State: ${state(m)}${m.okLevel ? `, runs code (OK level ${m.okLevel})` : ""}`);
+    for (const p of m.bundle || []) out(`Part: ${p.kind}${p.targets ? " on " + p.targets.join(", ") : ""}${p.access ? `, access ${p.access}` : ""}${p.permissions && p.permissions.length ? `, permissions ${p.permissions.join(", ")}` : ""}`);
+    if (m.statusNote) out(`${m.statusNote.text}: ${m.statusNote.left.join("; ")}`);
+    if (m.suspended) out(`Switched off ${m.suspended.at} by ${m.suspended.by || "safe mode"}: ${m.suspended.reason}`);
+    if (m.createdBy && m.createdBy.prompt) out(`Asked: "${m.createdBy.prompt}"${m.createdBy.agent ? " (" + m.createdBy.agent + ")" : ""}`);
+    if (m.updatedBy && m.updatedBy.prompt) out(`Last change asked: "${m.updatedBy.prompt}"`);
+    if (m.assets && m.assets.length) out(`Assets: ${m.assets.map((a) => a.path).join(", ")}`);
+    if (o.code) {
+      if (m.css) out("\n/* mod.css */\n" + m.css.trimEnd());
+      if (m.script) out("\n// mod.js\n" + m.script.trimEnd());
+    }
+  },
+
+  async hooks(o, [page]) {
+    const d = must(await api("GET", "/api/mods/hooks" + (page ? "?page=" + encodeURIComponent(page) : "")));
+    if (o.json) return json(d);
+    out(`Mods API ${d.apiVersion}. Select parts in css with [data-part="NAME"]; prefer the theme variables (var(--accent), var(--text)).`);
+    out("\nParts:");
+    for (const [k, v] of Object.entries(d.parts || {})) out(`  ${k.padEnd(20)} ${v.about || v.name} (${(v.pages || []).join(", ")})`);
+    const sec = (title, obj, f) => { const e = Object.entries(obj || {}); if (e.length) { out(`\n${title}:`); for (const [k, v] of e) out(`  ${k.padEnd(20)} ${f(v)}`); } };
+    sec("Slots (scripts add pieces here)", d.slots, (v) => v.piece || v.name);
+    sec("Reads (mod.get)", d.reads, (v) => v.name + (v.permission ? ` [${v.permission}]` : ""));
+    sec("Actions (mod.do)", d.actions, (v) => v.name + (v.permission ? ` [${v.permission}]` : ""));
+    sec("Permissions", d.permissions, (v) => v);
+  },
+
+  async status(o) {
+    const d = must(await api("GET", "/api/mods"));
+    const waiting = d.mods.filter((m) => m.needsOk), off = d.mods.filter((m) => m.suspended && !m.enabled);
+    if (o.json) return json({ ok: true, stock: d.stock, forced: d.forced, suspended: d.suspended, waitingForOk: waiting.map((m) => m.id), suspendedMods: off.map((m) => m.id), on: d.mods.filter((m) => m.enabled).length, total: d.mods.length });
+    out(`Stock look: ${d.stock ? (d.forced ? "on (forced)" : "on") : "off"}. ${d.mods.filter((m) => m.enabled).length} of ${d.mods.length} mods on.`);
+    if (waiting.length) out("Need the owner's OK: " + waiting.map((m) => `${m.id}${m.okWaiting ? " (waiting for unlock)" : ""}`).join(", "));
+    if (off.length) out("Switched off by safe mode: " + off.map((m) => `${m.id} (${m.suspended.reason})`).join("; "));
+    if (d.suspended && d.suspended.stock) out(`Safe mode turned the stock look on ${d.suspended.at}: ${d.suspended.reason}`);
+  },
+
+  async make(o, [kind, ...rest]) {
+    const file = rest[0];
+    if (kind === "service") return makeService(o, file);
+    if (kind === "patch") {
+      if (!o.name && !o.id) throw new Exit(EXIT.usage, "--name is required");
+      if (o["from-diff"] !== undefined) {
+        const d = must(await api("POST", "/api/mods/patch", { ...(o.id ? { id: o.id } : {}), ...(o.name ? { name: o.name } : {}), diff: readFile(o["from-diff"]),
+          ...(o.desc ? { description: o.desc } : {}), ...asked(o), ...(o.off ? { enabled: false } : {}), ...(o["dry-run"] ? { dryRun: true } : {}) }));
+        if (o.json) return json(d);
+        if (d.dryRun) return out(`OK: the diff fits ${d.files.join(", ")}; nothing saved.`);
+        out(`${o.id ? "Changed" : "Made"} ${d.mod.id} ("${d.mod.name}") from ${d.files.join(", ")}, ${d.mod.enabled ? "on" : "off"}.`);
+        if (d.needsOk) out(`It changes the OS's code, so it is off until the owner allows it: phone-mod enable ${d.mod.id} asks on the phone's screen.`);
+        return;
+      }
+      return capture(o, rest, { id: o.id, name: o.name });
+    }
+    if (!["css", "script"].includes(kind)) throw new Exit(EXIT.usage, kind ? `make ${kind} is not built: css, script, patch and service are` : "usage: phone-mod make css|script|patch|service --name N FILE");
+    if (!o.name) throw new Exit(EXIT.usage, "--name is required");
+    if (file === undefined) throw new Exit(EXIT.usage, "give the file (or - for stdin)");
+    const b = { name: o.name, [kind]: readFile(file), ...(o.desc ? { description: o.desc } : {}), ...(o.target ? { targets: targets(o.target) } : {}), ...asked(o) };
+    if (o.off) b.enabled = false;
+    if (kind === "script") { if (o.access) b.access = o.access; if (o.permission.length) b.permissions = o.permission; }
+    const d = must(await api("POST", "/api/mods", b));
+    if (o.json) return json(d);
+    out(`Made ${d.mod.id} ("${d.mod.name}"), ${d.mod.enabled ? "on" : "off"}.`);
+    if (d.stock) out("Stock look is on, so it isn't shown until the owner turns Stock look off in the Mods app.");
+    if (d.needsOk) out(`It runs code, so it is off until the owner allows it: phone-mod enable ${d.mod.id} asks on the phone's screen.`);
+  },
+
+  async edit(o, [id, ...rest]) {
+    if (!id) throw new Exit(EXIT.usage, "usage: phone-mod edit <id> [--name N] [--desc D] [--target T] [FILE]");
+    const b = { ...codeOf(o, rest), ...(o.name ? { name: o.name } : {}), ...(o.desc !== undefined ? { description: o.desc } : {}), ...(o.target ? { targets: targets(o.target) } : {}), ...asked(o) };
+    if (o.access) b.access = o.access;
+    if (o.permission.length) b.permissions = o.permission;
+    const d = must(await api("POST", "/api/mods/" + encodeURIComponent(id), b));
+    if (o.json) return json(d);
+    out(`Changed ${d.mod.id}, ${d.mod.enabled ? "on" : "off"}.`);
+    if (d.needsOk) out(`Its code changed, so it is off until the owner allows this version: phone-mod enable ${d.mod.id}`);
+  },
+
+  async check(o, args) {
+    const id = args[0] && !fs.existsSync(args[0]) && /^[a-z0-9][a-z0-9-]{0,47}$/.test(args[0]) ? args.shift() : null;
+    const b = { ...codeOf(o, args), dryRun: true, ...(o.target ? { targets: targets(o.target) } : {}) };
+    if (o.access) b.access = o.access;
+    if (o.permission.length) b.permissions = o.permission;
+    let cur = null;
+    if (id) cur = must(await api("GET", "/api/mods/" + encodeURIComponent(id))).mod;
+    else { b.name = o.name || "check"; if (b.css === undefined && b.script === undefined) throw new Exit(EXIT.usage, "usage: phone-mod check [<id>] [FILE]"); }
+    if (cur && cur.unsupported) throw new Exit(EXIT.refused, `${id} has ${cur.unsupported.join(", ")} parts, which this OS can't run`);
+    const d = must(await api("POST", id ? "/api/mods/" + encodeURIComponent(id) : "/api/mods", b));
+    if (o.json) return json({ ...d, ...(cur ? { state: state(cur) } : {}) });
+    out(`OK: ${d.kinds.join(" and ")} for ${d.targets.join(", ")}${d.needsOk ? "; runs code, so it needs the owner's OK" : ""}.`);
+    if (cur && cur.suspended && !cur.enabled) { out(`Switched off by safe mode: ${cur.suspended.reason}`); throw new Exit(EXIT.suspended); }
+  },
+
+  // A patch mod that no longer fits: the OS's change and the mod's, file by file, and the merge written into ~/phone
+  // with conflict markers for the agent to fix; --save captures the fixed files back into the mod.
+  async rebase(o, [id]) {
+    if (!id) throw new Exit(EXIT.usage, "usage: phone-mod rebase <id> [--save]");
+    const d = must(await api("GET", `/api/mods/${encodeURIComponent(id)}/rebase`));
+    if (o.save) {
+      const paths = d.files.map((f) => f.path);
+      const marked = paths.filter((p) => /^(<{7}|>{7}) /m.test(readOr(path.join(TREE, p))));
+      if (marked.length) throw new Exit(EXIT.refused, `conflict markers are still in ${marked.join(", ")}: fix them first`);
+      return capture(o, paths, { id: d.id });
+    }
+    if (o.json) return json(d);
+    out(`${d.name} (${d.id}): ${d.state === "suspended" ? d.reason : d.state === "kept" ? "fits the OS as it is now" : d.state === "rebased" ? "fits after a clean merge (the phone fits it by itself)" : d.reason || d.state}`);
+    const dirty = treeChanges(d.files.map((f) => f.path)).modified;
+    if (dirty.length) throw new Exit(EXIT.refused, `${dirty.join(", ")} already has edits in ${TREE}: save or undo them first (git diff)`);
+    let wrote = 0;
+    for (const f of d.files) {
+      out(`\n== ${f.path} (${f.plain})`);
+      if (f.stock == null) { out("The OS no longer has this file: the mod's change can't be carried over; tell the owner, or delete the mod when they ask."); continue; }
+      if (f.fits) { out("Unchanged by the OS: the mod's change still fits."); continue; }
+      out("-- what the OS changed since the mod was made:");
+      process.stdout.write(diffText(f.base, f.stock, "the mod's base\n+++ the OS now"));
+      out("-- what the mod changes:");
+      process.stdout.write(diffText(f.base, f.changed, "the mod's base\n+++ the mod"));
+      fs.writeFileSync(path.join(TREE, f.path), f.merged);
+      wrote++;
+      out(f.conflict ? `Wrote the merge into ${f.path} with conflict markers (<<<<<<< the OS now ... >>>>>>> the mod): keep what both need.` : `Wrote the merge into ${f.path}; it merges cleanly, check it.`);
+    }
+    if (wrote) out(`\nThen check the screen and run: phone-mod rebase ${d.id} --save (it puts the stock files back). The owner gives the OK again.`);
+  },
+
+  async adopt(o) { return adopt(o); },
+
+  async enable(o, [id]) { return toggle(o, id, true); },
+  async disable(o, [id]) { return toggle(o, id, false); },
+
+  async delete(o, [id]) {
+    if (!id) throw new Exit(EXIT.usage, "usage: phone-mod delete <id> --yes");
+    if (!o.yes) throw new Exit(EXIT.refused, "delete can't be undone: add --yes, and only when the owner asked to remove the mod");
+    const d = must(await api("POST", `/api/mods/${encodeURIComponent(id)}/delete`, {}));
+    return o.json ? json(d) : out(`Deleted ${d.id}.`);
+  },
+
+  async stock(o, [v]) {
+    if (!["on", "off"].includes(v)) throw new Exit(EXIT.usage, "usage: phone-mod stock on|off");
+    const d = must(await api("POST", "/api/mods/stock", { on: v === "on" }));
+    return o.json ? json(d) : out(`Stock look ${d.stock ? "on" : "off"}.`);
+  },
+
+  async wait(o, [id]) {
+    if (!id) throw new Exit(EXIT.usage, "usage: phone-mod wait <id> [--timeout S]");
+    const until = Date.now() + Math.max(1, Number(o.timeout) || 300) * 1000;
+    const start = Date.now();
+    let said = "";
+    const say = (s) => { if (s !== said && !o.json) process.stderr.write(s + "\n"); said = s; };
+    for (;;) {
+      const m = must(await api("GET", "/api/mods/" + encodeURIComponent(id))).mod;
+      if (m.okRefusedAt && m.okRefusedAt >= start - 1000) throw new Exit(EXIT.no, "the owner said Don't allow");
+      if (!m.enabled && m.suspended && Date.parse(m.suspended.at) >= start - 1000) throw new Exit(EXIT.suspended, `switched off by safe mode: ${m.suspended.reason}`);
+      if (m.enabled && !m.needsOk && !m.watching) { if (o.json) json({ ok: true, id: m.id, enabled: true }); else out(`${m.id} is on.`); return; }
+      if (!m.enabled && !m.needsOk) throw new Exit(EXIT.refused, `${m.id} is off: phone-mod enable ${m.id}`);
+      say(m.needsOk ? (m.okWaiting ? "Waiting for the owner to unlock the phone and allow it..." : "Waiting for the owner's OK on the phone...") : "On; watching that the screens stay healthy...");
+      if (Date.now() > until) {
+        if (m.needsOk) throw new Exit(EXIT.waiting, "still waiting for the owner's OK");
+        if (o.json) json({ ok: true, id: m.id, enabled: true, watching: true }); else out(`${m.id} is on (the safe-mode watch is still running).`);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, Math.min(2000, Math.max(50, until - Date.now()))));
+    }
+  },
+
+  async export(o, ids) {
+    const q = [...(ids.length ? ["id=" + ids.map(encodeURIComponent).join(",")] : []), ...(o["with-request"] ? ["request=1"] : [])];
+    const d = must(await api("GET", "/api/mods/export" + (q.length ? "?" + q.join("&") : "")));
+    const text = JSON.stringify(d, null, 1) + "\n";
+    if (!o.o) return process.stdout.write(text);
+    fs.writeFileSync(o.o, text);
+    out(`Wrote ${d.mods.length} mod${d.mods.length === 1 ? "" : "s"} to ${o.o}.`);
+  },
+
+  async import(o, [file]) {
+    if (!file) throw new Exit(EXIT.usage, "usage: phone-mod import FILE|- [--enable]");
+    let blob;
+    try { blob = JSON.parse(readFile(file)); } catch (e) { if (e instanceof Exit) throw e; throw new Exit(EXIT.refused, "not JSON"); }
+    if (o.preview) {
+      const p = must(await api("POST", "/api/mods/import/preview", { blob }));
+      if (o.json) return json(p);
+      out(`A version ${p.version} mods file${p.made ? `, made on ${p.made}` : ""}; this phone is ${p.yours}.`);
+      for (const m of p.mods) {
+        out(`${m.ok ? "  ok " : "  NO "} ${m.name} (${m.kinds.join(", ") || "?"})${m.ok ? "" : ": " + m.error}`);
+        if (m.ok && m.files) for (const f of m.files) out(`       changes ${f.path} (${f.name})${m.rebased.includes(f.path) ? ", fitted to this phone's version" : ""}`);
+        if (m.ok && m.permissions.length) out(`       permissions: ${m.permissions.join(", ")}`);
+      }
+      return;
+    }
+    const d = must(await api("POST", "/api/mods/import", { blob, enable: o.enable === true }));
+    if (o.json) return json(d);
+    out(`Imported ${d.imported.join(", ")}${o.enable ? "" : " (switched off)"}.`);
+    for (const x of d.refused || []) out(`Not imported: ${x.name}: ${x.error}`);
+  },
+
+  async backup(o) {
+    const d = must(await api("POST", "/api/mods/backup", { ...(o.o ? { path: path.resolve(o.o) } : {}), includeApps: !o["no-apps"] }));
+    if (o.json) return json(d);
+    out(`Backed up ${d.mods.length} mod${d.mods.length === 1 ? "" : "s"} and ${d.apps.length} user app${d.apps.length === 1 ? "" : "s"} to ${d.path} (${(d.bytes / 1024).toFixed(1)} KB).`);
+  },
+
+  async restore(o, [file]) {
+    if (!file) throw new Exit(EXIT.usage, "usage: phone-mod restore FILE [--preview] [--no-apps] [--no-mods]");
+    const p = path.resolve(file);
+    if (o.preview) {
+      const d = must(await api("POST", "/api/mods/backup/inspect", { path: p }));
+      if (o.json) return json(d);
+      out(`Backup from ${d.created || "unknown"}${d.os ? ` (${d.os})` : ""}, ${(d.bytes / 1024).toFixed(1)} KB.`);
+      out(`  Mods (${d.mods.length}): ${d.mods.join(", ") || "none"}`);
+      out(`  User apps (${d.apps.length}): ${d.apps.join(", ") || "none"}`);
+      return;
+    }
+    const d = must(await api("POST", "/api/mods/backup/restore", { path: p, mods: !o["no-mods"], apps: !o["no-apps"] }));
+    if (o.json) return json(d);
+    const r = d.restored || { mods: [], apps: [] };
+    out(`Restored ${r.mods.length} mod${r.mods.length === 1 ? "" : "s"} and ${r.apps.length} user app${r.apps.length === 1 ? "" : "s"}.`);
+    if (d.updateCheck && d.updateCheck.line) out(d.updateCheck.line);
+  },
+};
+
+async function toggle(o, id, on) {
+  if (!id) throw new Exit(EXIT.usage, `usage: phone-mod ${on ? "enable" : "disable"} <id>`);
+  const d = await api("POST", `/api/mods/${encodeURIComponent(id)}/enable`, { enabled: on });
+  if (o.json && d.ok !== false) return json(d);
+  must(d);
+  out(`${d.mod.id} is ${d.mod.enabled ? "on" : "off"}.${d.stock && on ? " Stock look is on, so it isn't shown until the owner turns Stock look off." : ""}`);
+}
+
+async function main() {
+  const { opts, args } = parse(process.argv.slice(2));
+  const cmd = args.shift();
+  if (!cmd || opts.help || cmd === "help") { out(HELP); return; }
+  if (!Object.hasOwn(CMD, cmd)) throw new Exit(EXIT.usage, `unknown command ${cmd}: phone-mod --help lists them`);
+  await CMD[cmd](opts, args);
+}
+
+main().then(() => process.exit(0), (e) => {
+  if (e instanceof Exit) { if (e.message) process.stderr.write(`phone-mod: ${e.message}\n`); process.exit(e.code); }
+  process.stderr.write(`phone-mod: ${e.stack || e}\n`);
+  process.exit(1);
+});

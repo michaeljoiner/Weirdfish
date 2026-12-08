@@ -1,0 +1,48 @@
+From: hygiene lane <draft>
+Subject: [PATCH] clk: qcom: clk-alpha-pll: do not reconfigure a running Lucid OLE PLL
+
+clk_lucid_evo_pll_configure() returns early when the bootloader left the
+PLL running, because RCGs fed by it would lock up once the PLL output is
+cut. clk_lucid_ole_pll_configure() has no such check: it rewrites L and
+the config registers, clears OUTCTRL and puts the PLL into STANDBY.
+
+On SM8475 (dispcc-sm8450 with the sm8475 compatible) the bootloader shows
+its splash from the display PLLs. dispcc probe configures disp_cc_pll0/1
+with the OLE helper, then qcom_cc_really_probe() registers
+disp_cc_mdss_mdp_clk_src, whose shared-RCG init parks it on XO. The old
+source is already off, so the switch never completes and every boot logs:
+
+  disp_cc_mdss_mdp_clk_src: rcg didn't update its configuration.
+  WARNING: drivers/clk/qcom/clk-rcg2.c:136 at update_config+0xd4/0xe4
+   clk_rcg2_shared_disable <- clk_rcg2_shared_init <- __clk_register
+   <- devm_clk_register_regmap <- qcom_cc_really_probe <- disp_cc_sm8450_probe
+
+(OnePlus 10T, every boot from #128 to #142; issue #386.)
+
+Apply the same rule as the Lucid EVO helper. Both PLL types share the
+mode/opmode layout that trion_pll_is_enabled() reads.
+
+Draft (hygiene lane, 2026-10-18). Not compiled; passes git apply --check on
+the #142 tree. Expected on the boot: no "rcg didn't update" WARN, the panel
+still comes up from the splash, clk_summary disp_cc_pll0 rate as before.
+Other OLE users on this phone (gpucc and camcc for sm8475) configure PLLs
+the bootloader leaves off, so they take the same path as today.
+---
+--- a/drivers/clk/qcom/clk-alpha-pll.c
++++ b/drivers/clk/qcom/clk-alpha-pll.c
+@@ -2373,6 +2373,15 @@
+ {
+ 	u32 lval = config->l;
+ 
++	/*
++	 * If the bootloader left the PLL enabled it's likely that there are
++	 * RCGs that will lock up if we disable the PLL below.
++	 */
++	if (trion_pll_is_enabled(pll, regmap)) {
++		pr_debug("Lucid OLE PLL is already enabled, skipping configuration\n");
++		return;
++	}
++
+ 	lval |= TRION_PLL_CAL_VAL << LUCID_EVO_PLL_CAL_L_VAL_SHIFT;
+ 	lval |= TRION_PLL_CAL_VAL << LUCID_OLE_PLL_RINGOSC_CAL_L_VAL_SHIFT;
+ 	clk_alpha_pll_write_config(regmap, PLL_L_VAL(pll), lval);

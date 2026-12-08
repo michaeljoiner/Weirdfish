@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 19:44:00 -0700
+Subject: [PATCH] ASoC: qcom: audioreach: send topology module config for any
+ module
+
+The topology can carry a SET_CFG parameter blob per module
+(SND_SOC_AR_TPLG_MODULE_CFG_TYPE private data, kept in module->data), but
+audioreach_set_media_format() only sends it for MODULE_ID_SMECNS_V2, and
+audioreach_set_module_config() dereferences module->data without a check.
+
+Send the blob for every module the driver has no code of its own for, so
+vendor modules loaded through AMDB (the NXP TFA SpeakerBoost RX and TX
+modules on the OnePlus 10T) get their static parameters at each prepare
+from the topology alone. Modules without a blob are untouched, and the
+current ovaltine topologies carry none, so nothing changes until a
+topology adds one.
+
+---
+ sound/soc/qcom/qdsp6/audioreach.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -837,8 +837,13 @@
+ 					const struct audioreach_module *module,
+ 					const struct audioreach_module_config *cfg)
+ {
+-	int size = le32_to_cpu(module->data->size);
++	int size;
+ 	void *p;
++
++	if (!module->data)
++		return 0;
++
++	size = le32_to_cpu(module->data->size);
+ 
+ 	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(size, APM_CMD_SET_CFG, 0);
+ 	if (IS_ERR(pkt))
+@@ -1533,7 +1538,12 @@
+ 		break;
+ 
+ 	default:
+-		rc = 0;
++		/*
++		 * Modules the driver has no code for (vendor modules loaded
++		 * through AMDB, for example) can still be configured: send the
++		 * parameter blob the topology carries for them, if any.
++		 */
++		rc = audioreach_set_module_config(graph, module, cfg);
+ 	}
+ 
+ 	return rc;

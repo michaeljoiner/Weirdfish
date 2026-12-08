@@ -1,0 +1,84 @@
+<!doctype html>
+<!-- The phone browser's built-in new tab page (bg.js opens it when "New tab page" is set to it, and instead of the
+     chosen page when that cannot be reached: "#offline"). Works with no connection. A plain search pill that names
+     the search engine (opens the address editor in bar.py; mic = the phone's dictation), the sites used most as round
+     icons, "Continue with this tab" (the tab in front before this one), tabs from the last run that were not
+     reopened, bookmarks. No third-party logo or wordmark (owner 2026-11-25; it drew "Google" in Google's colours
+     before): with Google as the search engine two text buttons of its services show (AI Mode, and the camera that
+     sends a photo to Google Lens). Theme colours and fonts come from the shell; text size needs nothing here
+     (Chromium already draws pages at Settings > Text size). -->
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>New tab</title>
+<link rel="stylesheet" href="http://127.0.0.1:7777/theme/fonts.css">
+<link rel="stylesheet" href="http://127.0.0.1:7777/theme/theme.css">
+<style>
+  html, body { margin: 0; min-height: 100%; background: var(--bg, #0a0a0b); color: var(--text, #ededea);
+    font-family: var(--font, sans-serif); -webkit-tap-highlight-color: transparent; }
+  main { padding: 0 16px 28px; max-width: 600px; margin: 0 auto; box-sizing: border-box; }
+  button { font: inherit; color: inherit; border: 0; background: none; cursor: pointer; }
+  .note { margin: 20px 4px 0; font-size: 14px; line-height: 1.4; color: var(--text-dim, #8e8e94); text-align: center; }
+  .search { margin-top: 48px; display: flex; align-items: center; gap: 10px; height: 56px; padding: 0 6px 0 18px; border-radius: var(--radius-pill, 999px);
+    background: var(--surface-2, #1e1e21); }
+  .search .ph { flex: 1; min-width: 0; text-align: left; height: 100%; font-size: 17px; color: var(--text-dim, #8e8e94);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .search .ic { width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; flex: none; }
+  .search .ic:active { background: var(--surface-3, #29292d); }
+  .g { display: inline-block; width: 24px; height: 24px; background: currentColor; flex: none;
+    -webkit-mask: var(--g) center / contain no-repeat; mask: var(--g) center / contain no-repeat; }
+  .g.mic { --g: url(ntp-mic.png); } .g.cam { --g: url(ntp-camera.png); } .g.find { --g: url(ntp-search.png); color: var(--text-dim, #8e8e94); }
+  .g.ai { --g: url(ntp-sparkle.png); width: 20px; height: 20px; }
+  /* whole chips wrap, their words never do ("AI Mode" broke into two lines at 400 px, 2026-11-25) */
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin: 16px 0 28px; }
+  .chip { display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 16px; white-space: nowrap; border-radius: var(--radius-pill, 999px);
+    background: var(--surface, #131315); border: 1px solid var(--border-2, #2a2a2e); font-size: 15px; color: var(--text, #ededea);
+    text-decoration: none; }
+  .chip:active { background: var(--surface-3, #29292d); }
+  .card { background: var(--surface, #131315); border-radius: var(--radius-card, 24px); padding: 16px 8px; margin-bottom: 16px; }
+  .sites { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px 4px; }
+  .site { display: flex; flex-direction: column; align-items: center; gap: 8px; color: inherit; text-decoration: none; min-height: 44px; }
+  .site .ic { width: 52px; height: 52px; border-radius: 50%; background: var(--surface-2, #1e1e21); display: grid; place-items: center; }
+  .site .ic img { width: 28px; height: 28px; border-radius: 6px; }
+  .site .t { font-size: 13px; max-width: 76px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim-2, var(--text, #ededea)); }
+  .site:active .ic { background: var(--surface-3, #29292d); }
+  h2 { font-size: 15px; font-weight: 600; color: var(--text, #ededea); margin: 0 8px 12px; }
+  .cont { display: flex; align-items: center; gap: 14px; padding: 4px 8px; color: inherit; text-decoration: none; min-height: 72px; }
+  .cont .th { width: 72px; height: 72px; border-radius: var(--radius-sm, 12px); background: var(--surface-2, #1e1e21) center / cover no-repeat;
+    flex: none; display: grid; place-items: center; }
+  .cont .th img { width: 32px; height: 32px; }
+  .cont .rt { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+  .cont .t { font-size: 16px; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .cont .h { font-size: 13px; color: var(--text-dim, #8e8e94); display: flex; align-items: center; gap: 6px; }
+  .cont .h img { width: 16px; height: 16px; }
+  .cont:active { opacity: 0.6; }
+  .oh { display: flex; align-items: center; justify-content: space-between; margin: 0 0 4px; }
+  .oh h2 { margin: 0 8px; }
+  .oh button { min-height: 44px; padding: 0 12px; color: var(--accent, #8ab4f8); font-size: 15px; font-weight: 600; }
+  a.row { display: flex; align-items: center; gap: 14px; padding: 8px; min-height: 56px; box-sizing: border-box; color: inherit;
+    text-decoration: none; border-radius: var(--radius-sm, 12px); }
+  a.row img { width: 24px; height: 24px; flex: none; }
+  a.row .rt { display: flex; flex-direction: column; min-width: 0; }
+  a.row .t { font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  a.row .h { font-size: 13px; color: var(--text-dim, #8e8e94); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  a.row:active { background: var(--surface-2, #1e1e21); }
+  [hidden] { display: none !important; }
+</style>
+<main>
+  <div class="note" id="offline" hidden></div>
+  <div class="search">
+    <span class="g find"></span>
+    <button class="ph" id="go" type="button">Search or type URL</button>
+    <button class="ic" id="mic" type="button" aria-label="Search by voice"><span class="g mic"></span></button>
+    <button class="ic" id="lens" type="button" aria-label="Search with a photo (Google Lens)" hidden><span class="g cam"></span></button>
+  </div>
+  <div class="chips">
+    <a class="chip" id="ai" href="https://www.google.com/search?udm=50" hidden><span class="g ai"></span>AI Mode</a>
+    <a class="chip" href="history.html">History</a>
+    <a class="chip" href="bookmarks.html">Bookmarks</a>
+  </div>
+  <div class="card" id="top" hidden><div class="sites"></div></div>
+  <div class="card" id="cont" hidden><h2>Continue with this tab</h2><a class="cont" href="#"><span class="th"></span><span class="rt"><span class="t"></span><span class="h"><img alt=""><span></span></span></span></a></div>
+  <div class="card" id="older" hidden></div>
+  <div class="card" id="marks" hidden><div class="oh"><h2>Bookmarks</h2><a class="chip" style="height:36px;padding:0 12px;border:0;background:none;color:var(--accent,#8ab4f8);font-weight:600" href="bookmarks.html">See all</a></div><div class="rows"></div></div>
+  <form id="lensform" method="POST" enctype="multipart/form-data" hidden><input type="file" name="encoded_image" accept="image/*"></form>
+</main>
+<script src="newtab.js"></script>

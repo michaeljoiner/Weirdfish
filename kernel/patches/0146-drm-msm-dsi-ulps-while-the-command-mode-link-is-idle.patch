@@ -1,0 +1,341 @@
+From: hwio lane (2026-10-30)
+Subject: [PATCH] drm/msm/dsi: put the lanes in ULPS while the command mode link is idle (msm.dsi_ulps)
+
+DRAFT (hwio lane, issue #280/#383). Never run. Needs 0004 (dsi_link_idle) and its #157 form of dsi_host.c.
+Default off: msm.dsi_ulps=0.
+
+Stock has qcom,ulps-enabled on the panel. Downstream (OnePlusOSS oneplus/sm8475_v_15.0.0_oneplus_10t,
+vendor/qcom/opensource/display-drivers/msm/dsi/: dsi_display.c dsi_pre_clkoff_cb/dsi_post_clkon_cb,
+dsi_phy.c dsi_phy_set_ulps, dsi_phy_hw_v4_0.c ulps_request/ulps_exit, copies in kernel/drafts/dsi/src/downstream-*)
+does ULPS in the PHY on this SoC (the controller's LANE_CTRL ULPS bits are not used when the PHY handles it):
+  enter: wait for stop state (PHY CMN_LANE_STATUS1), CMN_LANE_CTRL1 = lane mask (bits 0-3 data, 4 clock),
+         100 us, LPRX off on the data lane 0, check CMN_LANE_STATUS0 bits clear;
+  exit:  LPRX on, CMN_LANE_CTRL2 = mask, 1 ms, CTRL1 = 0, CTRL2 = 0, CTRL3 = mask then 0 (force stop state), 100 us.
+Order downstream: enter after the HS clocks and PLL are stopped (link LP clock still on), exit after the HS clocks
+are running again. This patch does the same inside msm_dsi_host_link_idle(): enter after the clocks stop, exit in
+dsi_link_idle_exit(), and around every DCS transfer (xfer_prepare leaves ULPS, xfer_restore enters it again if the
+link is still idle), because LP writes and reads need active lanes and LPRX. power_off leaves ULPS through
+dsi_link_idle_exit() before the controller is disabled.
+
+Limits: D-PHY only, non-continuous clock panels only (the RM692E5 driver sets MIPI_DSI_CLOCK_NON_CONTINUOUS);
+the continuous-clock bits (CTRL1 bits 5,6, force_clk_lane_hs) are not handled. The register meanings come from
+downstream source, not from a datasheet. No clamps, no PHY idle power off (that is the next step of #383).
+Base: dsi_host.c from the #157 tree; the phy files and dsi.h were taken from mainline master, so
+`git apply --check` against the real tree is needed (hunks around set_continuous_clock and the 7nm cfg ops).
+
+What to check after boot with msm.dsi_link_idle=1 msm.dsi_ulps=1 on the cmdline: no "ULPS:" error lines; the
+screen wakes and updates (dpms off/on, AOD, a swipe at 120 Hz); brightness writes and reads (actual_brightness)
+still work while the screen is idle; A/B power with tools/panel/displayab.sh (same boot, flip dsi_ulps 0/1).
+If the first frame after idle is late or garbled, drop dsi_ulps first.
+
+Signed-off-by: (hwio lane draft, not for submission as is)
+---
+diff --git a/drivers/gpu/drm/msm/dsi/dsi.h b/drivers/gpu/drm/msm/dsi/dsi.h
+--- a/drivers/gpu/drm/msm/dsi/dsi.h	2026-10-30 14:46:58
++++ b/drivers/gpu/drm/msm/dsi/dsi.h	2026-10-30 14:46:58
+@@ -150,6 +150,7 @@
+ int msm_dsi_phy_pll_restore_state(struct msm_dsi_phy *phy);
+ void msm_dsi_phy_snapshot(struct msm_disp_state *disp_state, struct msm_dsi_phy *phy);
+ bool msm_dsi_phy_set_continuous_clock(struct msm_dsi_phy *phy, bool enable);
++int msm_dsi_phy_ulps(struct msm_dsi_phy *phy, bool enable, u32 lanes);
+ 
+ #endif /* __DSI_CONNECTOR_H__ */
+ 
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c	2026-10-30 14:46:58
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c	2026-10-30 14:47:29
+@@ -200,10 +200,16 @@
+ 	bool registered;
+ 	bool power_on;
+ 	bool link_idle;		/* HS link clocks and PLL stopped, command mode idle */
++	struct msm_dsi_phy *phy;
++	bool ulps;		/* lanes in ULPS (only while link_idle) */
++	bool ulps_xfer;		/* ULPS left for a DCS transfer, re-enter at restore */
+ 	bool enabled;
+ 	int irq;
+ };
+ 
++static void dsi_ulps_enter(struct msm_dsi_host *msm_host);
++static void dsi_ulps_exit(struct msm_dsi_host *msm_host);
++
+ static inline u32 dsi_read(struct msm_dsi_host *msm_host, u32 reg)
+ {
+ 	return readl(msm_host->ctrl_base + reg);
+@@ -2250,6 +2256,10 @@
+ 	cfg_hnd->ops->link_clk_set_rate(msm_host);
+ 	cfg_hnd->ops->link_clk_enable(msm_host);
+ 
++	/* LP commands need active lanes: leave ULPS now, back in at xfer_restore */
++	msm_host->ulps_xfer = msm_host->ulps;
++	dsi_ulps_exit(msm_host);
++
+ 	/* TODO: vote for bus bandwidth */
+ 
+ 	if (!(msg->flags & MIPI_DSI_MSG_USE_LPM))
+@@ -2279,6 +2289,11 @@
+ 
+ 	/* TODO: unvote for bus bandwidth */
+ 
++	/* link_idle false: the DPU restarted the link meanwhile, stay active */
++	if (msm_host->ulps_xfer && msm_host->link_idle)
++		dsi_ulps_enter(msm_host);
++	msm_host->ulps_xfer = false;
++
+ 	cfg_hnd->ops->link_clk_disable(msm_host);
+ 	pm_runtime_put(&msm_host->pdev->dev);
+ }
+@@ -2568,6 +2583,7 @@
+ 	}
+ 
+ 	msm_host->byte_intf_clk_div_2 = phy_shared_timings->byte_intf_clk_div_2;
++	msm_host->phy = phy;
+ 
+ 	msm_dsi_sfpb_config(msm_host, true);
+ 
+@@ -2621,6 +2637,42 @@
+ module_param_named(dsi_link_idle, dsi_link_idle_enabled, bool, 0644);
+ MODULE_PARM_DESC(dsi_link_idle, "Stop the DSI HS link clocks and PLL while a command mode panel is idle");
+ 
++/*
++ * ULPS while the link is idle (issue #280/#383), on top of dsi_link_idle. Default off.
++ * Entered after the HS clocks and PLL are stopped, left once they run again, and around
++ * every DCS transfer (LP writes and reads need active lanes and LPRX), the order downstream
++ * uses (dsi_display.c pre/post clock callbacks). The PHY does the work on this SoC.
++ * Only for non-continuous clock panels and D-PHY.
++ */
++static bool dsi_ulps_enabled;
++module_param_named(dsi_ulps, dsi_ulps_enabled, bool, 0644);
++MODULE_PARM_DESC(dsi_ulps, "Put the DSI lanes in ULPS while the link is idle (needs dsi_link_idle)");
++
++static u32 dsi_ulps_lanes(struct msm_dsi_host *msm_host)
++{
++	return (BIT(msm_host->lanes) - 1) | BIT(4);
++}
++
++static void dsi_ulps_enter(struct msm_dsi_host *msm_host)
++{
++	if (!dsi_ulps_enabled || msm_host->ulps || !msm_host->phy || msm_host->cphy_mode ||
++	    !(msm_host->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS))
++		return;
++
++	if (!msm_dsi_phy_ulps(msm_host->phy, true, dsi_ulps_lanes(msm_host)))
++		msm_host->ulps = true;
++}
++
++static void dsi_ulps_exit(struct msm_dsi_host *msm_host)
++{
++	if (!msm_host->ulps)
++		return;
++
++	if (msm_dsi_phy_ulps(msm_host->phy, false, dsi_ulps_lanes(msm_host)))
++		pr_err("%s: lanes did not leave ULPS\n", __func__);
++	msm_host->ulps = false;
++}
++
+ static int dsi_link_idle_exit(struct msm_dsi_host *msm_host)
+ {
+ 	int ret;
+@@ -2641,6 +2693,7 @@
+ 	if (ret)
+ 		goto err_pixel;
+ 
++	dsi_ulps_exit(msm_host);
+ 	msm_host->link_idle = false;
+ 	return 0;
+ 
+@@ -2684,6 +2737,7 @@
+ 		clk_disable_unprepare(msm_host->byte_clk);
+ 		dev_pm_opp_set_rate(&msm_host->pdev->dev, 0);
+ 		msm_host->link_idle = true;
++		dsi_ulps_enter(msm_host);
+ 	} else {
+ 		ret = dsi_link_idle_exit(msm_host);
+ 		if (ret)
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c	2026-10-30 14:46:58
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c	2026-10-30 14:46:58
+@@ -816,6 +816,18 @@
+ }
+ 
+ /* Returns true if we have to clear DSI_LANE_CTRL.HS_REQ_SEL_PHY */
++/*
++ * Put the DSI lanes in ULPS or take them out (issue #280/#383). lanes: bits 0-3
++ * data lanes, bit 4 clock lane. Returns -EOPNOTSUPP when the PHY has no such op.
++ */
++int msm_dsi_phy_ulps(struct msm_dsi_phy *phy, bool enable, u32 lanes)
++{
++	if (!phy || !phy->cfg->ops.ulps)
++		return -EOPNOTSUPP;
++
++	return phy->cfg->ops.ulps(phy, enable, lanes);
++}
++
+ bool msm_dsi_phy_set_continuous_clock(struct msm_dsi_phy *phy, bool enable)
+ {
+ 	if (!phy || !phy->cfg->ops.set_continuous_clock)
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h	2026-10-30 14:46:58
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h	2026-10-30 14:46:58
+@@ -21,6 +21,7 @@
+ 	void (*save_pll_state)(struct msm_dsi_phy *phy);
+ 	int (*restore_pll_state)(struct msm_dsi_phy *phy);
+ 	bool (*set_continuous_clock)(struct msm_dsi_phy *phy, bool enable);
++	int (*ulps)(struct msm_dsi_phy *phy, bool enable, u32 lanes);
+ 	int (*parse_dt_properties)(struct msm_dsi_phy *phy);
+ };
+ 
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c	2026-10-30 14:46:58
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c	2026-10-30 14:46:58
+@@ -1192,6 +1192,63 @@
+ 	return 0;
+ }
+ 
++/*
++ * ULPS entry and exit for the lanes in "lanes" (bits 0-3 data, bit 4 clock), the
++ * sequence of downstream dsi_phy_hw_v4_0_ulps_request()/ulps_exit() (OnePlusOSS
++ * oneplus/sm8475_v_15.0.0_oneplus_10t, display-drivers/msm/dsi/dsi_phy_hw_v4_0.c).
++ * LANE_STATUS0 bits are set while a lane is active (downstream treats a lane as in
++ * ULPS when its bit is clear). UNVERIFIED on this phone: nothing has run it.
++ * Not for continuous-clock links (force_clk_lane_hs is not handled here).
++ */
++static int dsi_7nm_phy_ulps(struct msm_dsi_phy *phy, bool enable, u32 lanes)
++{
++	void __iomem *base = phy->base;
++	u32 val;
++	int ret;
++
++	lanes &= 0x1f;
++
++	if (enable) {
++		/* lanes must be in stop state first (downstream wait_for_lane_idle) */
++		ret = readl_poll_timeout(base + REG_DSI_7nm_PHY_CMN_LANE_STATUS1, val,
++					 (val & lanes) == lanes, 10, 100);
++		if (ret) {
++			DRM_DEV_ERROR(&phy->pdev->dev, "ULPS: lanes not in stop state, status1 %#x\n", val);
++			return ret;
++		}
++
++		writel(lanes, base + REG_DSI_7nm_PHY_CMN_LANE_CTRL1);	/* ULPS request */
++		usleep_range(100, 110);
++		dsi_phy_hw_v4_0_config_lpcdrx(phy, false);
++
++		val = readl(base + REG_DSI_7nm_PHY_CMN_LANE_STATUS0);
++		if (val & lanes) {
++			DRM_DEV_ERROR(&phy->pdev->dev, "ULPS: entry failed, status0 %#x\n", val);
++			dsi_7nm_phy_ulps(phy, false, lanes);
++			return -EIO;
++		}
++		return 0;
++	}
++
++	dsi_phy_hw_v4_0_config_lpcdrx(phy, true);
++
++	writel(lanes, base + REG_DSI_7nm_PHY_CMN_LANE_CTRL2);	/* ULPS exit request */
++	usleep_range(1000, 1010);
++	writel(0, base + REG_DSI_7nm_PHY_CMN_LANE_CTRL1);	/* clear request flags */
++	writel(0, base + REG_DSI_7nm_PHY_CMN_LANE_CTRL2);	/* clear exit flags */
++	/* force the lanes to stop state, as downstream does */
++	writel(lanes, base + REG_DSI_7nm_PHY_CMN_LANE_CTRL3);
++	writel(0, base + REG_DSI_7nm_PHY_CMN_LANE_CTRL3);
++	usleep_range(100, 110);
++
++	val = readl(base + REG_DSI_7nm_PHY_CMN_LANE_STATUS0);
++	if (!(val & lanes)) {
++		DRM_DEV_ERROR(&phy->pdev->dev, "ULPS: lanes stuck, status0 %#x\n", val);
++		return -EIO;
++	}
++	return 0;
++}
++
+ static bool dsi_7nm_set_continuous_clock(struct msm_dsi_phy *phy, bool enable)
+ {
+ 	void __iomem *base = phy->base;
+@@ -1285,6 +1342,7 @@
+ 		.save_pll_state = dsi_7nm_pll_save_state,
+ 		.restore_pll_state = dsi_7nm_pll_restore_state,
+ 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
++		.ulps = dsi_7nm_phy_ulps,
+ 	},
+ 	.min_pll_rate = 600000000UL,
+ #ifdef CONFIG_64BIT
+@@ -1328,6 +1386,7 @@
+ 		.save_pll_state = dsi_7nm_pll_save_state,
+ 		.restore_pll_state = dsi_7nm_pll_restore_state,
+ 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
++		.ulps = dsi_7nm_phy_ulps,
+ 	},
+ 	.min_pll_rate = 1000000000UL,
+ 	.max_pll_rate = 3500000000UL,
+@@ -1369,6 +1428,7 @@
+ 		.save_pll_state = dsi_7nm_pll_save_state,
+ 		.restore_pll_state = dsi_7nm_pll_restore_state,
+ 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
++		.ulps = dsi_7nm_phy_ulps,
+ 	},
+ 	.min_pll_rate = 600000000UL,
+ #ifdef CONFIG_64BIT
+@@ -1392,6 +1452,7 @@
+ 		.save_pll_state = dsi_7nm_pll_save_state,
+ 		.restore_pll_state = dsi_7nm_pll_restore_state,
+ 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
++		.ulps = dsi_7nm_phy_ulps,
+ 	},
+ 	.min_pll_rate = 600000000UL,
+ #ifdef CONFIG_64BIT
+@@ -1415,6 +1476,7 @@
+ 		.save_pll_state = dsi_7nm_pll_save_state,
+ 		.restore_pll_state = dsi_7nm_pll_restore_state,
+ 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
++		.ulps = dsi_7nm_phy_ulps,
+ 		},
+ 	.min_pll_rate = 600000000UL,
+ #ifdef CONFIG_64BIT
+@@ -1438,6 +1500,7 @@
+ 		.save_pll_state = dsi_7nm_pll_save_state,
+ 		.restore_pll_state = dsi_7nm_pll_restore_state,
+ 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
++		.ulps = dsi_7nm_phy_ulps,
+ 	},
+ 	.min_pll_rate = 600000000UL,
+ #ifdef CONFIG_64BIT
+@@ -1461,6 +1524,7 @@
+ 		.save_pll_state = dsi_7nm_pll_save_state,
+ 		.restore_pll_state = dsi_7nm_pll_restore_state,
+ 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
++		.ulps = dsi_7nm_phy_ulps,
+ 	},
+ 	.min_pll_rate = 600000000UL,
+ #ifdef CONFIG_64BIT
+@@ -1484,6 +1548,7 @@
+ 		.save_pll_state = dsi_7nm_pll_save_state,
+ 		.restore_pll_state = dsi_7nm_pll_restore_state,
+ 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
++		.ulps = dsi_7nm_phy_ulps,
+ 	},
+ 	.min_pll_rate = 600000000UL,
+ #ifdef CONFIG_64BIT
+@@ -1507,6 +1572,7 @@
+ 		.save_pll_state = dsi_7nm_pll_save_state,
+ 		.restore_pll_state = dsi_7nm_pll_restore_state,
+ 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
++		.ulps = dsi_7nm_phy_ulps,
+ 	},
+ 	.min_pll_rate = 600000000UL,
+ #ifdef CONFIG_64BIT
+@@ -1530,6 +1596,7 @@
+ 		.save_pll_state = dsi_7nm_pll_save_state,
+ 		.restore_pll_state = dsi_7nm_pll_restore_state,
+ 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
++		.ulps = dsi_7nm_phy_ulps,
+ 	},
+ 	.min_pll_rate = 600000000UL,
+ #ifdef CONFIG_64BIT
+@@ -1553,6 +1620,7 @@
+ 		.save_pll_state = dsi_7nm_pll_save_state,
+ 		.restore_pll_state = dsi_7nm_pll_restore_state,
+ 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
++		.ulps = dsi_7nm_phy_ulps,
+ 	},
+ 	.min_pll_rate = 600000000UL,
+ #ifdef CONFIG_64BIT

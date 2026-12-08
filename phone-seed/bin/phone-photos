@@ -1,0 +1,24 @@
+#!/bin/sh
+# phone-photos [FILE|file://URI]...: open the Photos app (docs/APPS.md, "Photos app"), on the first file when it
+# lies in ~/Pictures, ~/Videos or ~/Downloads (POST /api/photos/open). Handler for images
+# (share/applications/phone-photos.desktop, linked into ~/.local/share/applications).
+# --set-default makes Photos the default app for images and videos (the same as Settings > Default apps > Images;
+# videos since 2026-10-29, when the owner removed the GNOME Video Player).
+ptok=@${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-api-header; [ -r "${ptok#@}" ] || ptok="X-Phone-Token:"   # phone-server's token (docs/API.md "Token")
+api=${PHONE_API:-http://127.0.0.1:7777}
+if [ "$1" = "--set-default" ]; then
+  exec xdg-mime default phone-photos.desktop image/jpeg image/png image/webp image/gif image/avif image/heif image/heic \
+    video/mp4 video/webm video/quicktime video/x-matroska
+fi
+f=${1:-}
+case "$f" in file://*) f=$(printf %s "${f#file://}" | sed 's/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g' | xargs -0 printf '%b') ;; esac
+if [ -n "$f" ] && [ -e "$f" ]; then
+  f=$(realpath "$f")
+  body=$(jq -cn --arg p "$f" '{path: $p}')
+else
+  body='{}'
+fi
+curl -H "$ptok" -sf -m 8 -X POST -H 'Content-Type: application/json' -d "$body" "$api/api/photos/open" >/dev/null || {
+  # a file outside the library (or no such file): the app alone
+  curl -H "$ptok" -sf -m 8 -X POST -H 'Content-Type: application/json' -d '{}' "$api/api/photos/open" >/dev/null || { echo "phone-photos: the phone shell did not answer" >&2; exit 1; }
+}

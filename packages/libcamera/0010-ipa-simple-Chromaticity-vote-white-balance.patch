@@ -1,0 +1,368 @@
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index d9d0d9b..37c22fe 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -43,6 +43,17 @@ struct SwIspStats {
+ 	 * \brief A histogram of luminance values of all the sampled pixels
+ 	 */
+ 	Histogram yHistogram;
++	/**
++	 * \brief Chromaticity histogram for white balance
++	 *
++	 * Counts of sampled pixels (black level removed, clipped and very dark
++	 * pixels left out) by log2(R/G) (x) and log2(B/G) (y), kChromaBins bins
++	 * each from kChromaMin, kChromaStep apart. Row-major, y rows.
++	 */
++	static constexpr unsigned int kChromaBins = 32;
++	static constexpr float kChromaMin = -3.0f;
++	static constexpr float kChromaStep = 0.125f;
++	std::array<uint32_t, kChromaBins * kChromaBins> chroma;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+index 05155c8..16ac252 100644
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "awb.h"
+ 
++#include <algorithm>
++#include <cmath>
+ #include <numeric>
+ #include <stdint.h>
+ 
+@@ -23,11 +25,155 @@ LOG_DEFINE_CATEGORY(IPASoftAwb)
+ 
+ namespace ipa::soft::algorithms {
+ 
++/*
++ * Tuning data (all optional; without "locus" the old grey world is used):
++ *
++ *   - Awb:
++ *       locus: [ rg0, bg0, rg1, bg1, ... ]   # grey points (R/G, B/G) from cold to warm
++ *       fluorescent: [ rg, bg, ... ]          # grey points off the daylight locus, lower prior
++ *       cct: [ K0, K1, ... ]                  # colour temperature of each locus point (optional)
++ *       strength: 0.92                        # 1 = remove the illuminant colour completely; used at 2800 K
++ *                                             # and below, eased up to 1 at 5000 K
++ *       sigma: 0.2                            # neutral tolerance, log2 units
++ *
++ * Method: the statistics hold a histogram of the chromaticity (R/G, B/G) of
++ * the sampled pixels. Each candidate illuminant (the locus, densified between
++ * its points, plus the fluorescent points) gets a vote from every pixel
++ * that would be near-grey under it; the best candidate wins, nudged to the
++ * centroid of its voters. A scene full of one colour (grass, a coloured wall,
++ * a screen) cannot pull the white point off the locus the way grey world
++ * does. The estimate is then smoothed over time.
++ */
++int Awb::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++{
++	strength_ = tuningData["strength"].get<float>(strength_);
++	sigma_ = tuningData["sigma"].get<float>(sigma_);
++
++	std::vector<float> locus =
++		tuningData["locus"].get<std::vector<float>>().value_or(std::vector<float>{});
++	std::vector<float> fluo =
++		tuningData["fluorescent"].get<std::vector<float>>().value_or(std::vector<float>{});
++
++	std::vector<float> cct =
++		tuningData["cct"].get<std::vector<float>>().value_or(std::vector<float>{});
++
++	candidates_.clear();
++	if (locus.size() >= 4 && locus.size() % 2 == 0) {
++		const unsigned int n = locus.size() / 2;
++		const bool haveK = cct.size() == n;
++		/* temperature at position p along the locus, linear in mired */
++		auto kelvinAt = [&](float p) {
++			if (!haveK)
++				return 4000.0f;
++			unsigned int i = std::min(static_cast<unsigned int>(p), n - 2);
++			const float f = p - i;
++			return 1e6f / (1e6f / cct[i] + f * (1e6f / cct[i + 1] - 1e6f / cct[i]));
++		};
++		constexpr unsigned int kSub = 6;
++		for (unsigned int i = 0; i + 1 < n; i++) {
++			const float u0 = std::log2(locus[2 * i]), v0 = std::log2(locus[2 * i + 1]);
++			const float u1 = std::log2(locus[2 * i + 2]), v1 = std::log2(locus[2 * i + 3]);
++			for (unsigned int k = 0; k < kSub; k++) {
++				const float t = static_cast<float>(k) / kSub;
++				/* the ends of the locus (shade, candle light) are less common */
++				const float pos = (static_cast<float>(i) + t) / (n - 1);
++				const float weight = 0.6f + 0.4f * std::sin(M_PI * pos);
++				candidates_.push_back({ u0 + t * (u1 - u0), v0 + t * (v1 - v0), weight,
++						kelvinAt(static_cast<float>(i) + t) });
++			}
++		}
++		candidates_.push_back({ std::log2(locus[locus.size() - 2]),
++					std::log2(locus[locus.size() - 1]), 0.6f,
++					kelvinAt(static_cast<float>(n - 1)) });
++		for (unsigned int i = 0; i + 1 < fluo.size(); i += 2)
++			candidates_.push_back({ std::log2(fluo[i]), std::log2(fluo[i + 1]), 0.5f, 4000.0f });
++
++		LOG(IPASoftAwb, Debug) << candidates_.size() << " illuminant candidates";
++	}
++
++	return 0;
++}
++
++/*
++ * Find the illuminant (log2 R/G, log2 B/G) from the chromaticity histogram.
++ * Returns false when too few pixels look neutral under any candidate.
++ */
++bool Awb::estimate(const SwIspStats *stats, float &u, float &v)
++{
++	constexpr unsigned int n = SwIspStats::kChromaBins;
++	const auto &h = stats->chroma;
++
++	uint64_t total = 0;
++	for (uint32_t c : h)
++		total += c;
++	if (total < 400)
++		return false;
++
++	const float inv2s2 = 1.0f / (2.0f * sigma_ * sigma_);
++	const float cutoff = 4.0f * sigma_ * sigma_;	/* 2 sigma */
++
++	/* Bin centres, and which bins hold anything */
++	struct Bin { float u, v; float count; };
++	std::vector<Bin> bins;
++	bins.reserve(n * n);
++	for (unsigned int y = 0; y < n; y++)
++		for (unsigned int x = 0; x < n; x++)
++			if (h[y * n + x])
++				bins.push_back({ SwIspStats::kChromaMin + (x + 0.5f) * SwIspStats::kChromaStep,
++						 SwIspStats::kChromaMin + (y + 0.5f) * SwIspStats::kChromaStep,
++						 static_cast<float>(h[y * n + x]) });
++
++	float bestScore = -1.0f;
++	const Candidate *best = nullptr;
++	for (const Candidate &c : candidates_) {
++		float score = 0.0f;
++		for (const Bin &b : bins) {
++			const float du = b.u - c.u, dv = b.v - c.v;
++			const float d2 = du * du + dv * dv;
++			if (d2 < cutoff)
++				score += b.count * std::exp(-d2 * inv2s2);
++		}
++		score *= c.weight;
++		if (score > bestScore) {
++			bestScore = score;
++			best = &c;
++		}
++	}
++
++	if (!best)
++		return false;
++
++	/* Centroid of the pixels near the winner */
++	float wsum = 0.0f, cu = 0.0f, cv = 0.0f;
++	for (const Bin &b : bins) {
++		const float du = b.u - best->u, dv = b.v - best->v;
++		const float d2 = du * du + dv * dv;
++		if (d2 < cutoff) {
++			const float w = b.count * std::exp(-d2 * inv2s2);
++			wsum += w;
++			cu += w * b.u;
++			cv += w * b.v;
++		}
++	}
++
++	if (wsum / total < minConfidence_)
++		return false;
++
++	cu /= wsum;
++	cv /= wsum;
++
++	/* Halfway to the centroid, at most a quarter stop off the locus point */
++	u = best->u + std::clamp(0.5f * (cu - best->u), -0.25f, 0.25f);
++	v = best->v + std::clamp(0.5f * (cv - best->v), -0.25f, 0.25f);
++	return true;
++}
++
+ int Awb::configure(IPAContext &context,
+ 		   [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+ 	auto &gains = context.activeState.awb.gains;
+ 	gains = { { 1.0, 1.0, 1.0 } };
++	valid_ = false;
+ 
+ 	return 0;
+ }
+@@ -58,6 +204,57 @@ void Awb::process(IPAContext &context,
+ 	if (!stats->valid)
+ 		return;
+ 
++	if (!candidates_.empty()) {
++		float u, v;
++		if (estimate(stats, u, v)) {
++			if (!valid_) {
++				u_ = u;
++				v_ = v;
++				valid_ = true;
++			} else {
++				/* The statistics come every fourth frame: move a third of the way */
++				const float a = 0.33f;
++				if (std::abs(u - u_) > 0.02f || std::abs(v - v_) > 0.02f) {
++					u_ += a * (u - u_);
++					v_ += a * (v - v_);
++				}
++			}
++		}
++
++		if (valid_) {
++			/* Temperature of the nearest candidate: warm light is corrected a little less */
++			float kelvin = 4000.0f, bestD = 1e9f;
++			for (const Candidate &c : candidates_) {
++				const float d = (c.u - u_) * (c.u - u_) + (c.v - v_) * (c.v - v_);
++				if (d < bestD) {
++					bestD = d;
++					kelvin = c.kelvin;
++				}
++			}
++			const float strength = 1.0f - (1.0f - strength_) *
++					       std::clamp((5000.0f - kelvin) / 2200.0f, 0.0f, 1.0f);
++
++			auto &gains = context.activeState.awb.gains;
++			gains = { {
++				std::clamp(std::exp2(-strength * u_), 0.4f, 6.0f),
++				1.0,
++				std::clamp(std::exp2(-strength * v_), 0.4f, 6.0f),
++			} };
++
++			/* The colour temperature (and with it the CCM) follows the full illuminant */
++			RGB<double> illuminant{ { std::exp2(static_cast<double>(u_)), 1.0,
++						  std::exp2(static_cast<double>(v_)) } };
++			context.activeState.awb.temperatureK = estimateCCT(illuminant);
++			metadata.set(controls::ColourTemperature, context.activeState.awb.temperatureK);
++
++			LOG(IPASoftAwb, Debug)
++				<< "gain R/B: " << gains << "; temperature: "
++				<< context.activeState.awb.temperatureK;
++			return;
++		}
++		/* No estimate yet: fall through to grey world */
++	}
++
+ 	/*
+ 	 * Black level must be subtracted to get the correct AWB ratios, they
+ 	 * would be off if they were computed from the whole brightness range
+diff --git a/src/ipa/simple/algorithms/awb.h b/src/ipa/simple/algorithms/awb.h
+index ad993f3..5720a0c 100644
+--- a/src/ipa/simple/algorithms/awb.h
++++ b/src/ipa/simple/algorithms/awb.h
+@@ -7,6 +7,8 @@
+ 
+ #pragma once
+ 
++#include <vector>
++
+ #include "algorithm.h"
+ 
+ namespace libcamera {
+@@ -19,6 +21,7 @@ public:
+ 	Awb() = default;
+ 	~Awb() = default;
+ 
++	int init(IPAContext &context, const ValueNode &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
+ 	void prepare(IPAContext &context,
+ 		     const uint32_t frame,
+@@ -29,6 +32,23 @@ public:
+ 		     IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats,
+ 		     ControlList &metadata) override;
++
++private:
++	/* A candidate illuminant: log2 of its R/G and B/G, and a prior weight */
++	struct Candidate {
++		float u, v, weight, kelvin;
++	};
++
++	bool estimate(const SwIspStats *stats, float &u, float &v);
++
++	std::vector<Candidate> candidates_;
++	float strength_ = 0.92f;
++	float sigma_ = 0.2f;
++	float minConfidence_ = 0.04f;
++
++	/* Smoothed estimate (log2 R/G and B/G of the illuminant) */
++	bool valid_ = false;
++	float u_ = 0.0f, v_ = 0.0f;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 7fb77ce..3c95c5d 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -11,6 +11,9 @@
+ 
+ #include "libcamera/internal/software_isp/swstats_cpu.h"
+ 
++#include <algorithm>
++#include <cmath>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/stream.h>
+@@ -187,7 +190,39 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	yVal = r * kRedYMul;               \
+ 	yVal += g * kGreenYMul;            \
+ 	yVal += b * kBlueYMul;             \
+-	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;
++	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++; \
++	SWSTATS_ACCUMULATE_CHROMA(div)
++
++/*
++ * Chromaticity histogram for white balance: log2(R/G) and log2(B/G) of the
++ * pixel with the black level (16 of 255, the stock value of all four sensors
++ * of this phone at 10 bits) removed. Clipped, dark and very noisy pixels are
++ * left out. `div` is the divider that brings the value to 8 bits.
++ */
++static constexpr int kChromaBlack8 = 16;
++
++static inline void chromaAccumulate(SwIspStats &stats, int r, int g, int b)
++{
++	if (r > 250 || g > 250 || b > 250)
++		return;
++
++	r -= kChromaBlack8;
++	g -= kChromaBlack8;
++	b -= kChromaBlack8;
++	if (g < 12 || r < 3 || b < 3)
++		return;
++
++	const float step = SwIspStats::kChromaStep;
++	const int n = SwIspStats::kChromaBins;
++	int x = static_cast<int>((std::log2(static_cast<float>(r) / g) - SwIspStats::kChromaMin) / step);
++	int y = static_cast<int>((std::log2(static_cast<float>(b) / g) - SwIspStats::kChromaMin) / step);
++	x = std::clamp(x, 0, n - 1);
++	y = std::clamp(y, 0, n - 1);
++	stats.chroma[y * n + x]++;
++}
++
++#define SWSTATS_ACCUMULATE_CHROMA(div) \
++	chromaAccumulate(stats, r / (div), g / (div), b / (div));
+ 
+ #define SWSTATS_FINISH_LINE_STATS() \
+ 	stats.sum_.r() += sumR;     \
+@@ -392,6 +427,7 @@ void SwStatsCpu::startFrame(uint32_t frame)
+ 	for (auto &s : stats_) {
+ 		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		s.yHistogram.fill(0);
++		s.chroma.fill(0);
+ 	}
+ }
+ 
+@@ -409,7 +445,10 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 	if (valid) {
+ 		sharedStats_->sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		sharedStats_->yHistogram.fill(0);
++		sharedStats_->chroma.fill(0);
+ 		for (const auto &s : stats_) {
++			for (unsigned int j = 0; j < s.chroma.size(); j++)
++				sharedStats_->chroma[j] += s.chroma[j];
+ 			sharedStats_->sum_ += s.sum_;
+ 			for (unsigned int j = 0; j < SwIspStats::kYHistogramSize; j++)
+ 				sharedStats_->yHistogram[j] += s.yHistogram[j];

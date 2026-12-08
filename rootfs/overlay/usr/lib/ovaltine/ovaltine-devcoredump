@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# ovaltine-devcoredump DEVNAME: keep a device coredump (GPU hang snapshot, Wi-Fi firmware dump, ...) before the kernel
+# drops it (devcoredump frees unread dumps after 5 minutes). Run by udev (85-ovaltine-devcoredump.rules) when one
+# appears: gzip its data to /var/lib/ovaltine/coredumps/<time>-<driver>.bin.gz, free it, keep the newest 10.
+# DCD_ROOT overrides /sys/class/devcoredump for a test.
+d=${DCD_ROOT:-/sys/class/devcoredump}/$1
+o=${DCD_OUT:-/var/lib/ovaltine/coredumps}
+[ -n "$1" ] && [ -r "$d/data" ] || exit 0
+drv=$(basename "$(readlink -f "$d/failing_device/driver" 2>/dev/null)" 2>/dev/null)
+[ -n "$drv" ] && [ "$drv" != . ] || drv=unknown
+mkdir -p "$o"
+f=$o/$(date +%Y%m%d-%H%M%S)-$drv.bin.gz
+if gzip -c < "$d/data" > "$f.tmp"; then mv "$f.tmp" "$f"; else rm -f "$f.tmp"; fi
+echo 1 > "$d/data" 2>/dev/null
+ls -1t "$o"/*.bin.gz 2>/dev/null | tail -n +11 | xargs -r rm -f
+sync -f "$o" 2>/dev/null
+logger -t ovaltine-devcoredump "$1 ($drv): saved $f ($(stat -c %s "$f" 2>/dev/null || echo 0) bytes gz)"

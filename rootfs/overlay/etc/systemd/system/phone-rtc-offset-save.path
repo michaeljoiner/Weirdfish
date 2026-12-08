@@ -1,0 +1,10 @@
+[Unit]
+Description=Save the RTC offset when systemd-timesyncd syncs the clock (issue #671)
+
+[Path]
+# timesyncd creates this file at the first NTP sync of a boot and touches it on every later one.
+PathChanged=/run/systemd/timesync/synchronized
+Unit=phone-rtc-offset-save.service
+
+[Install]
+WantedBy=multi-user.target

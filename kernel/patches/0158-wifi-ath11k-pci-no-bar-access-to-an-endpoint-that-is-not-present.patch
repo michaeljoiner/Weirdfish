@@ -1,0 +1,48 @@
+From: kernel lane <draft>
+Subject: [PATCH] wifi: ath11k: pci: no BAR access to an endpoint that is not present
+
+Lead for the silent PS_HOLD hard resets after an s2idle resume while ath11k recovers the WCN6855
+(issue #451; 2026-10-18 22:30; 2026-11-01 01:59 PDT on #165, see kernel/drafts/kernel/RESET-WIFI-RESUME.md).
+After a resume that leaves the endpoint unreachable, ath11k's crash recovery calls ath11k_pci_power_up()
+again and again: ath11k_pci_sw_reset() and the MHI start read and write the BARs of a link that is down.
+DWC hosts guard config accesses against that (dw_pcie_other_conf_map_bus: "platforms that forward errors on
+the system bus as SError"), BAR MMIO is not guarded.
+
+Check pci_device_is_present() (a link-guarded config read) before powering up, and skip the force-wake BAR
+writes on power down when the device is gone. Wi-Fi then stays down (the user can toggle it, or a
+link-down recovery resets the root port) instead of the recovery touching a dead link.
+UNVERIFIED that this is the reset's cause; it removes the one unguarded path we can see.
+---
+--- a/drivers/net/wireless/ath/ath11k/pci.c	2026-11-01 01:18:27
++++ b/drivers/net/wireless/ath/ath11k/pci.c	2026-11-01 01:18:27
+@@ -830,6 +830,19 @@
+ 	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
+ 	int ret;
+ 
++	/*
++	 * Do not touch the BARs of an endpoint that does not answer: after a
++	 * failed resume (link not back, D3cold to D0 "device inaccessible")
++	 * the crash recovery kept calling this, and every MMIO access then goes
++	 * to a dead link. The config read below is safe (DWC hosts refuse it
++	 * while the link is down and return all-ones); BAR accesses are not
++	 * guarded and can raise a bus error. Leave Wi-Fi down instead.
++	 */
++	if (!pci_device_is_present(ab_pci->pdev)) {
++		ath11k_err(ab, "device not present (link down?), not powering up\n");
++		return -ENODEV;
++	}
++
+ 	ab_pci->register_window = 0;
+ 	clear_bit(ATH11K_FLAG_DEVICE_INIT_DONE, &ab->dev_flags);
+ 	ath11k_pci_sw_reset(ab_pci->ab, true);
+@@ -860,7 +873,9 @@
+ 	/* restore aspm in case firmware bootup fails */
+ 	ath11k_pci_aspm_restore(ab_pci);
+ 
+-	ath11k_pci_force_wake(ab_pci->ab);
++	/* force wake writes the BAR: skip it for an endpoint that is gone */
++	if (pci_device_is_present(ab_pci->pdev))
++		ath11k_pci_force_wake(ab_pci->ab);
+ 
+ 	ath11k_pci_msi_disable(ab_pci);
+ 

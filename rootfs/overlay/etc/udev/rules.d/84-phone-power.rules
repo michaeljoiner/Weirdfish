@@ -1,0 +1,17 @@
+# Same as tmpfiles.d/phone-power.conf for devices that appear after systemd-tmpfiles ran
+# (GPU devfreq registers when the msm driver binds; the battery when the ADSP is up).
+SUBSYSTEM=="devfreq", KERNEL=="*gpu*", RUN+="/bin/chgrp input /sys%p/max_freq", RUN+="/bin/chmod 0664 /sys%p/max_freq"
+SUBSYSTEM=="power_supply", KERNEL=="qcom-battmgr-bat", RUN+="/bin/chgrp input /sys%p/charge_control_end_threshold", RUN+="/bin/chmod 0664 /sys%p/charge_control_end_threshold", RUN+="/bin/chgrp input /sys%p/charge_control_start_threshold", RUN+="/bin/chmod 0664 /sys%p/charge_control_start_threshold"
+# Panel always-on-display low-power mode (kernel patch 0014, stock lp1/nolp): bin/aod runs as phoneuser
+# and only writes the file when it can. The file appears when the panel driver binds.
+SUBSYSTEM=="mipi-dsi", ACTION=="add|bind", TEST=="aod", RUN+="/bin/chgrp input /sys%p/aod", RUN+="/bin/chmod 0664 /sys%p/aod"
+# Panel refresh rate (kernel patch drivers/gpu/drm/panel rm692e5 "refresh", seamless 60/90/120 Hz): phone-idled
+# (the phone's user) writes it through shell/refreshgov.py. refresh_max (read only) is world-readable.
+SUBSYSTEM=="mipi-dsi", ACTION=="add|bind", TEST=="refresh", RUN+="/bin/chgrp input /sys%p/refresh", RUN+="/bin/chmod 0664 /sys%p/refresh"
+# touch_raise (kernel patch 0160): the panel raises to the mode's rate itself on a finger-down; refreshgov.py turns it on
+# only while its own policy would raise to that rate (#155 item 5).
+SUBSYSTEM=="mipi-dsi", ACTION=="add|bind", TEST=="touch_raise", RUN+="/bin/chgrp input /sys%p/touch_raise", RUN+="/bin/chmod 0664 /sys%p/touch_raise"
+# Doze AOD (aod2, 2026-11-18, issue #894): bin/aod sets doze_suspend (kernel 0163: the panel keeps its lp1 frame
+# through s2idle) and phone-idled arms the RTC for the always-on view's minute wake.
+SUBSYSTEM=="mipi-dsi", ACTION=="add|bind", TEST=="doze_suspend", RUN+="/bin/chgrp input /sys%p/doze_suspend", RUN+="/bin/chmod 0664 /sys%p/doze_suspend"
+SUBSYSTEM=="rtc", KERNEL=="rtc0", ACTION=="add", RUN+="/bin/chgrp input /sys%p/wakealarm", RUN+="/bin/chmod 0664 /sys%p/wakealarm"

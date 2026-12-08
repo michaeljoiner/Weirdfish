@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * OnePlus 10T (ovaltine) CAMSS, stage 1 (kernel/drafts/camera/STAGE1-NOTES.md):
+ * the ultrawide OV08D10 on CSIPHY 2, two lanes. Needs the camss node from patch 0013.
+ * CSIPHY rails from the stock csiphy nodes (live.dts:21004): csi-vdd-0p9 is pm8350_l5,
+ * csi-vdd-1p2 is pm8350c_l10.
+ */
+
+&camss {
+	vdda-phy-supply = <&vreg_l5b_0p88>;
+	vdda-pll-supply = <&vreg_l10c_1p2>;
+
+	status = "okay";
+
+	ports {
+		/* Stock cam-sensor1 (ultrawide) uses csiphy-sd-index 2 (live.dts:21422). */
+		port@2 {
+			reg = <2>;
+
+			camss_csiphy2_ep: endpoint {
+				data-lanes = <0 1>;
+				remote-endpoint = <&cam_uw_ep>;
+			};
+		};
+	};
+};

@@ -1,0 +1,9 @@
+{
+  "type": "webapp",
+  "name": "X",
+  "url": "https://x.com/",
+  "themeColor": "#000000",
+  "color": "#ffffff",
+  "description": "Web app for x.com",
+  "icon": "icon.png"
+}

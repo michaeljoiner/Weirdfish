@@ -1,0 +1,228 @@
+#!/bin/sh
+# Power key (bound in hypr/hyprland.lua): screen off locks the phone shell,
+# screen on shows the lock screen until it is swiped away. Suspend is not done
+# here: shell/idled.py (phone-idled) suspends a few seconds after the screen goes
+# off unless something holds it (Settings > Display > Sleep when screen is off,
+# an agent turn, audible playback, a charger, an ssh session).
+ptok=@${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-api-header; [ -r "${ptok#@}" ] || ptok="X-Phone-Token:"   # phone-server's token (docs/API.md "Token")
+if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+  export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+  HYPRLAND_INSTANCE_SIGNATURE=$(ls -t "$XDG_RUNTIME_DIR/hypr" 2>/dev/null | head -1)
+  export HYPRLAND_INSTANCE_SIGNATURE
+fi
+# Screenshot chord: power + volume up (iOS) or power + volume down, either key first.
+# bin/vol-key records the volume key time and takes the screenshot when the power key
+# came first. When the volume key came first (it waits 0.18 s before changing the volume)
+# or comes within 0.3 s after, this script takes it, and neither locks the screen.
+run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+settings="$HOME/.local/share/phone/settings.json"
+# One press at a time (issue #574): a second press within the first one's 0.3 s wait below also saw the screen on,
+# so both locked and the phone ended in the always-on view instead of awake. Now the next press (and a double tap's
+# wake, idled's sleep) waits for this one, at most 2 s, and acts on what it left. Children that outlive this script
+# (aod's timer and confirm watchdog, screenrec stop, the screenshot's OCR) get the lock's fd closed (9>&-), or they
+# would hold the lock.
+exec 9>"$run/phone-power-lock"
+flock -w 2 9 || true
+export PHONE_POWER_KEY=1     # bin/hypr: this script's own `dpms on` is not sent back here during AOD (issue #1037)
+# Settings > Display toggles (off unless set): "aod" keeps the panel on in a dim always-on
+# view instead of turning it off (bin/aod); "tapToWake" is read by phone-shell.py.
+# $run/phone-aod exists while the always-on view is up; $run/phone-screen holds on, aod or off.
+# Locking ends a screen recording, as on iOS (bin/screenrec stop saves it and notifies). In the
+# background: stopping waits for the recorder to finish the file, the key must not wait.
+# phone-idled dims the panel for the last seconds before the screen timeout and saves the level it
+# had in $run/phone-idle-dim (raw backlight value). Whatever turns the panel off or into the always-on
+# view while that file exists hands the saved level on, so the next wake is not dim:
+# restore_dim  after dpms off, once the DRM connector reports the panel off (the panel driver keeps a
+#              level written while the panel is off and applies it at the next power on; writing while
+#              the off sequence is still running raced it on kernels before drafts/panel/0003)
+# black        before the lock (no AOD): the panel goes to 0 first, so neither the lock screen nor, with an app
+#              in front, the home screen that `hypr home` brings shows through Hyprland's fade out (lock3 lane,
+#              2026-10-22); restore_dim gives the level back once the panel is off
+# aod_dim      before bin/aod on: seeds bin/aod's saved level, which it restores on wake, without
+#              lighting the panel at the full level for a moment
+dim_level() { cat "$run/phone-idle-dim" 2>/dev/null; rm -f "$run/phone-idle-dim"; }
+panel_off_wait() {   # at most 1 s; the connector's dpms reads Off after the panel's unprepare returned
+  i=0
+  while [ $i -lt 20 ]; do
+    grep -qx Off /sys/class/drm/card*-DSI-*/dpms 2>/dev/null && return 0
+    sleep 0.05; i=$((i + 1))
+  done
+}
+black() { bl=$(brightnessctl -c backlight get 2>/dev/null); brightnessctl -q -c backlight set 0 2>/dev/null; }
+restore_dim() {
+  lvl=$(dim_level)
+  [ -n "$lvl" ] || lvl=$bl
+  [ -n "$lvl" ] || return 0
+  panel_off_wait
+  brightnessctl -q -c backlight set "$lvl" 2>/dev/null
+}
+aod_dim() {
+  lvl=$(dim_level)
+  [ -n "$lvl" ] && [ ! -e "$run/phone-aod" ] && echo "$lvl" > "$run/phone-aod"
+  return 0
+}
+stop_rec() {
+  systemctl --user -q is-active phone-screenrec 2>/dev/null && { "$HOME/phone/bin/screenrec" stop >/dev/null 2>&1 9>&- & }
+  return 0
+}
+wake_screen() {
+  # Pre-warm fpjv-backend immediately on wake so its ~1.1 s cold start overlaps the screen/AOD transition.
+  curl -H "$ptok" -s -m 2 -X POST http://127.0.0.1:7777/api/fingerprints/unlock -H 'content-type: application/json' -d '{}' >/dev/null 9>&- &
+  if [ -e "$run/phone-aod" ]; then
+    # The screen is lit already: the page swaps the AOD view for the lock screen, then
+    # brightness comes back (the other order flashes the dim AOD view at full brightness).
+    # Brightness once the page reports the lock screen's frame drawn (app.js tellHostDrawn, $run/phone-lock-drawn),
+    # at most about 0.3 s; a fixed 0.15 s until 2026-10-22 (lock3 lane).
+    rm -f "$run/phone-lock-drawn"
+    curl -H "$ptok" -s -m 2 -X POST http://127.0.0.1:7777/api/navigate -H 'content-type: application/json' -d '{"view":"lock"}' >/dev/null
+    i=0
+    while [ $i -lt 30 ] && [ "$(cat "$run/phone-lock-drawn" 2>/dev/null)" != lock ]; do sleep 0.01; i=$((i + 1)); done
+    "$HOME/phone/bin/aod" off 9>&-
+    return
+  fi
+  # Tells the home page the screen is back (it pauses polling while locked and dark). Sent before the panel goes on,
+  # in the background (issue #588): `hypr dpms on` returns about 0.5 s after the panel lit, and after a suspend
+  # the page's minute timer has not fired yet (CLOCK_MONOTONIC stops in suspend), so a navigate sent after it let
+  # the wake show the old minute; now the page redraws its clock while Hyprland's fade from black runs.
+  curl -H "$ptok" -s -m 2 -X POST http://127.0.0.1:7777/api/navigate -H 'content-type: application/json' -d '{"view":"lock"}' >/dev/null 9>&- &
+  "$HOME/phone/bin/hypr" dpms on >/dev/null
+  echo on > "$run/phone-screen" 2>/dev/null
+}
+# power-key wake: what a double tap does (phone-shell.py). Wakes from screen off or AOD, does
+# nothing when the screen is already on. It does not touch the screenshot chord timestamp.
+if [ "${1:-}" = wake ]; then
+  if [ -e "$run/phone-aod" ] || hyprctl -j monitors | grep -q '"dpmsStatus": false'; then
+    wake_screen
+  fi
+  exit 0
+fi
+# idle timeout (shell/idled.py): a power-key press that turns the screen off, but only when the
+# screen is lit and not in the always-on view, and it never wakes the phone. Suspend is left to
+# idled's doze timer (grace period, inhibitors). idled dimmed the panel first and saved the level
+# in phone-idle-dim; restore_dim / aod_dim above hand it on.
+if [ "${1:-}" = sleep ]; then
+  [ -e "$run/phone-aod" ] && exit 0
+  hyprctl -j monitors | grep -q '"dpmsStatus": true' || exit 0
+  stop_rec
+  if grep -q '"aod": *true' "$settings" 2>/dev/null; then
+    aod_dim
+    "$HOME/phone/bin/aod" on 9>&-
+    exit 0
+  fi
+  black
+  curl -H "$ptok" -s -m 2 -X POST http://127.0.0.1:7777/api/lock >/dev/null
+  "$HOME/phone/bin/hypr" home >/dev/null
+  "$HOME/phone/bin/hypr" dpms off >/dev/null
+  echo off > "$run/phone-screen" 2>/dev/null
+  restore_dim
+  exit 0
+fi
+now=$(date +%s%N)
+echo "$now" > "$run/phone-power-ts"
+# PHONE_PK_TRACE=FILE: "step ms-since-start" lines for latency checks (#143 item 3); no forks without it.
+trace() { [ -n "${PHONE_PK_TRACE:-}" ] && echo "$1 $(( ($(date +%s%N) - now) / 1000000 ))" >> "$PHONE_PK_TRACE"; return 0; }
+# The screen state, once (one hyprctl call): lit, aod or dark.
+if [ -e "$run/phone-aod" ]; then scr=aod
+elif hyprctl -j monitors | grep -q '"dpmsStatus": true'; then scr=lit
+else scr=dark; fi
+# Key down on a lit screen: most presses lock at key-up, so the standby locker starts its web process now, during the
+# press (#172, shell/phone-locker.py on_lock_soon). It takes no lock: a long press or the screenshot chord just leaves
+# it to recycle. A shell builtin write, no fork.
+[ "$scr" = lit ] && echo "$now" > "$run/phone-lock-soon" 2>/dev/null
+# Waking goes first (#143 item 3): the panel comes on before the press bookkeeping below, which only counts presses
+# (until 2026-11-09 about ten forks and two more hyprctl calls ran before dpms on).
+if [ "$scr" != lit ]; then
+  wake_screen
+  trace lit
+fi
+# Emergency SOS (board #66): the fifth press within 3 s, screen on or off, opens the Emergency screen
+# (POST /api/emergency/sos; the server answers code "off" when the owner turned it off). The presses before it lock
+# and wake as usual. The times live in $run/phone-power-presses (one per line, the last five).
+{ cat "$run/phone-power-presses" 2>/dev/null; echo "$now"; } | tail -5 > "$run/phone-power-presses.new" && mv "$run/phone-power-presses.new" "$run/phone-power-presses"
+if [ "$(wc -l < "$run/phone-power-presses")" -ge 5 ] && [ $(( (now - $(head -1 "$run/phone-power-presses")) / 1000000 )) -lt 3000 ]; then
+  rm -f "$run/phone-power-presses"
+  "$HOME/phone/bin/hypr" dpms on >/dev/null 2>&1 9>&-
+  echo on > "$run/phone-screen" 2>/dev/null
+  curl -H "$ptok" -s -m 3 -X POST http://127.0.0.1:7777/api/emergency/sos -H 'content-type: application/json' -d '{"trigger":"power"}' >/dev/null
+  exit 0
+fi
+[ "$scr" = lit ] || exit 0          # woken above
+vd() { echo $(( ($(date +%s%N) - $(cat "$run/phone-volkey-ts" 2>/dev/null || echo 0)) / 1000000 )); }
+# The volume key changes the volume at once (bin/vol-key, #145): a step taken just before this press was half of the
+# screenshot chord, so the level from before it comes back. "TS Volume: 0.45 [MUTED]" in phone-vol-undo.
+vol_undo() {
+  read -r t _ v m < "$run/phone-vol-undo" 2>/dev/null || return 0
+  rm -f "$run/phone-vol-undo"
+  [ -n "$v" ] && [ $(( ($(date +%s%N) - ${t:-0}) / 1000000 )) -lt 1500 ] || return 0
+  ( flock -w 1 8
+    wpctl set-volume @DEFAULT_AUDIO_SINK@ "$v"
+    case "$m" in *MUTED*) wpctl set-mute @DEFAULT_AUDIO_SINK@ 1 ;; *) wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 ;; esac
+  ) 8>"$run/phone-vol.lock" 9>&-
+}
+if [ "$(vd)" -lt 700 ]; then
+  vol_undo
+  exec "$HOME/phone/bin/screenshot" 9>&-    # only with the screen lit: a volume press with the screen off then power wakes it
+fi
+if [ "$scr" = lit ]; then
+  # A short press locks when the key comes up, not after a fixed 0.3 s (#143 item 3): the key is read every 20 ms
+  # (evtest --query exits 10 while it is down) for at most 0.3 s. Still down then: a long press, below. A volume key
+  # pressed while the power key was down is the screenshot chord (bin/vol-key took it, it saw phone-power-ts) and
+  # neither locks. A volume press after the power key is already up is a separate press, as with two fingers.
+  pk=$(grep -l '^pmic_pwrkey$' /sys/class/input/event*/device/name 2>/dev/null | head -1 | cut -d/ -f5)
+  held=0
+  if [ -n "$pk" ]; then
+    end=$(( now / 1000000 + 300 ))
+    while evtest --query "/dev/input/$pk" EV_KEY KEY_POWER; [ $? -eq 10 ]; do
+      [ $(( $(date +%s%N) / 1000000 )) -ge $end ] && { held=1; break; }
+      sleep 0.02
+    done
+  else
+    sleep 0.3
+  fi
+  trace up
+  [ "$(vd)" -le $(( ($(date +%s%N) - now) / 1000000 + 50 )) ] && exit 0    # a volume key took the screenshot
+  # Long press with the screen on, instead of locking:
+  #   held 0.5 s, let go before 1.2 s: the voice assistant (docs/ASSISTANT.md), started at the release
+  #   held on to 1.2 s: the power menu (Power off, Restart, Emergency; board #53, docs/SHELL.md "Power menu"). The
+  #   server reads the key down again itself before it opens it (shell/powermenu.mjs), so only a finger can.
+  if [ "$held" = 1 ]; then
+    sleep 0.2
+    evtest --query "/dev/input/$pk" EV_KEY KEY_POWER
+    if [ $? -eq 10 ]; then
+      end=$(( $(date +%s%N) / 1000000 + 700 ))     # 0.5 s held so far; 0.7 s more for the menu
+      menu=1
+      while [ $(( $(date +%s%N) / 1000000 )) -lt $end ]; do
+        sleep 0.04
+        evtest --query "/dev/input/$pk" EV_KEY KEY_POWER
+        [ $? -eq 10 ] || { menu=0; break; }
+      done
+      if [ $menu -eq 1 ]; then
+        curl -H "$ptok" -s -m 2 -X POST http://127.0.0.1:7777/api/system/power-menu >/dev/null
+        exit 0
+      fi
+      curl -H "$ptok" -s -m 2 -X POST http://127.0.0.1:7777/api/assistant/start -H 'content-type: application/json' -d '{"trigger":"power"}' >/dev/null
+      exit 0
+    fi
+  fi
+fi
+if [ "$scr" = lit ]; then
+  stop_rec
+  if grep -q '"aod": *true' "$settings" 2>/dev/null; then
+    aod_dim                      # pressed during idled's dim: wake to the level from before it
+    "$HOME/phone/bin/aod" on 9>&-     # panel stays on, dim; after aodMinutes it turns off and idled dozes
+    trace aod
+    exit 0
+  fi
+  echo 0 > "$run/phone-lock-shown" 2>/dev/null
+  black
+  trace black
+  curl -H "$ptok" -s -m 2 -X POST http://127.0.0.1:7777/api/lock >/dev/null
+  "$HOME/phone/bin/aod" confirm >/dev/null 2>&1 9>&- &    # restarts a stuck shell page (issue #500)
+  "$HOME/phone/bin/hypr" home >/dev/null
+  "$HOME/phone/bin/hypr" dpms off >/dev/null
+  trace off
+  echo off > "$run/phone-screen" 2>/dev/null
+  restore_dim
+  # phone-idled suspends after its grace period (it waits while a recording stopped above
+  # finishes its file)
+fi

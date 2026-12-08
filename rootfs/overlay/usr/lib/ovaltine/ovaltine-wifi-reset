@@ -1,0 +1,160 @@
+#!/bin/bash
+# ovaltine-wifi-reset: look at, and on a firmware wedge reset, the WCN6855 Wi-Fi chip (ath11k_pci) without a reboot.
+# issue #342, #410. Prints no MAC or BD addresses.
+#
+#   ovaltine-wifi-reset status          read-only: driver bound, NM state, wedge signs this boot. Exit 0 healthy, 1 signs.
+#   ovaltine-wifi-reset check           read-only: is the chip wedged right now? Exit 0 wedged (and why), 1 not.
+#   ovaltine-wifi-reset reset [--force] unbind + bind ath11k_pci (the same teardown and probe as a module reload).
+#                                       Refuses unless `check` says wedged; --force skips that (a firmware reload on
+#                                       a working chip: avoid, see #451 below).
+#   ovaltine-wifi-reset watch           run by ovaltine-wifi-watch.service: follows the kernel log for WMI command
+#                                       timeouts and resets the chip only when the wedge is still there after the
+#                                       driver had GRACE s to recover by itself. Never on a timer; at most one
+#                                       automatic reset per 30 min and three per boot, then it only logs.
+#
+# The wedge (#342, once on kernel #123): the firmware stops answering, "wmi command N timeout" and "failed to
+# transmit frame -12" about once a second, scans fail, NetworkManager still says connected, no traffic. Since
+# kernel #135 the driver resets the chip itself on a WMI timeout (patch 0101) and since #144 after a PCIe link
+# down (0118-0119); this is the fallback when that does not bring Wi-Fi back. "Wedged" here means: Wi-Fi is on,
+# at least MIN_TIMEOUTS WMI timeouts in the last WINDOW s, and the gateway does not answer a ping over wlp1s0
+# (or wlp1s0 is not connected).
+# Risk: a firmware load right after an s2idle resume was followed by a silent hard reset once (#451), and the
+# 2026-10-18 19:40 rebind of a healthy chip by 17 s. So the reset runs only on a detected wedge, where the
+# alternative is a reboot anyway, never on a healthy chip by default.
+# Tested: the unbind/bind sequence on a healthy chip, #132 2026-10-18 19:40 (bind 3.9 s, connected 10 s later,
+# factory MAC applied by the udev rule); the decision logic with fakes (port/tools/test-ovaltine-wifi-reset.sh).
+# Not yet run on a real wedge.
+set -u
+DEV=0000:01:00.0
+DRV=/sys/bus/pci/drivers/ath11k_pci
+IF=wlp1s0
+TAG=ovaltine-wifi-reset
+PAT='wmi command [0-9]+ timeout'
+RUN=${OVALTINE_WIFI_RUN:-/run/ovaltine-wifi-reset}
+GRACE=${OVALTINE_WIFI_GRACE:-60}          # the driver's own reset gets this long first
+WINDOW=${OVALTINE_WIFI_WINDOW:-60}        # WMI timeouts counted over this many seconds
+MIN_TIMEOUTS=${OVALTINE_WIFI_MIN_TIMEOUTS:-3}
+GAP=${OVALTINE_WIFI_GAP:-1800}            # seconds between automatic resets
+MAX_AUTO=${OVALTINE_WIFI_MAX_AUTO:-3}     # automatic resets per boot
+JOURNAL=${OVALTINE_WIFI_JOURNAL:-journalctl}
+NMCLI=${OVALTINE_WIFI_NMCLI:-nmcli}
+PING=${OVALTINE_WIFI_PING:-ping}
+
+# stdout of a unit already goes to the journal; elsewhere (a shell, sudo) also tell syslog
+say() { echo "$*"; [ -n "${OVALTINE_WIFI_NOLOG:-}${JOURNAL_STREAM:-}" ] || logger -t "$TAG" -- "$*" 2>/dev/null || true; }
+kcount() { $JOURNAL -k -b --no-pager 2>/dev/null | grep -cE "$1"; }
+recent() { $JOURNAL -k --since "-${WINDOW}s" --no-pager -o cat 2>/dev/null | grep -cE "$PAT"; }
+nmstate() { $NMCLI -t -f DEVICE,STATE device 2>/dev/null | sed -n "s/^$IF://p"; }
+gateway() {
+	if [ -n "${OVALTINE_WIFI_GW+x}" ]; then echo "$OVALTINE_WIFI_GW"; return; fi
+	ip -4 route show dev "$IF" default 2>/dev/null | awk '{print $3; exit}'
+}
+
+status() {
+	local bound=no wmi smmu ldown rst bad=0
+	[ -e "$DRV/$DEV" ] && bound=yes
+	wmi=$(kcount "$PAT")
+	smmu=$(kcount 'cbfrsynra=0x1c01')
+	ldown=$(kcount 'Link Down')
+	rst=$(kcount 'ath11k_pci .*(reset|recover)')
+	echo "driver bound: $bound"
+	echo "$IF: $(nmstate || true) ($(ls /sys/class/net | grep -c "^$IF\$") interface)"
+	echo "this boot: wmi timeouts $wmi, smmu faults (SID 0x1c01) $smmu, link down $ldown, driver reset/recover lines $rst"
+	echo "automatic resets this boot: $(cat "$RUN/count" 2>/dev/null || echo 0)"
+	echo "last ath11k lines:"
+	$JOURNAL -k -b --no-pager -o short-monotonic 2>/dev/null | grep -E "ath11k|$IF" |
+		grep -v 'mon status DONE' | tail -5 | sed -E 's/([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}/<mac>/g' | cut -c1-160
+	[ "$bound" = yes ] || bad=1
+	[ "$wmi" -gt 0 ] && bad=1
+	return $bad
+}
+
+# Exit 0 and print why when wedged now; exit 1 and print why not.
+check() {
+	local radio n st gw
+	radio=$($NMCLI -t radio wifi 2>/dev/null)
+	[ "$radio" = enabled ] || { echo "not wedged: Wi-Fi is off ($radio)"; return 1; }
+	n=$(recent)
+	[ "${n:-0}" -ge "$MIN_TIMEOUTS" ] || { echo "not wedged: ${n:-0} WMI timeouts in the last ${WINDOW} s"; return 1; }
+	st=$(nmstate)
+	if [ "$st" = connected ]; then
+		gw=$(gateway)
+		if [ -n "$gw" ] && timeout -k 2 12 $PING -I "$IF" -c 3 -W 2 -q "$gw" >/dev/null 2>&1; then
+			echo "not wedged: $n WMI timeouts in the last ${WINDOW} s, but the gateway answers"
+			return 1
+		fi
+	fi
+	echo "wedged: $n WMI timeouts in the last ${WINDOW} s, $IF ${st:-missing}, no answer from the gateway"
+	return 0
+}
+
+do_reset() {
+	if [ -n "${OVALTINE_WIFI_DRYRUN:-}" ]; then say "dry run: would unbind and bind $DEV"; return 0; fi
+	[ "$(id -u)" = 0 ] || { echo "$TAG: run as root" >&2; return 2; }
+	if [ -z "${OVALTINE_WIFI_RESET_INNER:-}" ]; then
+		# Run the writes in a transient unit so a write stuck in the kernel cannot hang the caller.
+		systemd-run --wait --pipe --quiet --collect --unit="$TAG-$$" -p RuntimeMaxSec=300 \
+			--setenv=OVALTINE_WIFI_RESET_INNER=1 "$0" reset --force
+		return $?
+	fi
+	local t0 up
+	t0=$(date +%s)
+	say "start: $IF $(nmstate), wmi timeouts this boot $(kcount "$PAT")"
+	echo "$TAG: resetting the Wi-Fi chip" > /dev/kmsg 2>/dev/null || true
+	if [ -e "$DRV/$DEV" ]; then
+		timeout -k 5 90 sh -c "echo $DEV > $DRV/unbind"; say "unbind exit $?"
+		sleep 3
+	fi
+	if [ ! -e "/sys/bus/pci/devices/$DEV" ]; then
+		say "device gone from the bus, rescanning"
+		echo 1 > /sys/bus/pci/rescan; sleep 2
+	fi
+	[ -e "$DRV/$DEV" ] || { timeout -k 5 120 sh -c "echo $DEV > $DRV/bind"; say "bind exit $?"; }
+	for _ in $(seq 1 40); do [ "$(nmstate)" = connected ] && break; sleep 2; done
+	up=$(( $(date +%s) - t0 ))
+	if [ "$(nmstate)" = connected ]; then say "done: connected after ${up} s"; return 0; fi
+	say "done: $IF $(nmstate) after ${up} s (not connected; a reboot is the next step)"
+	return 1
+}
+
+reset() {
+	if [ "${1:-}" != --force ]; then
+		local why
+		why=$(check) || { echo "$TAG: $why; nothing to reset (--force resets anyway, see #451)" >&2; return 3; }
+		say "$why"
+	fi
+	do_reset
+}
+
+# One automatic reset, within the per-boot and per-30-min limits.
+auto() {
+	local why=$1 n last now
+	mkdir -p "$RUN"
+	n=$(cat "$RUN/count" 2>/dev/null || echo 0)
+	last=$(cat "$RUN/last" 2>/dev/null || echo 0)
+	now=$(date +%s)
+	if [ "$n" -ge "$MAX_AUTO" ]; then say "$why; $n automatic resets this boot already, not again: reboot to recover"; return 0; fi
+	if [ $((now - last)) -lt "$GAP" ]; then say "$why; last automatic reset $((now - last)) s ago, not again yet"; return 0; fi
+	echo $((n + 1)) > "$RUN/count"; echo "$now" > "$RUN/last"
+	say "$why; automatic reset $((n + 1)) of $MAX_AUTO this boot"
+	do_reset
+}
+
+watch() {
+	say "watching the kernel log for WMI command timeouts"
+	$JOURNAL -k -f -n 0 -o cat --no-pager --grep "$PAT" 2>/dev/null | while IFS= read -r _; do
+		sleep "$GRACE"
+		if why=$(check); then auto "$why"; else say "WMI timeouts seen, $why"; fi
+		while IFS= read -r -t 0.2 _; do :; done      # drop the lines that queued meanwhile
+	done
+	[ -n "${OVALTINE_WIFI_DRYRUN:-}" ] && return 0
+	say "the journal follow ended"; return 1          # the unit restarts it (Restart=on-failure)
+}
+
+case "${1:-status}" in
+status) status ;;
+check) check ;;
+reset) reset "${2:-}" ;;
+watch) watch ;;
+*) echo "usage: $TAG [status|check|reset [--force]|watch]" >&2; exit 2 ;;
+esac

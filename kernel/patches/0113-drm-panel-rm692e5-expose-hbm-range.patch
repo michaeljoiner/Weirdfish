@@ -1,0 +1,67 @@
+From: panel lane (2026-10-18)
+Subject: [PATCH] drm/panel: rm692e5 (OnePlus 10T): expose the full DBV range (HBM)
+
+DRAFT. Applies after 0003 (this directory). Do not merge before the userspace gate below.
+
+The backlight was capped at stock's normal maximum, DBV 3515 (oplus,dsi-brightness-normal-max-level).
+Stock's high brightness mode on this panel is nothing more than DBV values above it: HBM enter is
+"fe 00; 51 0f ff", exit "51 0d bb", both on page 0 (kernel/drafts/hygiene/STOCK-CONFIG-FACTS.md 4.1;
+qcom,mdss-dsi-bl-max-level 4095). With 0003 the brightness write already selects page 0.
+
+How to expose it, options considered:
+* max_brightness 4095 (this patch). The backlight ABI is one linear-ish range of the hardware's
+  levels; panel-raydium-rm692e5.c (the same controller in the Fairphone 5) registers 4095 the same
+  way. No new ABI.
+* A separate "hbm" attribute or a second backlight device: a driver-private ABI for what is only a
+  part of the same register's range; upstream has no HBM control in the backlight class or DRM,
+  so this would not be accepted and every userspace would need to learn it.
+* Keeping 3515 and switching HBM inside the driver (on a lux or thermal input): policy in the
+  kernel, which has neither the light sensor nor the thermal gear.
+So the kernel exposes the range and userspace owns the policy, as stock does (OPLUS userspace
+drives HBM from auto-brightness, and its thermal gear 8 turns it off).
+
+USERSPACE GATE: percent-based writers must treat 3515 as 100% before this lands, or the slider at
+100% (and Battery saver, thermald's caps, the panel-refresh 50%) would map onto 4095 and sit in HBM:
+shell/system.mjs and shell/controls.mjs (Settings slider, quick settings), bin/bright, bin/power-profile,
+shell/thermald.py (caps in percent of max), shell/phone-shell.py (panel refresh, 50%). Already done:
+shell/autobright.py (raw levels, HBM only outdoors, never from gear 8, 10 min at most then 2 min at
+3515), shell/idled.py and bin/power-key (raw levels), bin/aod (raw). tracker item "10T panel: cap
+manual brightness at the normal max before HBM".
+
+Test after boot (main; owner idle):
+  B=/sys/class/backlight/ae94000.dsi.0; cat $B/max_brightness            # 4095
+  echo 3515 > $B/brightness; sleep 2; echo 4095 > $B/brightness; sleep 5; echo 3515 > $B/brightness
+  # visibly brighter at 4095; actual_brightness follows; no new dmesg lines
+---
+--- a/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
++++ b/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
+@@ -680,11 +680,16 @@
+  * Downstream: bl_ctrl_dcs, qcom,mdss-dsi-bl-max-level = 0xfff, 11/12 bit
+  * level sent as "fe 00" then DCS 0x51 with two bytes, big endian (the
+  * "bl-inverted-dbv" flag compensates the old little endian helper).
+- * Levels above oplus,dsi-bl-normal-max-level (0xdbb = 3515) are HBM; the
+- * downstream HBM enter/exit commands only change the 0x51 value (0x0fff /
+- * 0x0dbb), so the range is simply capped to the normal maximum here.
++ * The whole DBV range is exposed, as panel-raydium-rm692e5.c does for the
++ * same controller. Levels above oplus,dsi-bl-normal-max-level (0xdbb = 3515)
++ * up to 0xfff are the panel's high brightness range (stock lists 200 nits
++ * average and 540 nits peak for the panel): stock's HBM enter and exit
++ * commands are only "fe 00; 51 0f ff" and "51 0d bb", so no extra command
++ * is needed. Stock enters that range only from auto-brightness in sunlight
++ * and leaves it when hot; that policy belongs to userspace, which has to
++ * treat 3515 as the top of the range for sustained use.
+  */
+-#define OBR_BL_NORMAL_MAX	0xdbb
++#define OBR_BL_MAX		0xfff
+ #define OBR_BL_DEFAULT		0x666
+ 
+ /*
+@@ -772,7 +777,7 @@
+ 	const struct backlight_properties props = {
+ 		.type = BACKLIGHT_RAW,
+ 		.brightness = OBR_BL_DEFAULT,
+-		.max_brightness = OBR_BL_NORMAL_MAX,
++		.max_brightness = OBR_BL_MAX,
+ 	};
+ 
+ 	return devm_backlight_device_register(dev, dev_name(dev), dev, ctx,

@@ -1,0 +1,96 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# ovaltine-reset-reason: log, once per boot, what is known about how the phone last went down. Read only.
+#  1. ABL's verdict: the oplusboot.startupmode and oplusboot.mode tokens of the kernel command line (only
+#     those tokens: the command line also carries the device serial).
+#  2. The PMK8350 PON event log (PMIC SDAM at 0x7400, an nvmem device whose of_node ends in nvram@7400):
+#     a byte ring at 0x4b-0xbf (start at 0x48) of 4 byte entries (state, event, data hi, data lo), next
+#     write at 0x46; 117 bytes, so entry alignment moves one byte per lap. Raw hex, the entries newest
+#     first, then the newest reset's trigger and type. A kernel without
+#     kernel/drafts/resets/0001 exposes only 0x40-0x7f (half the FIFO).
+#  3. pstore: what this boot found in /sys/fs/pstore (systemd-pstore moves it to /var/lib/systemd/pstore).
+# Names follow Qualcomm's PON log numbering as decoded by the resets lane (2026-10-18); reset type
+# 0x01 = warm reset (DDR kept, ramoops survives), 0x07 = hard reset (DDR dropped). The nvmem files are
+# root-writable: this script only ever reads them.
+
+echo "abl: $(tr ' ' '\n' < /proc/cmdline | grep -E '^oplusboot\.(startupmode|mode)=' | tr '\n' ' ')"
+echo "reboot mode for the next reset: $(cat /sys/kernel/reboot/mode 2>/dev/null)"
+
+dev=; rr=
+for d in /sys/bus/nvmem/devices/spmi_sdam*; do
+	case "$(readlink -f "$d/of_node" 2>/dev/null)" in
+	*/nvram@7400) dev=$d ;;
+	*/nvram@7100) rr=$d ;;
+	esac
+done
+if [ -n "$dev" ]; then
+	hex=$(dd if="$dev/nvmem" bs=64 skip=1 count=2 2>/dev/null | od -An -v -tx1 | tr -s ' \n' ' ')
+	echo "pon log raw from 0x40: $hex"
+	echo "$hex" | awk '
+	BEGIN {
+		split("PON POFF ON RESET OFF FAULT WARM_RESET", st, " ")
+		ev["01"]="pon_trigger"; ev["02"]="otp_copy"; ev["03"]="trim"; ev["04"]="xvlo_check"
+		ev["05"]="pmic_check"; ev["06"]="reset_trigger"; ev["07"]="reset_type"; ev["08"]="warm_reset_count"
+		ev["09"]="fault_reason_1_2"; ev["0a"]="fault_reason_3"; ev["0b"]="pbs_pc_at_fault"
+		ev["0c"]="fundamental_reset"; ev["0d"]="pon_seq_start"; ev["0e"]="pon_success"
+		ev["0f"]="waiting_on_pshold"; ev["20"]="vreg_ready_check"
+		rt["01"]="WARM_RESET"; rt["04"]="SHUTDOWN"; rt["05"]="DVDD_SHUTDOWN"; rt["07"]="HARD_RESET"
+		rt["08"]="DVDD_HARD_RESET"
+	}
+	{
+		n = split($0, b, " ")             # b[1] is offset 0x40
+		end = 0x40 + n                    # first offset not read
+		push = strtonum("0x" b[7])        # 0x46: next byte to write
+		first = strtonum("0x" b[9])       # 0x48: ring start (0x4b), ring ends at 0xbf
+		len = 0xc0 - first
+		if (first < 0x48 || first > 0x60 || push < first || push > 0xbf) { print "pon log: header " b[7] " " b[9] " unexpected, no decode"; exit }
+		out = ""; trig = ""; type = ""; unread = 0
+		for (k = 1; k <= int(len / 4); k++) {
+			ok = 1; v = ""
+			for (j = 0; j < 4; j++) {
+				o = first + ((push - first - 4 * k + j) % len + len) % len
+				if (o >= end) ok = 0; else v = v " " b[o - 0x40 + 1]
+			}
+			if (!ok) { unread++; continue }
+			split(v, x, " "); s = strtonum("0x" x[1]); e = x[2]; dat = x[3] x[4]
+			name = (e in ev) ? ev[e] : ((e >= "10" && e <= "1c") ? "pmic_sid_fault" : "event_" e)
+			sn = (s >= 1 && s <= 7) ? st[s] : "state" s
+			if (e == "07" && type == "") { type = x[4]; want = 1 }
+			else if (e == "06" && want == 1) { trig = dat; want = 2 }
+			out = out " " sn "/" name "=" dat
+		}
+		print "pon log newest first (" unread " entries not readable):" out
+		if (type != "") print "pon log: newest reset trigger 0x" trig ", type 0x" type " (" ((type in rt) ? rt[type] : "unknown") ")"
+		else print "pon log: no reset entry readable"
+	}'
+	[ -n "$rr" ] && echo "restart reason byte (SDAM 0x7100 + 0x48): $(dd if="$rr/nvmem" bs=8 skip=9 count=1 2>/dev/null | od -An -tx1 | cut -c2-3)"
+else
+	echo "pon log: no nvmem device for SDAM 0x7400"
+fi
+
+# XBL's own boot log (partition xbl_sc_logs, read only): header "IMTL", ten 0x3000 byte text slots from
+# 0x1000, the word at 0x10 = offset of the newest slot (resets lane reading, 2026-10-18). One line per slot,
+# oldest first: the PMIC reset XBL saw ("Reset by", "Reset Type") and whether XBL reached ABL. A Warm slot
+# that never reaches ABL followed by a Hard one = a warm reset that XBL stalled on (about 30 s) until a hard
+# reset. Only these lines are printed: another line of that log carries the device serial.
+x=/dev/disk/by-partlabel/xbl_sc_logs
+if [ -r "$x" ] && [ "$(dd if=$x bs=4 count=1 2>/dev/null)" = IMTL ]; then
+	newest=$(dd if=$x bs=4 skip=4 count=1 2>/dev/null | od -An -tu4 | tr -d ' ')
+	n=$(( (newest - 4096) / 12288 ))
+	line="xbl log, oldest first:"
+	for k in 1 2 3 4 5 6 7 8 9 10; do
+		i=$(( (n + k) % 10 ))
+		t=$(dd if=$x bs=4096 skip=$(( 1 + i * 3 )) count=3 2>/dev/null | tr -c '[:print:]\n' '\n')
+		by=$(echo "$t" | grep -m1 -o 'PM: Reset by [A-Za-z0-9_ ]*' | sed 's/PM: Reset by //')
+		ty=$(echo "$t" | grep -m1 -o 'Reset Type: [A-Za-z ]*' | sed 's/Reset Type: //; s/ Reset//')
+		echo "$t" | grep -q 'APPSBL -  Image Load' && abl=ABL || abl=noABL
+		line="$line [${by:-?} ${ty:-?} $abl]"
+	done
+	echo "$line"
+fi
+
+f=$(ls /sys/fs/pstore 2>/dev/null | tr '\n' ' ')
+echo "pstore now: ${f:-empty}"
+a=$(ls -t /var/lib/systemd/pstore 2>/dev/null | head -1)
+[ -n "$a" ] && echo "pstore archive newest: /var/lib/systemd/pstore/$a: $(ls /var/lib/systemd/pstore/$a 2>/dev/null | tr '\n' ' ')"
+exit 0

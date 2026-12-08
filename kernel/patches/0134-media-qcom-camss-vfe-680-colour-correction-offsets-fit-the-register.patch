@@ -1,0 +1,31 @@
+From: isp lane <isp@ovaltine.local>
+Subject: [PATCH 8] media: qcom: camss: vfe-680: colour correction offsets fit the register
+
+The offset registers hold the offset times 128 in bits [31:16], so only
+offsets from -256 to 255 codes fit; 511 wrapped to a negative one. Accept what fits.
+Negative offsets measured on the OnePlus 10T: -147 takes the red pedestal
+off as expected (libcamera 0017 v2).
+
+---
+--- a/drivers/media/platform/qcom/camss/camss-vfe-680-isp.c	2026-10-19 06:24:00.439632362 +0000
++++ b/drivers/media/platform/qcom/camss/camss-vfe-680-isp.c	2026-10-19 06:24:00.440632365 +0000
+@@ -311,7 +311,7 @@
+ 	if (h->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE)
+ 		return 0;
+ 	for (i = 0; i < 3; i++) {
+-		if (b->offset[i] < -512 || b->offset[i] > 511)
++		if (b->offset[i] < -256 || b->offset[i] > 255)
+ 			return -EINVAL;
+ 		for (j = 0; j < 3; j++)
+ 			if (b->coeff[i][j] < -2048 || b->coeff[i][j] > 2047)
+--- a/include/uapi/linux/media/qcom/camss-ife-config.h	2026-10-19 06:24:00.440632365 +0000
++++ b/include/uapi/linux/media/qcom/camss-ife-config.h	2026-10-19 06:24:00.440632365 +0000
+@@ -55,7 +55,7 @@
+  * @coeff: rows are the R, G, B outputs, columns the R, G, B inputs; signed
+  *	   Q4.7 (128 = 1.0), -2048 to 2047
+  * @offset: added to the R, G, B outputs, in units of the 10 bit range
+- *	    (-512 to 511)
++ *	    (-256 to 255; the register holds 128 per code in 16 bits)
+  */
+ struct qcom_ife_params_ccm {
+ 	struct v4l2_isp_block_header header;

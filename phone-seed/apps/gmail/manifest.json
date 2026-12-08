@@ -1,0 +1,12 @@
+{
+ "type": "webapp",
+ "name": "Gmail",
+ "url": "https://mail.google.com/",
+ "browser": "chromium",
+ "appKey": "a8b777fa198dc5c1",
+ "themeColor": "#ffffff",
+ "color": "#ffffff",
+ "description": "Gmail web app (mail.google.com).",
+ "shared": true,
+ "icon": "icon.png"
+}

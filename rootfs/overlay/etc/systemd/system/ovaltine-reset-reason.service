@@ -1,0 +1,13 @@
+[Unit]
+Description=Log how the phone last went down (ABL verdict, PMIC PON log, pstore)
+# Read only, once per boot (resets lane, issue #412). After systemd-pstore so the pstore line shows
+# what it archived to /var/lib/systemd/pstore. journalctl -b -u ovaltine-reset-reason
+After=systemd-pstore.service local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/ovaltine/ovaltine-reset-reason
+SyslogIdentifier=reset-reason
+
+[Install]
+WantedBy=multi-user.target

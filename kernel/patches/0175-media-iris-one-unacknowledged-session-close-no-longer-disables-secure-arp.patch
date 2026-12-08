@@ -1,0 +1,69 @@
+From: Agent 30 (kernel #106) <draft>
+Subject: [PATCH] media: iris: one unacknowledged session close no longer disables secure ARP for the boot
+
+When a session's ARP buffer is freed while still queued and the firmware never acknowledged the session close,
+iris_secure_arp_free() kept the buffer (right: the firmware may still own it) and set ctx->poisoned (wrong scope).
+Every later iris_secure_arp_alloc() then failed with -EIO, so after one encoder was killed mid-stream (SIGTERM,
+2026-11-07, camera lane: "release/close not acknowledged") no encoder could start until a reboot.
+
+Keep the buffer exactly as before (secure-owned, mapped, IOVA reserved, quarantined at remove) and count it, but
+leave the context usable: new sessions get new memory and IOVAs. The context is still poisoned for IOMMU or
+ownership failures, which do say something about the domain, and once quarantined memory passes 32 MB, so a
+firmware that keeps failing its closes cannot leak without bound. Applies after 0174.
+---
+--- a/drivers/media/platform/qcom/iris/iris_secure_arp.c
++++ b/drivers/media/platform/qcom/iris/iris_secure_arp.c
+@@ -24,8 +24,15 @@
+ 	struct mutex lock;
+ 	struct list_head buffers;
+ 	bool poisoned;
++	size_t quarantined;		/* bytes kept from sessions whose firmware never let go of them */
+ };
+ 
++/*
++ * Quarantined ARP memory a context may hold before it stops handing out more: one killed session's buffers are
++ * set aside, a firmware that keeps failing its closes does not leak without bound.
++ */
++#define IRIS_SECURE_QUARANTINE_MAX	SZ_32M
++
+ struct iris_secure_buffer {
+ 	struct list_head list;
+ 	struct iris_secure_ctx *ctx;
+@@ -45,6 +52,28 @@
+ 		&phys, mem->iova, mem->size, reason);
+ }
+ 
++/*
++ * The firmware did not acknowledge a session close, so it may still own this buffer: keep it exactly as it is
++ * (secure-owned, mapped, its IOVA reserved) for the rest of the boot, but do not condemn the context. That is a
++ * statement about one session, not about the IOMMU domain: poisoning here turned one killed encoder (a SIGTERM
++ * mid-stream, 2026-11-07) into "every later STREAMON fails with EIO until a reboot". New sessions get new memory
++ * and new IOVAs; the context is still poisoned for real domain or ownership failures, and once the quarantine
++ * passes IRIS_SECURE_QUARANTINE_MAX.
++ */
++static void iris_secure_quarantine_session(struct iris_secure_buffer *mem)
++{
++	struct iris_secure_ctx *ctx = mem->ctx;
++	phys_addr_t phys = virt_to_phys(mem->pages);
++
++	ctx->quarantined += mem->size;
++	if (ctx->quarantined > IRIS_SECURE_QUARANTINE_MAX)
++		ctx->poisoned = true;
++
++	dev_warn(ctx->dev, "keeping ARP %pa iova %#lx size %zu until reboot: session close not acknowledged (%zu bytes kept%s)\n",
++		 &phys, mem->iova, mem->size, ctx->quarantined,
++		 ctx->poisoned ? ", limit reached, no more secure sessions" : "");
++}
++
+ /* Caller holds ctx->lock; failed transitions retain both memory and IOVA. */
+ static void iris_secure_release(struct iris_secure_buffer *mem, size_t mapped)
+ {
+@@ -166,7 +195,7 @@
+ 
+ 	mutex_lock(&ctx->lock);
+ 	if ((buffer->attr & BUF_ATTR_QUEUED) && !inst->session_closed)
+-		iris_secure_retain(mem, "firmware release/close not acknowledged");
++		iris_secure_quarantine_session(mem);
+ 	else
+ 		iris_secure_release(mem, mem->size);
+ 	mutex_unlock(&ctx->lock);

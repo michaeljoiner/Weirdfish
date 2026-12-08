@@ -1,0 +1,48 @@
+/* name: Flexoki Light, mode: light, accent: #205EA6 */
+:root {
+  --bg: #FFFCF0;
+  --bg-outer: #F2EFE4;
+  --surface: #FFFEFB;
+  --surface-2: #EDEADF;
+  --surface-3: #FFFEFB;
+  --card: #FFFEFB;
+  --border: #D5D3C8;
+  --border-2: #C1BEB5;
+  --track: #E0DED3;
+  --dot-off: #CCCAC0;
+  --text: #100F0F;
+  --text-dim: #696763;
+  --text-dim-2: #494845;
+  --text-dim-3: #686863;
+  --text-dim-4: #686863;
+  --text-dim-5: #696763;
+  --text-label: #343331;
+  --accent: #205EA6;
+  --accent-text: #FFFFFF;
+  --danger: #B44238;
+  --ok: #5F6C28;
+  --tile-from: #FFFEFB;
+  --tile-to: #EDEADF;
+  --tile-border: rgba(0, 0, 0, 0.08);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 1px 2px rgba(40, 32, 20, 0.08), 0 12px 32px rgba(40, 32, 20, 0.14);
+  --shadow-card: 0 1px 2px rgba(40, 32, 20, 0.08), 0 8px 24px rgba(40, 32, 20, 0.12);
+  --scrim: rgba(30, 24, 14, 0.35);
+  --wallpaper: radial-gradient(120% 55% at 50% 110%, #BCCDDA 0%, transparent 60%), linear-gradient(var(--bg), var(--bg));
+  --elev: 0 1px 2px rgba(40, 32, 20, 0.06);
+  --seg-track: var(--surface-2);
+  --seg-thumb: var(--surface);
+}

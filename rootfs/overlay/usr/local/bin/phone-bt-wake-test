@@ -1,0 +1,30 @@
+#!/bin/bash
+# phone-bt-wake-test [BACKSTOP_SECONDS]: does a Bluetooth device wake the phone from suspend? (issue #704)
+# Needs: a Bluetooth device already paired and connected (keyboard, mouse or headset button), run as root on the phone
+# or over ssh. The phone suspends (s2idle) and a backstop timer wakes it after BACKSTOP_SECONDS (default 120) if the
+# device does not. Press a key / move the mouse on the device 20 s after the screen goes off. Result in
+# /var/tmp/bt-wake-test.txt (ssh drops during the suspend; read it after the phone is back).
+# PASS = the 894000.serial wakeup source counted the wake and the phone was back well before the backstop.
+BS=${1:-120}
+O=/var/tmp/bt-wake-test.txt
+W=/sys/class/wakeup
+src() { for w in $W/*; do [ "$(cat $w/name)" = "$1" ] && cat $w/event_count && return; done; echo 0; }
+conn=$(bluetoothctl devices Connected 2>/dev/null | wc -l)
+[ "$conn" -ge 1 ] || { echo "No connected Bluetooth device. Pair one first (bluetoothctl pair/connect), then run again."; exit 1; }
+[ "$(cat /sys/power/mem_sleep | grep -o '\[[a-z0-9]*\]')" = "[s2idle]" ] || echo "note: mem_sleep is not s2idle; the test still runs"
+before_s=$(src 894000.serial); before_r=$(src "c400000.spmi:pmic@0:rtc@6100"); before_p=$(src c400000.spmi:pmic@0:pon@1300:pwrkey)
+t0=$(date +%s)
+{ echo "BT wake test $(date '+%F %T'), backstop ${BS}s, connected devices: $conn"; echo "before: serial=$before_s rtc=$before_r pwrkey=$before_p"; } > $O
+systemd-run -q --unit=bt-wake-backstop --on-active="$BS" --property=WakeSystem=yes /bin/true
+echo "Suspending in 5 s. After about 20 s press a key or move the mouse on the Bluetooth device."
+sleep 5
+systemctl suspend
+sleep 3
+t1=$(date +%s)
+after_s=$(src 894000.serial); after_r=$(src "c400000.spmi:pmic@0:rtc@6100"); after_p=$(src c400000.spmi:pmic@0:pon@1300:pwrkey)
+systemctl stop bt-wake-backstop.timer 2>/dev/null
+el=$((t1-t0))
+{ echo "back after ${el}s: serial +$((after_s-before_s)) rtc +$((after_r-before_r)) pwrkey +$((after_p-before_p))"
+  if [ $((after_s-before_s)) -gt 0 ] && [ "$el" -lt $((BS-5)) ]; then echo "RESULT: PASS (Bluetooth woke the phone)"
+  elif [ $((after_r-before_r)) -gt 0 ]; then echo "RESULT: FAIL (the backstop timer woke it; Bluetooth did not)"
+  else echo "RESULT: unclear (woken by $( [ $((after_p-before_p)) -gt 0 ] && echo the power key || echo something else))"; fi; } | tee -a $O

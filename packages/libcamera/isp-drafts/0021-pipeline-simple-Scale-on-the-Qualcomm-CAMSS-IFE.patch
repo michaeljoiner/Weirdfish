@@ -1,0 +1,124 @@
+From 05b649e44507ce950e98d735ec8ccae8dbb19d3f Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Fri, 30 Oct 2026 14:40:40 -0700
+Subject: [PATCH] pipeline: simple: Scale on the Qualcomm CAMSS IFE
+
+---
+ src/libcamera/pipeline/simple/simple.cpp | 75 ++++++++++++++++++++++--
+ 1 file changed, 70 insertions(+), 5 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 78fb154..c0c70ad 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -807,6 +807,19 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
+ 			config.outputSizes = config.captureSize;
+ 		}
+ 
++		/*
++		 * The Qualcomm IFE pixel path scales down in hardware (sink
++		 * compose and source crop of the VFE pixel subdev): offer every
++		 * size from 1/16 of the capture size up to it, widths in steps
++		 * of 16 (the line based write masters), heights in steps of 2.
++		 */
++		if (hwIsp_) {
++			const Size &cap = config.captureSize;
++			Size min{ std::max(16U, (cap.width / 16 + 15) & ~15U),
++				  std::max(4U, (cap.height / 16 + 1) & ~1U) };
++			config.outputSizes = SizeRange(min, cap, 16, 2);
++		}
++
+ 		configs_.push_back(config);
+ 	}
+ }
+@@ -1642,9 +1655,14 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 			status = Adjusted;
+ 		}
+ 
+-		/* \todo Create a libcamera core class to group format and size */
++		/*
++		 * \todo Create a libcamera core class to group format and size
++		 *
++		 * A size the IFE scales to is not a conversion: the video node
++		 * delivers it.
++		 */
+ 		if (cfg.pixelFormat != pipeConfig_->captureFormat ||
+-		    cfg.size != pipeConfig_->captureSize)
++		    (cfg.size != pipeConfig_->captureSize && !data_->hwIsp_))
+ 			needConversion_ = true;
+ 
+ 		/* Set the stride and frameSize. */
+@@ -1834,9 +1852,56 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 		videoFormat = cfgBayer.toV4L2PixelFormat();
+ 	}
+ 
++	/*
++	 * The IFE pixel path writes the stream's size: the VFE pixel subdev
++	 * (the entity in front of the video node) scales the sensor frame to
++	 * cover it, keeping the aspect ratio, and crops the centre.
++	 */
++	Size outSize = pipeConfig->captureSize;
++	if (data->hwIsp_ && !config->needConversion() && config->size() == 1 &&
++	    config->at(0).size != outSize && data->entities_.size() >= 2) {
++		const SimpleCameraData::Entity &e = *std::prev(data->entities_.end(), 2);
++		V4L2Subdevice *sd = subdev(e.entity);
++		const Size &in = pipeConfig->captureSize;
++		const Size &out = config->at(0).size;
++
++		if (sd && e.sink && e.source) {
++			/* scale factor: the larger of the two ratios, so the output is covered */
++			uint64_t num = std::max<uint64_t>(uint64_t(out.width) * in.height,
++							  uint64_t(out.height) * in.width);
++			Size scaled{ static_cast<unsigned int>((uint64_t(in.width) * num /
++								(uint64_t(in.width) * in.height) + 1) & ~1U),
++				     static_cast<unsigned int>((uint64_t(in.height) * num /
++								(uint64_t(in.width) * in.height) + 1) & ~1U) };
++			scaled.width = std::clamp(scaled.width, out.width, in.width);
++			scaled.height = std::clamp(scaled.height, out.height, in.height);
++			Rectangle compose{ 0, 0, scaled };
++			Rectangle crop{ static_cast<int>(((scaled.width - out.width) / 2) & ~1U),
++					static_cast<int>(((scaled.height - out.height) / 2) & ~1U), out };
++
++			ret = sd->setSelection(e.sink->index(), V4L2_SEL_TGT_COMPOSE, &compose);
++			if (!ret)
++				ret = sd->setSelection(e.source->index(), V4L2_SEL_TGT_CROP, &crop);
++			V4L2SubdeviceFormat srcFmt{};
++			if (!ret)
++				ret = sd->getFormat(e.source->index(), &srcFmt);
++			if (ret || srcFmt.size != out) {
++				LOG(SimplePipeline, Error)
++					<< "IFE cannot scale " << in << " to " << out
++					<< " (compose " << compose << ", crop " << crop
++					<< ", source " << srcFmt.size << ")";
++				return ret ? ret : -EINVAL;
++			}
++			LOG(SimplePipeline, Info)
++				<< "IFE scales " << in << " to " << compose.size()
++				<< ", crop " << crop;
++			outSize = out;
++		}
++	}
++
+ 	V4L2DeviceFormat captureFormat;
+ 	captureFormat.fourcc = videoFormat;
+-	captureFormat.size = pipeConfig->captureSize;
++	captureFormat.size = outSize;
+ 
+ 	uint32_t requested_bpl = 0;
+ 	if (data->swIsp_ && rawCapture)
+@@ -1854,10 +1919,10 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	}
+ 
+ 	if (captureFormat.fourcc != videoFormat ||
+-	    captureFormat.size != pipeConfig->captureSize) {
++	    captureFormat.size != outSize) {
+ 		LOG(SimplePipeline, Error)
+ 			<< "Unable to configure capture in "
+-			<< pipeConfig->captureSize << "-" << videoFormat
++			<< outSize << "-" << videoFormat
+ 			<< " (got " << captureFormat << ")";
+ 		return -EINVAL;
+ 	}
+-- 
+2.54.0 (Apple Git-157)
+

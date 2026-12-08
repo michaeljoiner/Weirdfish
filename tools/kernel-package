@@ -1,0 +1,25 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# kernel-package: pack a built kernel for an update on the phone (phone-kernel-update, docs/KERNEL-UPDATE.md).
+#
+#   tools/kernel-package [OUTDIR]     default out/ ; writes OUTDIR/ovaltine-kernel-<build>.tar
+#
+# The tar holds boot.img, vendor_boot.img, modules.tar.gz, SHA256SUMS (of those three) and KERNEL (build number,
+# kernel release, build date). Only images whose SHA256SUMS match are packed. No signature yet (see the doc).
+set -euo pipefail
+PORT=$(cd "$(dirname "$0")/.." && pwd)
+O=${1:-$PORT/out}; O=$(cd "$O" && pwd)
+cd "$O"
+shasum -a 256 -c SHA256SUMS >/dev/null 2>&1 || { echo "kernel-package: $O/SHA256SUMS does not match"; exit 1; }
+ver=$(gunzip -c Image.gz 2>/dev/null | strings | grep -m1 -E '^Linux version .* #[0-9]+ SMP' || true)
+build=$(printf '%s\n' "$ver" | sed -n 's/.*#\([0-9][0-9]*\) SMP.*/\1/p')
+krel=$(cat modules.release)
+[ -n "$build" ] && [ -n "$krel" ] || { echo "kernel-package: no build number or kernel release"; exit 1; }
+T=$(mktemp -d "$PORT/tmp/kpkg.XXXXXX")
+cp boot.img vendor_boot.img modules.tar.gz "$T/"
+printf 'build=%s\nrelease=%s\ndate=%s\nversion=%s\n' "$build" "$krel" "$(date -u +%Y-%m-%dT%H:%MZ)" "$ver" > "$T/KERNEL"
+( cd "$T" && shasum -a 256 boot.img vendor_boot.img modules.tar.gz KERNEL > SHA256SUMS )
+P=$O/ovaltine-kernel-$build.tar
+tar -C "$T" -cf "$P" KERNEL SHA256SUMS boot.img vendor_boot.img modules.tar.gz
+rm -r "$T"
+echo "KERNEL_PACKAGE_OK $P ($(du -h "$P" | cut -f1)), build #$build, $krel"

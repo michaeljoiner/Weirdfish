@@ -1,0 +1,7 @@
+[Unit]
+Description=Stop Waydroid after 10 minutes without an Android window
+
+[Service]
+Type=oneshot
+Slice=session.slice
+ExecStart=%h/phone/bin/phone-waydroid idle-check

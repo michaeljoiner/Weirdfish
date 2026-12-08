@@ -1,0 +1,53 @@
+From e13e9937bf8c5b468c511ab385f0e4893fbfea16 Mon Sep 17 00:00:00 2001
+From: camera lane <noreply@anthropic.com>
+Date: Sat, 7 Nov 2026 17:21:42 -0800
+Subject: [PATCH] pipeline: simple: Honour the application's sensor
+ configuration
+
+The pipeline picked the smallest sensor mode that covers the streams and
+ignored CameraConfiguration::sensorConfig. A mode can carry more than the
+picture: the IMX766 sends its phase detection data only in its 4096x3072
+mode, and the main camera's 720x540 preview always got the 2048x1536 mode,
+also with libcamerasrc sensor-config=4096x3072. Pick the mode of the
+requested output size when it can produce every stream.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/libcamera/pipeline/simple/simple.cpp | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 67f7cf7..4d1afe3 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1551,6 +1551,27 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 			maxPipeConfig = pipeConfig;
+ 	}
+ 
++	/*
++	 * An explicit sensor configuration (libcamerasrc sensor-config) picks the
++	 * sensor mode of that output size when it can produce every stream. The
++	 * smallest mode is right for most uses, but a mode can carry more than
++	 * the picture: the IMX766 sends its phase detection data only in its
++	 * 4096x3072 mode, which the main camera's 720x540 preview would never get.
++	 */
++	if (sensorConfig) {
++		for (const SimpleCameraData::Configuration *pipeConfig : *configs) {
++			const Size &maxOutputSize = pipeConfig->outputSizes.max;
++			if (pipeConfig->sensorSize == sensorConfig->outputSize &&
++			    maxOutputSize.width >= maxProcessedStreamSize.width &&
++			    maxOutputSize.height >= maxProcessedStreamSize.height &&
++			    pipeConfig->captureSize.width >= maxRawStreamSize.width &&
++			    pipeConfig->captureSize.height >= maxRawStreamSize.height) {
++				pipeConfig_ = pipeConfig;
++				break;
++			}
++		}
++	}
++
+ 	/* If no configuration was large enough, select the largest one. */
+ 	if (!pipeConfig_)
+ 		pipeConfig_ = maxPipeConfig;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# cursor-mouse: show Hyprland's pointer only while a real mouse or touchpad is connected (#358, docs/BOOT.md "Cursor").
+#
+# hypr/hyprland.lua sets cursor.invisible = true, so the touch-only phone never shows an arrow, from Hyprland's first
+# frame on (before, it sat on the boot and lock screens until the first tap). This watcher, started by bin/session-start
+# at every compositor start, turns the cursor on while a pointer device is present and off again when it goes:
+#   a pointer = an input device with relative X and Y (mouse, trackball, trackpoint) or INPUT_PROP_POINTER without
+#   INPUT_PROP_DIRECT (touchpad, drawing tablet). The touchscreen, agentd's uinput touchscreen, buttons and the
+#   emulator's absolute tablet are not pointers.
+# It rechecks on every input hotplug (udevadm monitor) and after a config reload (Hyprland's socket2 "configreloaded",
+# since the reload puts invisible = true back). It exits when the compositor goes away. hide_on_touch still hides the
+# arrow at a touch while a mouse is plugged in; moving the mouse brings it back.
+#   cursor-mouse            the watcher (one per Hyprland instance)
+#   cursor-mouse --check    print the pointer devices found and exit
+import fcntl, os, select, socket, subprocess, sys, time
+
+INPUT_PROP_POINTER, INPUT_PROP_DIRECT = 0x1, 0x2
+
+
+def bits(path):
+    try:
+        with open(path) as f:
+            words = f.read().split()
+        return int(words[-1], 16) if words else 0   # the last word holds the lowest bits
+    except (OSError, ValueError):
+        return 0
+
+
+def pointers():
+    found = []
+    base = "/sys/class/input"
+    for d in sorted(os.listdir(base)):
+        if not d.startswith("input"):
+            continue
+        p = os.path.join(base, d)
+        rel = bits(f"{p}/capabilities/rel")
+        props = bits(f"{p}/properties")
+        if (rel & 0x3) == 0x3 or (props & INPUT_PROP_POINTER and not props & INPUT_PROP_DIRECT):
+            try:
+                name = open(f"{p}/name").read().strip()
+            except OSError:
+                name = d
+            found.append(name)
+    return found
+
+
+def apply():
+    found = pointers()
+    hidden = "false" if found else "true"
+    subprocess.run(["hyprctl", "eval", "hl.config({ cursor = { invisible = %s } })" % hidden],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(f"cursor-mouse: invisible={hidden} pointers={found}", file=sys.stderr, flush=True)
+
+
+def main():
+    if "--check" in sys.argv:
+        print("\n".join(pointers()) or "(no pointer devices)")
+        return 0
+    run = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if not sig:
+        print("cursor-mouse: no HYPRLAND_INSTANCE_SIGNATURE", file=sys.stderr)
+        return 1
+    lock = open(f"{run}/cursor-mouse.lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)   # a watcher from the previous compositor leaves when its socket2 closes
+    ev = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    for _ in range(50):
+        try:
+            ev.connect(f"{run}/hypr/{sig}/.socket2.sock")
+            break
+        except OSError:
+            time.sleep(0.1)
+    else:
+        return 1
+    # stdbuf: udevadm's output to a pipe would otherwise sit in a block buffer
+    udev = subprocess.Popen(["stdbuf", "-oL", "udevadm", "monitor", "--udev", "--subsystem-match=input"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    apply()
+    buf, due = b"", None
+    try:
+        while True:
+            timeout = None if due is None else max(0.0, due - time.monotonic())
+            r, _, _ = select.select([ev, udev.stdout], [], [], timeout)
+            if ev in r:
+                chunk = ev.recv(65536)
+                if not chunk:
+                    return 0                       # the compositor is gone
+                buf += chunk
+                *lines, buf = buf.split(b"\n")
+                if any(l.startswith(b"configreloaded>>") for l in lines):
+                    due = time.monotonic() + 0.2
+            if udev.stdout in r:
+                line = udev.stdout.readline()
+                if not line:
+                    return 1
+                if b" add " in line or b" remove " in line:
+                    due = time.monotonic() + 0.5   # one recheck after a burst of add events
+            if due is not None and time.monotonic() >= due:
+                due = None
+                apply()
+    finally:
+        udev.kill()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

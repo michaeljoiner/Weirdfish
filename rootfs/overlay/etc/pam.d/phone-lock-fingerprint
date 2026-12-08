@@ -1,0 +1,7 @@
+#%PAM-1.0
+# Fingerprint stack (docs/SECURITY.md). Not used: the lock screen verifies through fpjvd's fprintd API in the server
+# (shell/fprint.mjs) and asks phone-pin to unlock. Kept for a consumer that wants pam_fprintd; the Arch fprintd package
+# would be needed for pam_fprintd.so (then mask fprintd.service and its activation file: fpjvd owns the bus name). phone-pin's policy (strong()) decides whether it may be used at all:
+# after a boot, 72 h without a PIN, 4 h without an unlock or 5 failed tries the lock screen asks for the PIN.
+auth      required  pam_fprintd.so  max-tries=5 timeout=15
+account   required  pam_permit.so

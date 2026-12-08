@@ -1,0 +1,78 @@
+From 22e0bcabf751989d78b60195fff3d425c0e440dc Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 17:56:14 -0700
+Subject: [PATCH] soundwire: qcom, ASoC: lpass macros: power down on system
+ suspend
+
+The SoundWire masters and the LPASS rx/tx/va macros only have runtime PM.
+The PM core holds a runtime PM reference on every device across a system
+suspend, so a master that is still inside its 3 s autosuspend delay
+when suspend starts (an audio stream closed shortly before) stays
+active: its iface clock, and with it the macro MCLK/NPL/fsgen clocks
+voted through q6prm, stay on, and the SoC reaches no AOSS/CX/DDR sleep
+for the whole suspend (seen on SM8475, OnePlus 10T).
+
+Use pm_runtime_force_suspend()/pm_runtime_force_resume() as system sleep
+callbacks. They run in the normal suspend phase, while GPR to the ADSP
+still works for the clock votes; fw_devlink orders each master (clock
+consumer) before its macro (provider). Card-level PCM suspend has already
+stopped running streams at that point. A device that was runtime-active
+is resumed again on system resume.
+---
+ drivers/soundwire/qcom.c          | 1 +
+ sound/soc/codecs/lpass-rx-macro.c | 1 +
+ sound/soc/codecs/lpass-tx-macro.c | 1 +
+ sound/soc/codecs/lpass-va-macro.c | 1 +
+ 4 files changed, 4 insertions(+)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index 55678a3..832bf25 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1826,6 +1826,7 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+ }
+ 
+ static const struct dev_pm_ops swrm_dev_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	SET_RUNTIME_PM_OPS(swrm_runtime_suspend, swrm_runtime_resume, NULL)
+ };
+ 
+diff --git a/sound/soc/codecs/lpass-rx-macro.c b/sound/soc/codecs/lpass-rx-macro.c
+index 282a6aa..8e83824 100644
+--- a/sound/soc/codecs/lpass-rx-macro.c
++++ b/sound/soc/codecs/lpass-rx-macro.c
+@@ -3997,6 +3997,7 @@ static int rx_macro_runtime_resume(struct device *dev)
+ }
+ 
+ static const struct dev_pm_ops rx_macro_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	RUNTIME_PM_OPS(rx_macro_runtime_suspend, rx_macro_runtime_resume, NULL)
+ };
+ 
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+index a8e83eb..d40ac1c 100644
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -2435,6 +2435,7 @@ static int tx_macro_runtime_resume(struct device *dev)
+ }
+ 
+ static const struct dev_pm_ops tx_macro_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	RUNTIME_PM_OPS(tx_macro_runtime_suspend, tx_macro_runtime_resume, NULL)
+ };
+ 
+diff --git a/sound/soc/codecs/lpass-va-macro.c b/sound/soc/codecs/lpass-va-macro.c
+index dbc5795..0ed9f94 100644
+--- a/sound/soc/codecs/lpass-va-macro.c
++++ b/sound/soc/codecs/lpass-va-macro.c
+@@ -1765,6 +1765,7 @@ static int va_macro_runtime_resume(struct device *dev)
+ 
+ 
+ static const struct dev_pm_ops va_macro_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	RUNTIME_PM_OPS(va_macro_runtime_suspend, va_macro_runtime_resume, NULL)
+ };
+ 
+-- 
+2.50.1 (Apple Git-155)
+

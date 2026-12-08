@@ -1,0 +1,15 @@
+81voltd 1.2.0.r2.ga7794dd-1
+gtk2 2.24.33-5
+hexagonrpcd 0.3.2.r0.gb7eff23-1
+iio-sensor-proxy-git 3.9.r0.0085ddf-2
+libfastrpc 0.0.1.r20261008.ga56e9d4-1
+libssc-git 0.4.4.r8.g54dd13e-4
+mmsd-tng 2.6.4-1
+phone-camera-cct 2026.11.19-1
+phone-camera-zsl 2026.11.18-2
+phone-hdrplus 2026.11.20-1
+qrtr 1.2-1
+rmtfs 1.2-1
+steam 1.0.0.87-1
+steam-devices 1.0.0.87-1
+tqftpserv 1.2-1

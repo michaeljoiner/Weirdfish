@@ -1,0 +1,43 @@
+From: resets lane <ovaltine@localhost>
+Subject: [PATCH] pstore/ram: report what each zone held at boot (debug, OnePlus 10T)
+
+A warm reset (PMIC reset type 0x01) still left /sys/fs/pstore empty although the console zone held
+error lines. Say at info level what the zone looked like at boot: an empty valid buffer, a valid
+buffer with data, or no valid header (with the signature found: 0 means the memory was cleared,
+anything else that it was overwritten or lost). Debug aid; drop once ramoops is known to survive.
+
+Signed-off-by: resets lane <ovaltine@localhost>
+---
+ fs/pstore/ram_core.c | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/fs/pstore/ram_core.c b/fs/pstore/ram_core.c
+--- a/fs/pstore/ram_core.c
++++ b/fs/pstore/ram_core.c
+@@ -539,7 +539,7 @@ static int persistent_ram_post_init(struct persistent_ram_zone *prz, u32 sig,
+ 
+ 	if (prz->buffer->sig == sig) {
+ 		if (buffer_size(prz) == 0 && buffer_start(prz) == 0) {
+-			pr_debug("found existing empty buffer\n");
++			pr_info("%s: found existing empty buffer\n", prz->label);
+ 			return 0;
+ 		}
+ 
+@@ -549,13 +549,13 @@ static int persistent_ram_post_init(struct persistent_ram_zone *prz, u32 sig,
+ 				buffer_size(prz), buffer_start(prz));
+ 			zap = true;
+ 		} else {
+-			pr_debug("found existing buffer, size %zu, start %zu\n",
+-				 buffer_size(prz), buffer_start(prz));
++			pr_info("%s: found existing buffer, size %zu, start %zu\n",
++				prz->label, buffer_size(prz), buffer_start(prz));
+ 			persistent_ram_save_old(prz);
+ 		}
+ 	} else {
+-		pr_debug("no valid data in buffer (sig = 0x%08x)\n",
+-			 prz->buffer->sig);
++		pr_info("%s: no valid data in buffer (sig = 0x%08x, want 0x%08x)\n",
++			prz->label, prz->buffer->sig, sig);
+ 		prz->buffer->sig = sig;
+ 		zap = true;
+ 	}

@@ -1,0 +1,74 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# ovaltine-gpu-check: may the phone session start? Board task #29 (from #28). greetd's ExecCondition
+# (greetd.service.d/10-gpu-firmware.conf) runs it as root before the session.
+#
+# Without the GPU's firmware Hyprland aborts in initEGL, start-hyprland starts it again, and the phone sits on the
+# boot splash for ever with nothing to say why (8.2's first upload: no kernel modules, so the first-boot firmware copy
+# could not run). Here: when the firmware the GPU loads is missing, the session is not started at all (exit 1 makes
+# systemd skip greetd, a condition, not a failure) and the panel shows a screen that says what is wrong and what to
+# do next. The USB serial console still offers a login.
+#
+# The files: qcom/a730_sqe.fw (the GPU's microcode) and qcom/sm8475/oneplus/ovaltine/a730_zap.mdt (the zap shader,
+# with its .b00-.b02), both copied from the phone's own partitions on a firmware-free image's first boot
+# (ovaltine-firmware.service); and qcom/gmu_gen70000.bin, which every image carries. Each is looked for where the
+# kernel's loader looks (updates/<release>, updates, <release>, then the folder itself) and, for the microcode and
+# the GMU file, under the old unprefixed names drm/msm also tries. A .zst or .xz copy counts only when the running
+# kernel was built to load it (CONFIG_FW_LOADER_COMPRESS_ZSTD/_XZ in /proc/config.gz); a compressed copy the kernel
+# might not load is "can't tell", not "missing".
+#
+# Exit 0: present (or this check could not decide: it never stops a boot on its own error). Exit 1: missing, and
+# only then: greetd's drop-in skips the session on exit 1 alone, so a script that can't run starts the session.
+#   ovaltine-gpu-check            the check, and the error screen when something is missing
+#   ovaltine-gpu-check --dry-run  the check only, prints what is missing, draws nothing
+# Test overrides: FW_DIR (/usr/lib/firmware), SPLASH (/usr/local/bin/ovaltine-splash), SCREEN (the image), STATE,
+# CMDLINE (/proc/cmdline), PKILL, KCONFIG (/proc/config.gz), KREL (uname -r).
+FW_DIR=${FW_DIR:-/usr/lib/firmware}
+SPLASH=${SPLASH:-/usr/local/bin/ovaltine-splash}
+SCREEN=${SCREEN:-/usr/local/share/ovaltine/gpufw-missing.pam}
+STATE=${STATE:-/var/lib/ovaltine-firmware}
+CMDLINE=${CMDLINE:-/proc/cmdline}
+PKILL=${PKILL:-pkill}
+KCONFIG=${KCONFIG:-/proc/config.gz}
+KREL=${KREL:-$(uname -r)}
+DRY=0
+[ "${1:-}" = --dry-run ] && DRY=1
+NEED="qcom/a730_sqe.fw qcom/gmu_gen70000.bin qcom/sm8475/oneplus/ovaltine/a730_zap.mdt
+qcom/sm8475/oneplus/ovaltine/a730_zap.b00 qcom/sm8475/oneplus/ovaltine/a730_zap.b01 qcom/sm8475/oneplus/ovaltine/a730_zap.b02"
+
+[ -d "$FW_DIR" ] || { echo "ovaltine-gpu-check: no $FW_DIR; not deciding" >&2; exit 0; }
+# Which compressed forms the kernel loads: y, n, or ? (no config to read)
+kopt() { [ -r "$KCONFIG" ] || { echo '?'; return; }
+  if zcat -f "$KCONFIG" 2>/dev/null | grep -qx "CONFIG_FW_LOADER_COMPRESS_$1=y"; then echo y; else echo n; fi; }
+ZST=$(kopt ZSTD) XZ=$(kopt XZ)
+DIRS="$FW_DIR/updates/$KREL $FW_DIR/updates $FW_DIR/$KREL $FW_DIR"
+# 0 found, 1 not anywhere, 2 only compressed in a form the kernel may not load
+look() { local f=$1 names=$1 d n r=1
+  case "$f" in qcom/a730_sqe.fw|qcom/gmu_gen70000.bin) names="$f ${f#qcom/}" ;; esac
+  for d in $DIRS; do for n in $names; do
+    [ -s "$d/$n" ] && return 0
+    if [ -s "$d/$n.zst" ]; then [ "$ZST" = y ] && return 0; [ "$ZST" = '?' ] && r=2; fi
+    if [ -s "$d/$n.xz" ]; then [ "$XZ" = y ] && return 0; [ "$XZ" = '?' ] && r=2; fi
+  done; done
+  return $r; }
+missing=() unsure=()
+for f in $NEED; do
+  look "$f"; case $? in 1) missing+=("$f") ;; 2) unsure+=("$f") ;; esac
+done
+[ ${#unsure[@]} -gt 0 ] && echo "ovaltine-gpu-check: only compressed copies of ${unsure[*]}, and no kernel config to say they load; not deciding" >&2
+[ ${#missing[@]} -eq 0 ] && exit 0
+
+why="GPU firmware missing: ${missing[*]}"
+if [ -e "$STATE/installed" ]; then why="$why (the firmware install says done: a file was removed later)"
+else why="$why (the first-boot firmware copy did not finish: journalctl -u ovaltine-firmware)"; fi
+echo "ovaltine-gpu-check: $why; not starting the session (docs/FIRMWARE.md, \"When the first-boot install fails\")" >&2
+logger -t ovaltine-gpu-check -p user.err "$why; session not started" 2>/dev/null
+[ $DRY = 1 ] && exit 1
+
+# The screen: stop any boot bar animator first (it would draw its bar over the text), then one still image.
+if ! grep -qw ovaltine.nosplash "$CMDLINE" 2>/dev/null; then
+  "$PKILL" -x ovaltine-splash 2>/dev/null
+  "$PKILL" -x splash 2>/dev/null
+  [ -x "$SPLASH" ] && [ -f "$SCREEN" ] && "$SPLASH" "$SCREEN" || echo "ovaltine-gpu-check: could not draw $SCREEN" >&2
+fi
+exit 1

@@ -1,0 +1,497 @@
+{
+  "about": "What mods may hook (docs/MODS-V2.md \"The hook registry\"). Served by GET /api/mods/hooks (shell/mods.mjs). shell/test/mods.test.mjs checks that every part here is set in its pages' sources and that every data-part in those sources is here. Removing or renaming a part is an OS change: move it to removed with the apiVersion it left in and a plain note. A part's name is in plain words as it reads mid-sentence (the Mods app shows \"Status bar clock, app names\"); docs/MODS.md's Hooks table must list the same parts and pages (tested).",
+  "apiVersion": 1,
+  "built": {
+    "parts": true,
+    "slots": true,
+    "events": true,
+    "reads": true,
+    "actions": true
+  },
+  "pages": {
+    "home": {
+      "name": "Home screen, status bar, dock, search and Settings",
+      "sources": [
+        "shell/ui/index.html",
+        "shell/ui/app.js",
+        "shell/ui/search.js"
+      ]
+    },
+    "overlay": {
+      "name": "Notification shade, control center and banners",
+      "sources": [
+        "shell/ui/overlay.html",
+        "shell/ui/overlay.js"
+      ]
+    },
+    "lock": {
+      "name": "Lock screen and always-on display",
+      "sources": [
+        "shell/ui/lock.html",
+        "shell/ui/lock.js"
+      ]
+    },
+    "apps": {
+      "name": "Every app built on the app kit (one app: target app:<id>)",
+      "sources": [
+        "theme/app-kit.js",
+        "theme/app-kit.css"
+      ]
+    }
+  },
+  "parts": {
+    "status-bar": {
+      "name": "status bar",
+      "pages": [
+        "home"
+      ],
+      "about": "The home status bar (header)"
+    },
+    "status-clock": {
+      "name": "status bar clock",
+      "pages": [
+        "home"
+      ],
+      "about": "The time in the status bar"
+    },
+    "status-icons": {
+      "name": "status bar icons",
+      "pages": [
+        "home"
+      ],
+      "about": "The right side of the status bar (Wi-Fi, cellular, battery)"
+    },
+    "battery": {
+      "name": "battery icon",
+      "pages": [
+        "home",
+        "lock"
+      ],
+      "about": "The battery glyph (.batt); its inner div is the fill"
+    },
+    "battery-percent": {
+      "name": "battery percent",
+      "pages": [
+        "home",
+        "lock"
+      ],
+      "about": "The number beside the battery"
+    },
+    "home-pages": {
+      "name": "home pages",
+      "pages": [
+        "home"
+      ],
+      "about": "The pager with the app grid"
+    },
+    "app-tile": {
+      "name": "app icons",
+      "pages": [
+        "home"
+      ],
+      "about": "One app button (grid, dock, folders)"
+    },
+    "home-widget": {
+      "name": "home widgets",
+      "pages": [
+        "home"
+      ],
+      "about": "One widget on the home grid (.wslot, docs/WIDGETS.md); the card inside is .hw"
+    },
+    "app-icon": {
+      "name": "app icons",
+      "pages": [
+        "home"
+      ],
+      "about": "The icon box of an app button"
+    },
+    "app-label": {
+      "name": "app names",
+      "pages": [
+        "home"
+      ],
+      "about": "The name under an app icon"
+    },
+    "dock": {
+      "name": "dock",
+      "pages": [
+        "home"
+      ],
+      "about": "The dock; tiles inside are app-tile too: [data-part=dock] [data-part=app-label]"
+    },
+    "page-dots": {
+      "name": "page dots",
+      "pages": [
+        "home"
+      ],
+      "about": "The page dots under the grid"
+    },
+    "nav-pill": {
+      "name": "home bar",
+      "pages": [
+        "home",
+        "lock"
+      ],
+      "about": "The home indicator zone; the bar is its ::before"
+    },
+    "search-bar": {
+      "name": "search bar",
+      "pages": [
+        "home"
+      ],
+      "about": "The search bar (pull down on Home)"
+    },
+    "search-field": {
+      "name": "search field",
+      "pages": [
+        "home"
+      ],
+      "about": "The search bar's text field"
+    },
+    "settings": {
+      "name": "Settings",
+      "pages": [
+        "home"
+      ],
+      "about": "The Settings sheet"
+    },
+    "notification-shade": {
+      "name": "notification shade",
+      "pages": [
+        "overlay"
+      ],
+      "about": "The shade"
+    },
+    "notification-card": {
+      "name": "notification cards",
+      "pages": [
+        "overlay"
+      ],
+      "about": "One notification card in the shade"
+    },
+    "notification-group": {
+      "name": "notification group headers",
+      "pages": [
+        "overlay"
+      ],
+      "about": "The header of an app's stack of notifications in the shade"
+    },
+    "banner": {
+      "name": "banners",
+      "pages": [
+        "overlay"
+      ],
+      "about": "A notification banner"
+    },
+    "banners": {
+      "name": "banners",
+      "pages": [
+        "overlay"
+      ],
+      "about": "The banner area"
+    },
+    "shade-clock": {
+      "name": "shade clock",
+      "pages": [
+        "overlay"
+      ],
+      "about": "The clock at the top of the shade"
+    },
+    "control-center": {
+      "name": "control center",
+      "pages": [
+        "overlay"
+      ],
+      "about": "The control center"
+    },
+    "cc-grid": {
+      "name": "control center tiles",
+      "pages": [
+        "overlay"
+      ],
+      "about": "The control center's tile grid"
+    },
+    "cc-tile": {
+      "name": "control center tiles",
+      "pages": [
+        "overlay"
+      ],
+      "about": "One tile; data-id names it (wifi, bluetooth, ...)"
+    },
+    "cc-clock": {
+      "name": "control center clock",
+      "pages": [
+        "overlay"
+      ],
+      "about": "The control center's clock"
+    },
+    "lock-clock": {
+      "name": "lock screen clock",
+      "pages": [
+        "lock",
+        "home"
+      ],
+      "about": "The lock screen clock"
+    },
+    "lock-date": {
+      "name": "lock screen date",
+      "pages": [
+        "lock",
+        "home"
+      ],
+      "about": "The date above the lock clock"
+    },
+    "lock-status-icons": {
+      "name": "lock screen icons",
+      "pages": [
+        "lock",
+        "home"
+      ],
+      "about": "The lock screen's status icons"
+    },
+    "aod-clock": {
+      "name": "always-on clock",
+      "pages": [
+        "lock",
+        "home"
+      ],
+      "about": "The always-on display clock"
+    },
+    "app-header": {
+      "name": "app header",
+      "pages": [
+        "apps"
+      ],
+      "about": "The bar at the top of an app (title and back or menu buttons)"
+    },
+    "app-title": {
+      "name": "app title",
+      "pages": [
+        "apps"
+      ],
+      "about": "The app's title in its header"
+    },
+    "tab-bar": {
+      "name": "tab bar",
+      "pages": [
+        "apps"
+      ],
+      "about": "The row of tabs at the bottom of an app"
+    },
+    "tab": {
+      "name": "tab",
+      "pages": [
+        "apps"
+      ],
+      "about": "One tab in the tab bar ([aria-selected=true] is the open one)"
+    },
+    "sheet": {
+      "name": "sheet",
+      "pages": [
+        "apps"
+      ],
+      "about": "A sheet that slides up over an app"
+    },
+    "list-row": {
+      "name": "list row",
+      "pages": [
+        "apps"
+      ],
+      "about": "One row of a list in an app"
+    },
+    "button": {
+      "name": "button",
+      "pages": [
+        "apps"
+      ],
+      "about": "An app-kit button"
+    },
+    "toast": {
+      "name": "toast",
+      "pages": [
+        "apps"
+      ],
+      "about": "The short message that pops up in an app"
+    }
+  },
+  "slots": {
+    "control-center.tile": {
+      "name": "Control center tile",
+      "pages": [
+        "overlay"
+      ],
+      "piece": "A tile: icon, label, state, onTap, onHold",
+      "built": true,
+      "fields": "{label, icon, sub, on, size: s|l, onTap, onHold}; a stock tile, hidden while the grid is edited"
+    },
+    "status.left": {
+      "name": "Status bar, left",
+      "pages": [
+        "home"
+      ],
+      "piece": "A small status item: icon or short text (also drawn on the native bar)",
+      "built": true,
+      "fields": "{icon, text, onTap} after the clock; the home page's bar only (not the native bar over apps yet)"
+    },
+    "status.right": {
+      "name": "Status bar, right",
+      "pages": [
+        "home"
+      ],
+      "piece": "A small status item: icon or short text (also drawn on the native bar)",
+      "built": true,
+      "fields": "{icon, text, onTap} before the stock icons; the home page's bar only (not the native bar over apps yet)"
+    },
+    "lock.widgets": {
+      "name": "Lock screen widgets",
+      "pages": [
+        "lock"
+      ],
+      "piece": "A row under the lock clock",
+      "built": true,
+      "fields": "{icon, text, sub, onTap}: a chip in a row under the lock clock"
+    },
+    "home.widget": {
+      "name": "Home widget",
+      "pages": [
+        "home"
+      ],
+      "piece": "A home widget of a grid size",
+      "built": false
+    },
+    "shade.section": {
+      "name": "Shade section",
+      "pages": [
+        "overlay"
+      ],
+      "piece": "A section in the notification shade",
+      "built": false
+    },
+    "search.source": {
+      "name": "Search source",
+      "pages": [
+        "home"
+      ],
+      "piece": "Results for the search bar from a function",
+      "built": false
+    },
+    "settings.row": {
+      "name": "Settings row",
+      "pages": [
+        "home"
+      ],
+      "piece": "A row in Settings > Mods that opens the mod's own page",
+      "built": false
+    },
+    "app.header-action": {
+      "name": "App header button",
+      "pages": [
+        "apps"
+      ],
+      "piece": "A button in an app-kit app's header",
+      "built": false
+    }
+  },
+  "events": {
+    "tick.minute": "Every minute",
+    "tick.second": "Every second while the page is shown",
+    "page.show": "The page came on screen",
+    "page.hide": "The page left the screen",
+    "battery": "The battery level or charging changed",
+    "network": "Wi-Fi or cellular changed",
+    "media": "What is playing changed",
+    "theme": "The theme or dark mode changed",
+    "lock": "The phone locked",
+    "unlock": "The phone unlocked",
+    "notification": "A notification came (app and count; its text needs read:notifications.text)",
+    "app.open": "An app opened (in an app: this app is open; a listener added while it shows hears it at once)",
+    "app.close": "An app closed (in an app: this app left the screen)",
+    "app.screen": "In an app: a tab or a pushed screen ({app, screen, how: tab, push or pop})",
+    "app.back": "In an app: Back was used ({app, handled})",
+    "options": "The owner changed the mod's options",
+    "service": "A message from the mod's own service part"
+  },
+  "reads": {
+    "battery": {
+      "name": "Battery level and charging",
+      "permission": "read:battery"
+    },
+    "time": {
+      "name": "The time",
+      "permission": null
+    },
+    "network": {
+      "name": "Wi-Fi and cellular state",
+      "permission": "read:network"
+    },
+    "media": {
+      "name": "What is playing",
+      "permission": "read:media"
+    },
+    "weather": {
+      "name": "The weather",
+      "permission": "read:weather"
+    },
+    "appearance": {
+      "name": "Theme and dark mode",
+      "permission": null
+    },
+    "device": {
+      "name": "Screen size and model",
+      "permission": null
+    },
+    "calendar.next": {
+      "name": "The next calendar event",
+      "permission": "read:calendar.next"
+    },
+    "notifications": {
+      "name": "Notifications (apps and counts)",
+      "permission": "read:notifications"
+    }
+  },
+  "actions": {
+    "open-app": {
+      "name": "Open an app",
+      "permission": "do:open-app"
+    },
+    "navigate": {
+      "name": "Go to a screen",
+      "permission": "do:navigate"
+    },
+    "haptic": {
+      "name": "A tap of the vibration motor",
+      "permission": null
+    },
+    "toggle": {
+      "name": "Switch a control (Wi-Fi, flashlight, ...)",
+      "permission": "do:toggle"
+    },
+    "notify": {
+      "name": "Post a notification",
+      "permission": "do:notify"
+    },
+    "ask": {
+      "name": "Hand a sentence to the agent",
+      "permission": "do:ask"
+    },
+    "call-service": {
+      "name": "Call the mod's own service",
+      "permission": null
+    }
+  },
+  "permissions": {
+    "read:battery": "See the battery level",
+    "read:network": "See whether Wi-Fi and cellular are on",
+    "read:media": "See what is playing",
+    "read:weather": "See the weather",
+    "read:calendar.next": "See your next calendar event",
+    "read:notifications": "See which apps have notifications",
+    "read:notifications.text": "Read what your notifications say",
+    "do:open-app": "Open apps",
+    "do:navigate": "Move between screens",
+    "do:toggle": "Switch controls such as Wi-Fi or the flashlight",
+    "do:notify": "Post notifications",
+    "do:ask": "Ask the agent to do things"
+  },
+  "removed": []
+}

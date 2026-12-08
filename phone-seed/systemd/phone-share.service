@@ -1,0 +1,17 @@
+[Unit]
+Description=Share: Quick Share, LocalSend and the browser page over Wi-Fi (on demand; exits when sharing is off)
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+# Started by shell/share.mjs (POST /api/share/visible or /scan); share/daemon.mjs exits by
+# itself when it is hidden, not scanning and has no transfer. Docs: docs/SHARE.md.
+ExecStart=/usr/bin/node --max-old-space-size=160 %h/phone/share/daemon.mjs
+Restart=no
+Nice=5
+NoNewPrivileges=yes
+RuntimeMaxSec=4h
+# Bounds in case a peer misbehaves (the daemon itself uses about 60 to 90 MB).
+MemoryMax=256M
+MemoryHigh=192M
+TasksMax=64

@@ -1,0 +1,39 @@
+From: hwpower lane <hwpower@ovaltine>
+Subject: [PATCH] wifi: ath11k: make the monitor status reap timer deferrable
+
+On chips without rxdma1 (QCA6390, WCN6855) ath11k reaps the monitor status ring from a 10 ms timer
+that re-arms itself for as long as the device is up, also in plain station mode where the ring only
+carries rx statistics (RSSI, rx duration). On the OnePlus 10T (WCN6855 hw2.1) it was the largest
+timer wakeup source with the screen off: 62 expiries a second (power:cpu_idle and timer tracing,
+2026-10-17), and it caps the time all eight CPUs are idle together at about 16 ms, just under the
+16.7 ms the CPU cluster's deepest domain state (0x4100c344) needs, so the APSS never handed RPMh its
+sleep votes while awake. A deferrable timer does not wake an idle CPU; the reaping happens on the next
+wakeup that comes anyway. The 1024-entry status ring outlasts any idle period at beacon rates, and a
+full ring only drops statistics.
+
+Monitor mode on these chips is also serviced by this timer; captured frames can now wait for the
+next CPU wakeup. The phone does not use monitor mode.
+
+---
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.c	2026-10-17 21:40:26
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.c	2026-10-17 21:40:26
+@@ -625,11 +625,18 @@
+ 	 * to setup rxdam_mon_buf_ring, rxdma_mon_dst_ring
+ 	 * and rxdma_mon_desc_ring.
+ 	 * init reap timer for QCA6390.
++	 *
++	 * The timer only reaps the monitor status ring (rx statistics such as
++	 * RSSI and rx duration outside monitor mode). It runs every 10 ms for
++	 * as long as the device is up, so a plain timer wakes an idle CPU about
++	 * 60 times a second and keeps the CPU cluster out of its deepest idle
++	 * state. A deferrable timer runs when the CPU wakes up anyway; the
++	 * 1024-entry ring holds far more than the PPDUs seen while idle.
+ 	 */
+ 	if (!ar->ab->hw_params.rxdma1_enable) {
+ 		//init mon status buffer reap timer
+ 		timer_setup(&ar->ab->mon_reap_timer,
+-			    ath11k_dp_service_mon_ring, 0);
++			    ath11k_dp_service_mon_ring, TIMER_DEFERRABLE);
+ 		return 0;
+ 	}
+ 

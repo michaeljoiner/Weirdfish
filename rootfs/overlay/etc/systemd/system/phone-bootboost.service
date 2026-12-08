@@ -1,0 +1,12 @@
+[Unit]
+Description=Boot CPU boost: top clocks for the first 30 s of userspace (phone-bootboost)
+DefaultDependencies=no
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/phone-bootboost 30
+
+[Install]
+WantedBy=sysinit.target

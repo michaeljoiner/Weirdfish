@@ -1,0 +1,261 @@
+/* A viewfinder is black in every theme (like the stock cameras); controls on it are white.
+   Text and accents elsewhere come from the theme. */
+:root { --finder: #000; --on-finder: #fff; --on-finder-dim: rgba(255,255,255,.62); }
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body, .pk, .pk body { margin: 0; height: 100%; overflow: hidden; background: var(--finder); color: var(--on-finder); font-family: var(--font); }
+[hidden] { display: none !important; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+body { display: flex; flex-direction: column; user-select: none; -webkit-user-select: none; }
+
+#finder { flex: 1; position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; padding-top: 36px; }
+#live { width: 100%; aspect-ratio: 3 / 4; object-fit: cover; display: block; background: var(--finder); transform: scale(var(--zoom, 1)); }
+#live.off { visibility: hidden; }
+#live.mirror { transform: scale(calc(-1 * var(--zoom, 1)), var(--zoom, 1)); }
+/* Zero-copy viewfinder (app.js CV): the shell draws the camera under the page; the finder box is a hole (the image is
+   pushed out of its box, the shadow paints the rest of the finder black), the bars outside it stay black */
+html.cv, html.cv body { background: transparent; }
+html.cv #live { object-position: -100000px 0; background: transparent; box-shadow: 0 0 0 200vmax var(--finder); }
+html.cv #modes, html.cv footer { background: var(--finder); }
+#flash { position: absolute; inset: 0; background: var(--on-finder); opacity: 0; pointer-events: none; }
+#flash.go { animation: flash .35s ease-out; }
+@keyframes flash { from { opacity: .85; } to { opacity: 0; } }
+
+.msg { position: absolute; left: 24px; right: 24px; top: 50%; transform: translateY(-50%); text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.msg b { font-size: 18px; font-weight: 600; }
+.msg p { margin: 0; font-size: 14px; color: var(--on-finder-dim); line-height: 1.4; max-width: 320px; overflow-wrap: anywhere; }
+.msg p:empty { display: none; }
+.spin { width: 28px; height: 28px; border-radius: 50%; border: 3px solid rgba(255,255,255,.2); border-top-color: var(--on-finder); animation: spin .9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+footer { flex: none; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 18px 28px 46px; }
+.pk .thumb { justify-self: start; width: 56px; height: 56px; border-radius: var(--radius-sm); overflow: hidden; background: rgba(255,255,255,.12); border: 2px solid rgba(255,255,255,.85); }
+.thumb:disabled { border-color: transparent; }
+.thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.thumb img:not([src]) { visibility: hidden; }
+.pk .shutter { width: 80px; height: 80px; border-radius: 50%; border: 4px solid var(--on-finder); display: flex; align-items: center; justify-content: center; }
+.shutter i { width: 64px; height: 64px; border-radius: 50%; background: var(--on-finder); transition: transform .12s, opacity .2s; }
+.shutter:active i { transform: scale(.88); }
+.shutter:disabled i { opacity: .35; }
+.shutter.busy i { animation: pulse .8s ease-in-out infinite alternate; }
+@keyframes pulse { from { transform: scale(.7); opacity: .5; } to { transform: scale(.85); opacity: .8; } }
+.pk .round-btn { justify-self: end; width: 48px; height: 48px; border-radius: 50%; background: rgba(255,255,255,.14); display: flex; align-items: center; justify-content: center; }
+.round-btn.on { background: var(--on-finder); color: var(--finder); }
+.round-btn:disabled { opacity: .35; }
+.flip { width: 22px; height: 22px; display: block; background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 11a8 8 0 0 0-14-4.5L4 9'/%3E%3Cpath d='M4 4v5h5'/%3E%3Cpath d='M4 13a8 8 0 0 0 14 4.5L20 15'/%3E%3Cpath d='M20 20v-5h-5'/%3E%3C/svg%3E") center / contain no-repeat; }
+.flip { transition: transform .35s; }
+.bolt { width: 14px; height: 22px; background: currentColor; clip-path: polygon(60% 0, 0 58%, 45% 58%, 35% 100%, 100% 40%, 55% 40%); }
+
+#viewer { position: fixed; inset: 0; background: var(--finder); display: flex; flex-direction: column; z-index: 5; }
+.viewer-top { display: flex; align-items: center; gap: 12px; padding: 44px 14px 8px; }
+#v-name { flex: 1; min-width: 0; font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#v-count { font-size: 13px; color: var(--on-finder-dim); font-variant-numeric: tabular-nums; }
+.strip { flex: 1; min-height: 0; display: flex; overflow-x: auto; overflow-y: hidden; scroll-snap-type: x mandatory; scrollbar-width: none; }
+.strip::-webkit-scrollbar { display: none; }
+.slide { flex: 0 0 100%; height: 100%; scroll-snap-align: center; scroll-snap-stop: always; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.slide img, .slide video { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }
+.slide.zoomed { overflow: auto; align-items: flex-start; justify-content: flex-start; }
+.slide.zoomed img { max-width: none; max-height: none; width: 250%; }
+.viewer-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 14px 18px 46px; }
+.viewer-bar .pk-btn { padding: 0 18px; flex: none; height: 44px; font-size: var(--pk-t-sub); }
+
+/* HDR+ burst: night toggle (top left), "Hold still" while the burst runs, a ring on the
+   thumbnail while the merge runs in the background */
+.moon { width: 18px; height: 18px; border-radius: 50%; box-shadow: inset -5px -3px 0 0 currentColor; transform: rotate(-20deg); }
+.round-btn.on .moon { box-shadow: inset -5px -3px 0 0 var(--finder); }
+.round-btn.suggest { box-shadow: 0 0 0 2px #ffd60a; color: #ffd60a; }
+.hint { position: absolute; top: 108px; left: 50%; transform: translateX(-50%) rotate(var(--r, 0deg)); padding: 6px 14px; border-radius: var(--radius-pill);
+  background: rgba(0,0,0,.55); font-size: 14px; font-weight: 600; z-index: 2; }
+.thumb { position: relative; }
+.thumb .ring { position: absolute; inset: 0; display: none; border-radius: inherit; background: rgba(0,0,0,.35); }
+.thumb .ring::after { content: ""; position: absolute; left: 50%; top: 50%; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%;
+  border: 2.5px solid rgba(255,255,255,.3); border-top-color: var(--on-finder); animation: spin .9s linear infinite; }
+.thumb.processing .ring { display: block; }
+
+/* Back lenses (iOS style): small round buttons above the shutter, the active one larger and
+   accent-free white; the macro button shows a flower */
+.lenses { position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; padding: 4px;
+  border-radius: var(--radius-pill); background: rgba(0,0,0,.32); z-index: 2; }
+.pk .lens { width: 44px; height: 44px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+  font-size: 12px; font-weight: 700; color: var(--on-finder); background: rgba(255,255,255,.10); }
+.lens i { width: 30px; height: 30px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+  font-style: normal; transition: transform .15s; }
+.lens.on i { width: 38px; height: 38px; font-size: 13px; background: rgba(255,255,255,.22); }
+.lens:disabled { opacity: .45; }
+.lens .petal { width: 18px; height: 18px; display: block; background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='12' cy='9' r='2.5'/%3E%3Cpath d='M12 6.5C12 3 9 2.5 9 2.5S7 6 9.8 7.8M12 6.5C12 3 15 2.5 15 2.5S17 6 14.2 7.8M9.6 10.2C6.2 9.6 5 12 5 12s3.4 1.8 5.2-.4M14.4 10.2c3.4-.6 4.6 1.8 4.6 1.8s-3.4 1.8-5.2-.4M12 11.5V21M12 17c-2-2.5-5-2-5-2s1 3.5 5 3M12 17c2-2.5 5-2 5-2s-1 3.5-5 3'/%3E%3C/svg%3E") center / contain no-repeat; }
+
+/* Tap to expose: a square at the tapped spot with a sun and the exposure compensation; drag up
+   or down to change it */
+.focus { position: absolute; width: 76px; height: 76px; margin: -38px 0 0 -38px; border: 1.5px solid #ffd60a; border-radius: 4px; z-index: 2; pointer-events: none; }
+.focus.go { animation: focus-in .25s ease-out; }
+@keyframes focus-in { from { transform: scale(1.35); opacity: .4; } to { transform: scale(1); opacity: 1; } }
+.focus .sun { position: absolute; right: -26px; top: 50%; width: 14px; height: 14px; margin-top: -7px; border-radius: 50%; background: #ffd60a;
+  box-shadow: 0 0 0 3px rgba(0,0,0,0), 0 -9px 0 -5px #ffd60a, 0 9px 0 -5px #ffd60a, 9px 0 0 -5px #ffd60a, -9px 0 0 -5px #ffd60a; }
+.focus b { position: absolute; right: -34px; top: calc(50% + 12px); font-size: 12px; font-weight: 700; color: #ffd60a; font-variant-numeric: tabular-nums; }
+
+/* Zoom: the preview is scaled by --zoom (set by the page); a badge shows the total zoom */
+.zoom-badge { position: absolute; bottom: 74px; left: 50%; transform: translateX(-50%) rotate(var(--r, 0deg)); transition: transform .25s; padding: 4px 12px; border-radius: var(--radius-pill);
+  background: rgba(0,0,0,.5); font-size: 14px; font-weight: 700; z-index: 2; font-variant-numeric: tabular-nums; }
+
+/* Photo / Video switch above the shutter (iOS style text), the record button, the timer */
+.modes { display: flex; justify-content: center; gap: 22px; padding: 10px 0 0; }
+.modes button { font-size: 13px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--on-finder-dim); min-height: 44px; padding: 0 6px; }
+.modes button.on { color: #ffd60a; }
+body.video .shutter i { background: #ff3b30; }
+body.recording .shutter i { border-radius: 8px; transform: scale(.5); animation: none; }
+body.recording .modes, body.recording #thumb { visibility: hidden; }
+.rec-time { position: absolute; top: 100px; left: 50%; transform: translateX(-50%) rotate(var(--r, 0deg)); transition: transform .25s; display: flex; align-items: center; gap: 8px; padding: 5px 12px;
+  border-radius: 6px; background: #ff3b30; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; z-index: 3; }
+.rec-time i { width: 8px; height: 8px; border-radius: 50%; background: var(--on-finder); }
+
+/* focus square pulses while the lens sweeps */
+.focus.busy { animation: focus-pulse .5s ease-in-out infinite alternate; }
+@keyframes focus-pulse { from { opacity: 1; } to { opacity: .45; } }
+
+/* video size chip (HD / 4K), top left in video mode */
+.round-btn.res { font: 600 13px/1 var(--font, system-ui, sans-serif); color: #fff; letter-spacing: .02em; }
+.round-btn.res.on { color: #ffd60a; }
+
+/* Top row: flash, night, (video: size, rate) on the left; timer, aspect, settings on the right */
+.top { position: absolute; top: 44px; left: 12px; right: 12px; display: flex; align-items: center; gap: 8px; z-index: 4; }
+.top .grow { flex: 1; }
+.top .round-btn { justify-self: auto; width: 44px; height: 44px; flex: none; position: relative; }
+.pk .rot { transform: rotate(var(--r, 0deg)); transition: transform .25s, background .15s, opacity .2s; }
+.pk .lens { transform: rotate(var(--r, 0deg)); transition: transform .25s; }
+.modes button { transition: transform .25s; transform: rotate(var(--r, 0deg)); }
+.round-btn .slash { position: absolute; left: 11px; right: 11px; top: 50%; height: 2px; background: currentColor; transform: rotate(-45deg); display: none; box-shadow: 0 0 0 1.5px rgba(0,0,0,.45); }
+.round-btn.on .slash { box-shadow: none; }
+#torch[data-m="off"] .slash { display: block; }
+#torch[data-m="auto"] #flash-a, #torch[data-m="on"] #flash-a { display: none; }
+#flash-a { position: absolute; right: 5px; bottom: 4px; font-size: 11px; display: none; }
+#torch[data-m="auto"] #flash-a { display: block; }
+#timer b { position: absolute; right: 4px; bottom: 3px; font-size: 11px; font-weight: 700; }
+#timer.set, #aspect.set { color: #ffd60a; }
+.round-btn.res.set { color: #ffd60a; }
+body.recording #aspect, body.recording #timer, body.recording #night, body.recording #res, body.recording #fps { visibility: hidden; }
+body.video #timer, body.video #aspect, body.video #night { display: none; }
+
+/* The capture frame: the preview is the full 3:4 sensor frame, the frame shows what the saved photo keeps */
+.crop { position: absolute; pointer-events: none; z-index: 1; box-shadow: 0 0 0 100vmax rgba(0,0,0,.6); overflow: hidden; }
+body.video .crop { box-shadow: none; }
+.grid { position: absolute; inset: 0;
+  background:
+    linear-gradient(rgba(255,255,255,.55), rgba(255,255,255,.55)) 33.333% 0 / 1px 100% no-repeat,
+    linear-gradient(rgba(255,255,255,.55), rgba(255,255,255,.55)) 66.666% 0 / 1px 100% no-repeat,
+    linear-gradient(rgba(255,255,255,.55), rgba(255,255,255,.55)) 0 33.333% / 100% 1px no-repeat,
+    linear-gradient(rgba(255,255,255,.55), rgba(255,255,255,.55)) 0 66.666% / 100% 1px no-repeat; }
+.level { position: absolute; inset: 0; }
+.level .lvl-ref { position: absolute; left: 50%; top: 50%; width: 120px; height: 0; margin-left: -60px; transform: rotate(var(--snap, 0deg)); transition: transform .25s; }
+.level .lvl-ref i { position: absolute; top: -1px; width: 22px; height: 2px; background: rgba(255,255,255,.8); }
+.level .lvl-ref i:first-child { left: -36px; } .level .lvl-ref i:last-child { right: -36px; }
+.level #lvl-line { position: absolute; left: 50%; top: 50%; width: 76px; height: 2px; margin: -1px 0 0 -38px; background: rgba(255,255,255,.9); border-radius: 1px; transform: rotate(var(--lvl, 0deg)); }
+.level.ok #lvl-line, .level.ok .lvl-ref i { background: #ffd60a; }
+.level #lvl-x, .level #lvl-c { position: absolute; left: 50%; top: 50%; width: 22px; height: 22px; margin: -11px 0 0 -11px; display: none; }
+.level.flat #lvl-line, .level.flat .lvl-ref { display: none; }
+.level.flat #lvl-x, .level.flat #lvl-c { display: block; }
+.level #lvl-x::before, .level #lvl-c::before, .level #lvl-x::after, .level #lvl-c::after { content: ""; position: absolute; background: rgba(255,255,255,.9); }
+.level #lvl-x::before, .level #lvl-c::before { left: 0; right: 0; top: 10px; height: 2px; }
+.level #lvl-x::after, .level #lvl-c::after { top: 0; bottom: 0; left: 10px; width: 2px; }
+.level #lvl-x { transform: translate(var(--lx, 0px), var(--ly, 0px)); }
+.level.ok #lvl-x::before, .level.ok #lvl-x::after { background: #ffd60a; }
+#live.off ~ .crop { visibility: hidden; }
+
+/* Screen flash for the front camera, countdown, AE/AF lock badge, burst snap button */
+#sflash { position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none; transition: opacity .12s; z-index: 6; }
+#sflash.on { opacity: 1; }
+.count { position: absolute; left: 50%; top: 42%; transform: translate(-50%, -50%) rotate(var(--r, 0deg)); font-size: 120px; font-weight: 200; line-height: 1; color: #fff;
+  text-shadow: 0 2px 18px rgba(0,0,0,.5); z-index: 3; pointer-events: none; font-variant-numeric: tabular-nums; }
+.count.tick { animation: tick 1s ease-out; }
+@keyframes tick { from { transform: translate(-50%, -50%) rotate(var(--r, 0deg)) scale(1.35); opacity: .3; } to { transform: translate(-50%, -50%) rotate(var(--r, 0deg)) scale(1); opacity: 1; } }
+.lock-badge { position: absolute; top: 100px; left: 50%; transform: translateX(-50%) rotate(var(--r, 0deg)); padding: 6px 12px; border-radius: 6px; background: #ffd60a; color: #000;
+  font-size: 13px; font-weight: 700; letter-spacing: .04em; z-index: 3; pointer-events: none; transition: transform .25s; }
+.pk .snap { position: absolute; right: 18px; bottom: 74px; width: 52px; height: 52px; border-radius: 50%; border: 3px solid #fff; display: flex; align-items: center; justify-content: center; z-index: 3; background: rgba(0,0,0,.25); }
+.snap i { width: 36px; height: 36px; border-radius: 50%; background: #fff; transition: transform .1s; }
+.snap:active i { transform: scale(.85); }
+body.shooting .shutter { opacity: .9; }
+body.counting .shutter i { background: #ffd60a; border-radius: 10px; transform: scale(.5); }
+
+/* Focus square with the exposure slider (iOS style): a sun on a track beside the square; drag up or down */
+.focus .track { position: absolute; right: -30px; top: 50%; width: 2px; height: 128px; margin-top: -64px; border-radius: 1px; background: #ffd60a; opacity: .8; }
+.focus .sun { right: -35px; margin-top: calc(-7px - var(--evp, 0) * 52px); background: #ffd60a; transition: margin-top .08s; }
+.focus b { right: -64px; top: calc(50% + 70px); width: 56px; text-align: center; }
+.focus.locked { border-color: #ffd60a; border-width: 2.5px; }
+
+/* Zoom dial: a ruler that scrubs the zoom */
+.dial { position: absolute; left: 0; right: 0; bottom: 72px; height: 56px; z-index: 3; overflow: hidden; touch-action: none;
+  background: radial-gradient(ellipse at 50% 100%, rgba(0,0,0,.55), rgba(0,0,0,0) 70%); }
+.dial-track { position: absolute; left: 50%; top: 0; height: 100%; will-change: transform; }
+.dial-track i { position: absolute; bottom: 14px; width: 1.5px; height: 10px; margin-left: -.75px; background: rgba(255,255,255,.6); }
+.dial-track i.big { height: 18px; background: #fff; }
+.dial-track b { position: absolute; bottom: 36px; font-size: 12px; font-weight: 700; transform: translateX(-50%); color: #fff; }
+.dial-mark { position: absolute; left: 50%; bottom: 6px; width: 0; height: 0; margin-left: -5px; border: 5px solid transparent; border-bottom: 7px solid #ffd60a; border-top: 0; }
+.zoom-badge { pointer-events: auto; }
+
+/* Settings sheet (PK.sheet): kit rows, a compact segmented control at the row's end */
+.cam-set .pk-row { cursor: pointer; }
+.cam-set .pk-detail { white-space: normal; line-height: 1.3; }
+.cam-set .pk-seg { flex: none; margin: 0; }
+.cam-set .pk-seg > button { flex: none; min-width: 48px; height: 32px; padding: 0 10px; }
+.cam-set .pk-seg > button.pk-on { background: var(--accent); color: var(--accent-text); }
+.cam-set .pk-switch { pointer-events: none; }
+.cam-set-end { height: 8px; }
+
+/* Kit chrome on the black finder and viewer: white on translucent white in every theme */
+.pk button.on-dark { background: rgba(255,255,255,.16); color: var(--on-finder); }
+.pk button.on-dark.pk-ib { background: none; }
+.pk button.on-dark.pk-danger { color: #ff6b61; }
+.pk button.on-dark.pk-danger.pk-on { background: #d33; color: #fff; }
+/* The shutter and the burst button press with their own scale, not the kit's dimming */
+.pk button.shutter:active:not(:disabled), .pk button.snap:active:not(:disabled) { opacity: 1; }
+/* Toasts sit above the shutter row, not on it */
+.pk-toast { bottom: 196px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .pk .rot, .pk .lens, .modes button, .count.tick, .flip, .focus.go, .level .lvl-ref { animation: none !important; transition: none !important; }
+}
+
+/* White balance: a chip at the right edge under the top row, a scrolling row of presets above the lenses */
+.wb-btn { position: absolute; top: 100px; right: 12px; width: 44px; height: 44px; z-index: 3; background: rgba(0,0,0,.32); border-radius: 50%; font-size: 12px; }
+.wbbar { position: absolute; left: 0; right: 0; bottom: 108px; display: flex; gap: 8px; padding: 0 12px; overflow-x: auto; z-index: 3; scrollbar-width: none; }
+.wbbar::-webkit-scrollbar { display: none; }
+.wbbar button { flex: none; height: 36px; padding: 0 14px; border-radius: var(--radius-pill); background: rgba(0,0,0,.5); color: var(--on-finder);
+  font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 7px; }
+.wbbar button i { width: 10px; height: 10px; border-radius: 50%; display: block; }
+.wbbar button.on { background: var(--on-finder); color: var(--finder); }
+
+/* Live QR codes (qr.js, board #70): a chip above the shutter row while a code is in view */
+.qr-chip { position: absolute; left: 24px; right: 24px; bottom: 152px; z-index: 6;   /* above the lenses, zoom badge, dial and white balance bar */
+  width: fit-content; max-width: calc(100% - 48px); margin: 0 auto; transform: translateY(8px) scale(.96); opacity: 0;
+  display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 8px 18px 8px 12px;
+  border: 0; border-radius: 26px; background: rgba(28, 28, 30, .86); color: #fff; font: inherit; text-align: left;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, .35); transition: transform .2s cubic-bezier(.2, .9, .3, 1.2), opacity .16s; }
+.qr-chip.in { transform: none; opacity: 1; }
+.qr-chip:active { transform: scale(.97); }
+.qr-chip .qr-ic { flex: none; width: 34px; height: 34px; border-radius: 50%; background: #ffd60a; position: relative; }
+.qr-chip .qr-ic::after { content: ""; position: absolute; inset: 8px; background: #1c1c1e; -webkit-mask: var(--m) center / contain no-repeat; mask: var(--m) center / contain no-repeat; }
+.qr-chip .qr-t { display: flex; flex-direction: column; min-width: 0; }
+.qr-chip .qr-l { font-size: 16px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.qr-chip .qr-s { font-size: 13px; color: rgba(255, 255, 255, .7); }
+@media (prefers-reduced-motion: reduce) { .qr-chip { transition: opacity .12s; transform: none; } }
+.qr-chip.warn .qr-ic { background: #ff9f0a; }
+.qr-chip.warn .qr-s { color: #ffb340; }
+/* the whole domain shows (it wraps, never cut short) */
+.qr-chip .qr-l { white-space: normal; overflow-wrap: anywhere; }
+
+/* Document scanning (scan.js, board #81) */
+.scan { position: fixed; inset: 0; z-index: 50; background: #000; display: flex; flex-direction: column; color: #fff; }
+.scan[hidden] { display: none; }
+.sc-top { padding: calc(env(safe-area-inset-top, 0px) + 18px) 16px 8px; text-align: center; font-size: 14px; color: rgba(255,255,255,.75); }
+.sc-stage { position: relative; flex: 1; min-height: 0; margin: 0 12px; touch-action: none; }
+.sc-img { position: absolute; }
+.sc-quad { position: absolute; inset: 0; pointer-events: none; }
+.sc-quad polygon { fill: rgba(255, 214, 10, .14); stroke: #ffd60a; stroke-width: 2; }
+.sc-h { position: absolute; width: 44px; height: 44px; margin: -22px 0 0 -22px; border-radius: 50%; touch-action: none; }
+.sc-h::after { content: ""; position: absolute; inset: 12px; border-radius: 50%; background: #ffd60a; box-shadow: 0 0 0 3px rgba(0,0,0,.45); }
+.sc-filter { margin: 12px 16px 0; }
+.sc-bar { display: flex; gap: 12px; padding: 12px 16px calc(env(safe-area-inset-bottom, 0px) + 16px); }
+.sc-bar .pk-btn { flex: 1; }
+.sc-tray { position: absolute; left: 50%; bottom: 152px; transform: translateX(-50%); z-index: 7;   /* inside #finder, as the QR chip */ min-height: 44px; padding: 0 18px; border: 0; border-radius: 22px;
+  background: #ffd60a; color: #1c1c1e; font: inherit; font-size: 15px; font-weight: 700; }
+.sc-tray[hidden] { display: none; }

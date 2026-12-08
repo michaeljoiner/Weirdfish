@@ -1,0 +1,109 @@
+From: kernel lane <noreply@anthropic.com>
+Subject: [PATCH] drm/msm/dsi: ULPS across an s2idle power off for a panel kept on in doze
+
+issue #794009ad / #383, phase 2 of the doze suspend (0163 keeps the
+rm692e5 panel in lp1 across s2idle). The #173 doze test (2026-11-03 19:49,
+kernel-1103.md "#173 slot") showed one dsi_err_worker line on the first
+transfer after resume, ack=01000002 (SoT sync error), absent from the same
+test with doze off: the controller and PHY go off under a powered panel and
+its lanes drop out of LP-11 without a valid escape sequence.
+
+With the new knob msm.dsi_suspend_ulps, msm_dsi_host_power_off() puts the
+lanes in ULPS through the PHY (msm_dsi_phy_ulps from 0146) before the
+controller goes off, when the system is entering s2idle and the link is
+non-continuous clock D-PHY. The PHY disable does not touch LANE_CTRL1, and
+the lanes stay at LP-00 while it is off. msm_dsi_host_power_on() then runs
+the ULPS exit (Mark-1 for 1 ms, clear, force stop state) right after the
+controller is enabled, before the panel's prepare and any command.
+
+Default off. Rollback at runtime: echo 0 > /sys/module/msm/parameters/dsi_suspend_ulps.
+---
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -17,6 +17,7 @@
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/spinlock.h>
++#include <linux/suspend.h>
+ #include <linux/moduleparam.h>
+ 
+ #include <video/mipi_display.h>
+@@ -203,12 +204,14 @@
+ 	struct msm_dsi_phy *phy;
+ 	bool ulps;		/* lanes in ULPS (only while link_idle) */
+ 	bool ulps_xfer;		/* ULPS left for a DCS transfer, re-enter at restore */
++	bool ulps_off;		/* lanes left in ULPS at an s2idle power off, leave at power on */
+ 	bool enabled;
+ 	int irq;
+ };
+ 
+ static void dsi_ulps_enter(struct msm_dsi_host *msm_host);
+ static void dsi_ulps_exit(struct msm_dsi_host *msm_host);
++static void dsi_ulps_suspend_exit(struct msm_dsi_host *msm_host);
+ 
+ static inline u32 dsi_read(struct msm_dsi_host *msm_host, u32 reg)
+ {
+@@ -2615,6 +2618,7 @@
+ 	dsi_timing_setup(msm_host, is_bonded_dsi);
+ 	dsi_sw_reset(msm_host);
+ 	dsi_ctrl_enable(msm_host, phy_shared_timings, phy);
++	dsi_ulps_suspend_exit(msm_host);
+ 
+ 	msm_host->power_on = true;
+ 	mutex_unlock(&msm_host->dev_mutex);
+@@ -2671,8 +2675,47 @@
+ 	if (msm_dsi_phy_ulps(msm_host->phy, false, dsi_ulps_lanes(msm_host)))
+ 		pr_err("%s: lanes did not leave ULPS\n", __func__);
+ 	msm_host->ulps = false;
++}
++
++/*
++ * ULPS across an s2idle power off (issue #383, doze). A command mode panel that stays on
++ * through suspend (panel-boe-rm692e5 doze_suspend) otherwise sees its lanes drop from LP-11
++ * when the controller and PHY go off, and logs a SoT sync error (ack report 0x0002) on the
++ * first transfer after resume. With this knob the lanes enter ULPS in escape mode before the
++ * controller goes off, stay at LP-00 while the PHY is off, and leave it with Mark-1 for 1 ms
++ * once the controller runs again, before any command. Default off. Only on the way into
++ * s2idle; a panel that was switched off just sees a ULPS entry it ignores.
++ */
++static bool dsi_suspend_ulps_enabled;
++module_param_named(dsi_suspend_ulps, dsi_suspend_ulps_enabled, bool, 0644);
++MODULE_PARM_DESC(dsi_suspend_ulps, "Put the DSI lanes in ULPS before the PHY goes off for s2idle (panel kept on in doze)");
++
++static void dsi_ulps_suspend_enter(struct msm_dsi_host *msm_host)
++{
++	if (!dsi_suspend_ulps_enabled || pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
++	    msm_host->ulps || !msm_host->phy || msm_host->cphy_mode ||
++	    !(msm_host->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS))
++		return;
++
++	if (msm_dsi_phy_ulps(msm_host->phy, true, dsi_ulps_lanes(msm_host)))
++		return;
++
++	msm_host->ulps_off = true;
++	dev_dbg(&msm_host->pdev->dev, "lanes in ULPS for suspend\n");
+ }
+ 
++static void dsi_ulps_suspend_exit(struct msm_dsi_host *msm_host)
++{
++	if (!msm_host->ulps_off)
++		return;
++
++	msm_host->ulps_off = false;
++	if (msm_dsi_phy_ulps(msm_host->phy, false, dsi_ulps_lanes(msm_host)))
++		pr_err("%s: lanes did not leave ULPS after suspend\n", __func__);
++	else
++		dev_dbg(&msm_host->pdev->dev, "lanes left ULPS after suspend\n");
++}
++
+ static int dsi_link_idle_exit(struct msm_dsi_host *msm_host)
+ {
+ 	int ret;
+@@ -2763,6 +2806,7 @@
+ 	if (msm_host->link_idle && dsi_link_idle_exit(msm_host))
+ 		pr_err("%s: link clocks not restarted\n", __func__);
+ 
++	dsi_ulps_suspend_enter(msm_host);
+ 	dsi_ctrl_disable(msm_host);
+ 
+ 	pinctrl_pm_select_sleep_state(&msm_host->pdev->dev);

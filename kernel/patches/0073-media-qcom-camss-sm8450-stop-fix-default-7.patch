@@ -1,0 +1,49 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 18:10:00 -0700
+Subject: [PATCH] media: qcom: camss: sm8450: halt and drain the CSID RDI at stream off by default
+
+Patch 0016 says stop_fix defaults to 3, but the code sets 0x4: only the
+"VFE put before the CSID clocks" step runs, the CSID RDI is never halted,
+and the VFE write master is turned off while the RDI may still be sending
+the frame in flight. The CAMNOC then often still has traffic when the last
+VFE put asks it to go idle over the Q-channel:
+
+  qcom-camss acb7000.isp: cpas qch quiesce: status 0x1 (timeout, camnoc not idle)
+
+Measured on kernel #128 (OnePlus 10T, four cameras, 8-frame captures with
+cam, alternating 0.2 s and 2.5 s gaps between runs):
+
+  stop_fix  stops  Q-channel timeouts  SMMU faults
+  4         24     13                  0
+  3         12      0                  0
+  7         32      0                  0
+
+All runs returned every frame, and an s2idle suspend right after the runs
+reached AOSS/CX/DDR sleep with both 4 and 7 (39.9 s of 40 s), so the timeout
+is a dirty stop, not a sleep blocker.
+
+Default to 7: halt the RDI at a frame boundary, drain, turn the write
+master off, read back, disable the RDI, and put the VFE (IFE clocks, GDSC,
+CAMNOC quiesce) before the CSID clocks, which carry the GCC camera AXI
+branches, as the downstream CPAS driver orders it.
+---
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -5750,7 +5750,7 @@
+  *         clocks, which include the GCC camera HF/SF AXI branches
+  * 0 restores the old behaviour.
+  */
+-unsigned int camss_stop_fix = 0x4;
++unsigned int camss_stop_fix = 0x7;
+ unsigned int camss_stop_drain_ms = 100;
+ /*
+  * SM8450 hang about 1 s after stream off, at the CCI runtime suspend, when the
+@@ -5849,7 +5849,7 @@
+ module_param_named(skip_vfe_gdsc_off, camss_skip_vfe_gdsc_off, bool, 0644);
+ MODULE_PARM_DESC(skip_vfe_gdsc_off, "Skip releasing the IFE GDSC device link in vfe_put (leaks the link)");
+ module_param_named(stop_fix, camss_stop_fix, uint, 0644);
+-MODULE_PARM_DESC(stop_fix, "SM8450 stop fix bit mask: 1 csid halt+drain, 2 vfe flush+settle, 4 vfe put before csid clocks (default 4)");
++MODULE_PARM_DESC(stop_fix, "SM8450 stop fix bit mask: 1 csid halt+drain, 2 vfe flush+settle, 4 vfe put before csid clocks (default 7)");
+ module_param_named(stop_drain_ms, camss_stop_drain_ms, uint, 0644);
+ MODULE_PARM_DESC(stop_drain_ms, "Frame drain wait after the CSID halt, ms (default 100, capped at 1000)");
+ module_param_named(ahb_hold, camss_ahb_hold, bool, 0644);

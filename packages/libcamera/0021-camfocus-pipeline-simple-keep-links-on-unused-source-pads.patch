@@ -1,0 +1,34 @@
+From: camfocus lane <noreply@localhost>
+Subject: [PATCH] pipeline: simple: keep links on unused source pads
+
+setupLinks() disabled every link on every pad of each entity in the
+pipeline. The reason given is sink links (some entities do not allow two
+enabled sink links). Links on the other source pads cannot conflict, and on
+the OnePlus 10T one of them carries the IMX766 phase detection stream
+(msm_csid2 pad 2 -> msm_vfe2_rdi1, VC0 DT 0x30) that the autofocus code
+enables before the camera starts: the CSID programs its outputs only at
+stream start, and the kernel refuses link changes on a streaming pad. Skip
+source pads other than the one the pipeline uses. Applies after 0020.
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 78fb154..9bb0a48 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -844,6 +844,17 @@ int SimpleCameraData::setupLinks()
+ 			if (e.supportsRouting && pad != e.sink && pad != e.source)
+ 				continue;
+ 
++			/*
++			 * Only sink links can conflict. Leave the links on the
++			 * other source pads alone: they may carry a second
++			 * stream from the same receiver, such as the phase
++			 * detection data of the sensor on another CSID output
++			 * (enabled by the autofocus code before the camera
++			 * starts).
++			 */
++			if ((pad->flags() & MEDIA_PAD_FL_SOURCE) && pad != e.source)
++				continue;
++
+ 			/*
+ 			 * The cached link flags date from when this process
+ 			 * enumerated the media graph. Another process (a

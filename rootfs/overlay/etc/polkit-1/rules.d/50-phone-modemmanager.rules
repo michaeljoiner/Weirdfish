@@ -1,0 +1,11 @@
+// Messages (shell/messages.mjs) lists, creates, sends and deletes texts through ModemManager as phoneuser. Those calls
+// need org.freedesktop.ModemManager1.Messaging, which by default asks for an admin password; reading modem and SMS
+// properties needs nothing. This allows that one action for phoneuser only. It keys on the user, not subject.active:
+// phone-server is a user service outside any logind session, so it is never "active". Every other ModemManager
+// action (Device.Control, Voice, Location, Firmware and the rest) keeps the default.
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.ModemManager1.Messaging" &&
+        subject.user == "phoneuser") {
+        return polkit.Result.YES;
+    }
+});

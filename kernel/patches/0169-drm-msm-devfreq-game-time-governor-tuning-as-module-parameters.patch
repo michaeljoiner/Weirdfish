@@ -1,0 +1,147 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Wed, 4 Nov 2026 11:30:00 -0800
+Subject: [PATCH] drm/msm: devfreq: game-time governor tuning as module parameters
+
+msm sets simple_ondemand to upthreshold 50 / downdifferential 10, so the
+GPU jumps to its top OPP on any 50 ms poll that is more than half busy.
+A 60 fps game that needs about half of the GPU at 900 MHz sits on that
+edge and runs at 900 MHz at 48% busy (issue #905). A higher threshold
+while a game is in front lets the governor settle near 70% busy instead,
+and the UI keeps 50/10 (90/10 dropped animation frames, GPU.md 10-17).
+
+The tuning is reachable today only through debugfs (root only, dri/N
+index not stable). Add writable module parameters that phone-boostd can
+set on game start and restore on game end:
+
+  /sys/module/msm/parameters/gpu_upthreshold       (default 50)
+  /sys/module/msm/parameters/gpu_downdifferential  (default 10)
+  /sys/module/msm/parameters/gpu_idle_boost        (default Y)
+  /sys/module/msm/parameters/gpu_deadline_boost    (default Y)
+
+The thresholds are copied into the governor data at the start of every
+devfreq poll, only when they changed, and only as a valid pair (upthreshold
+1..100, downdifferential below it), so a bad write is ignored instead of
+failing every poll with -EINVAL. The two boost switches gate the x2 boosts
+(after more than one poll idle, and on a missed fence deadline) for an A/B
+of what eats the saving. The defaults change nothing. The polling period
+is already tunable through devfreq's polling_interval in sysfs.
+
+Not upstream material as is (module parameters for per-device policy).
+---
+--- a/drivers/gpu/drm/msm/msm_fence.c
++++ b/drivers/gpu/drm/msm/msm_fence.c
+@@ -5,11 +5,16 @@
+  */
+ 
+ #include <linux/dma-fence.h>
++#include <linux/moduleparam.h>
+ 
+ #include "msm_drv.h"
+ #include "msm_fence.h"
+ #include "msm_gpu.h"
+ 
++static bool gpu_deadline_boost = true;
++module_param(gpu_deadline_boost, bool, 0644);
++MODULE_PARM_DESC(gpu_deadline_boost, "Double the GPU frequency for one poll when a fence misses its deadline (default Y)");
++
+ static struct msm_gpu *fctx2gpu(struct msm_fence_context *fctx)
+ {
+ 	struct msm_drm_private *priv = fctx->dev->dev_private;
+@@ -35,6 +40,9 @@
+ 	if (msm_fence_completed(fctx, fctx->next_deadline_fence))
+ 		return;
+ 
++	if (!READ_ONCE(gpu_deadline_boost))
++		return;
++
+ 	msm_devfreq_boost(fctx2gpu(fctx), 2);
+ }
+ 
+--- a/drivers/gpu/drm/msm/msm_gpu_devfreq.c
++++ b/drivers/gpu/drm/msm/msm_gpu_devfreq.c
+@@ -10,9 +10,56 @@
+ #include <linux/devfreq.h>
+ #include <linux/devfreq_cooling.h>
+ #include <linux/math64.h>
++#include <linux/moduleparam.h>
+ #include <linux/units.h>
+ 
+ /*
++ * simple_ondemand tuning that userspace can change while a game runs: msm's
++ * 50/10 race to the top OPP whenever a poll is more than half busy, which a
++ * 60 fps game that needs half the GPU does on every other poll. A write applies
++ * on the next devfreq poll. A debugfs write (dri/N/devfreq/) still works and
++ * holds until the next write here. upthreshold 1..100; downdifferential
++ * 0..100 and below upthreshold (simple_ondemand rejects anything else).
++ */
++static int gpu_threshold_set(const char *val, const struct kernel_param *kp)
++{
++	return param_set_uint_minmax(val, kp, 0, 100);
++}
++
++static const struct kernel_param_ops gpu_threshold_ops = {
++	.set = gpu_threshold_set,
++	.get = param_get_uint,
++};
++
++static unsigned int gpu_upthreshold = 50;
++module_param_cb(gpu_upthreshold, &gpu_threshold_ops, &gpu_upthreshold, 0644);
++MODULE_PARM_DESC(gpu_upthreshold, "GPU busy percent above which devfreq jumps to the top OPP (default 50)");
++
++static unsigned int gpu_downdifferential = 10;
++module_param_cb(gpu_downdifferential, &gpu_threshold_ops, &gpu_downdifferential, 0644);
++MODULE_PARM_DESC(gpu_downdifferential, "Busy percent below upthreshold before devfreq steps down (default 10)");
++
++static bool gpu_idle_boost = true;
++module_param(gpu_idle_boost, bool, 0644);
++MODULE_PARM_DESC(gpu_idle_boost, "Double the GPU frequency for one poll after more than one poll idle (default Y)");
++
++static void msm_devfreq_apply_params(struct msm_drm_private *priv)
++{
++	static unsigned int last_up = 50, last_down = 10;
++	unsigned int up = READ_ONCE(gpu_upthreshold);
++	unsigned int down = READ_ONCE(gpu_downdifferential);
++
++	if (up == last_up && down == last_down)
++		return;
++	if (!up || down >= up)
++		return;		/* keep the last good pair */
++	priv->gpu_devfreq_config.upthreshold = up;
++	priv->gpu_devfreq_config.downdifferential = down;
++	last_up = up;
++	last_down = down;
++}
++
++/*
+  * Power Management:
+  */
+ 
+@@ -82,6 +129,9 @@
+ 	u64 busy_cycles, busy_time;
+ 	unsigned long sample_rate;
+ 	ktime_t time;
++
++	/* the governor reads its tuning right after this call */
++	msm_devfreq_apply_params(gpu->dev->dev_private);
+ 
+ 	mutex_lock(&df->lock);
+ 
+@@ -154,6 +204,7 @@
+ 	 */
+ 	priv->gpu_devfreq_config.upthreshold = 50;
+ 	priv->gpu_devfreq_config.downdifferential = 10;
++	msm_devfreq_apply_params(priv);
+ 
+ 	mutex_init(&df->lock);
+ 	df->suspended = true;
+@@ -332,7 +383,7 @@
+ 	 * interval, then we won't meet the threshold of busyness for
+ 	 * the governor to ramp up the freq.. so give some boost
+ 	 */
+-	if (idle_time > msm_devfreq_profile.polling_ms) {
++	if (idle_time > msm_devfreq_profile.polling_ms && READ_ONCE(gpu_idle_boost)) {
+ 		msm_devfreq_boost(gpu, 2);
+ 	}
+ }
+-- 
+2.43.0

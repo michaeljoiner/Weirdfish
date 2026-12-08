@@ -1,0 +1,227 @@
+From 01338a2000ffed5db4376c39b3f1ae9c2796af87 Mon Sep 17 00:00:00 2001
+From: camera lane <noreply@anthropic.com>
+Date: Sat, 7 Nov 2026 15:53:03 -0800
+Subject: [PATCH] software_isp, ipa: simple: Meter the whole frame on
+ gamma-encoded values, guard highlights
+
+The GPU debayer gave the statistics a window of the output size at (0, 0):
+with the downscaled preview (720x540 of a 2048x1536 frame) auto exposure and
+white balance saw the top left 12% of the picture. The window is now the
+whole input frame.
+
+The AGC's mean sample value target sits in the middle of a histogram of
+linear raw values, about 50% linear, 1.5 stops over middle grey: pictures
+came out bright, flat and clipped. Bin by the gamma-encoded value (2.2), as
+the MSV method intends, so the target is about 22% linear.
+
+New SwIspStats::clipped counts samples with a channel over 250 of 255; over
+5% clipped lowers the exposure, over 2% stops it from rising.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../internal/software_isp/swisp_stats.h       |  5 +++
+ src/ipa/simple/algorithms/agc.cpp             | 43 +++++++++++++++++--
+ src/ipa/simple/algorithms/agc.h               |  3 +-
+ src/libcamera/software_isp/debayer_egl.cpp    | 11 +++--
+ src/libcamera/software_isp/swstats_cpu.cpp    | 15 +++++--
+ 5 files changed, 66 insertions(+), 11 deletions(-)
+
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index 37c22fe..56eaf14 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -54,6 +54,11 @@ struct SwIspStats {
+ 	static constexpr float kChromaMin = -3.0f;
+ 	static constexpr float kChromaStep = 0.125f;
+ 	std::array<uint32_t, kChromaBins * kChromaBins> chroma;
++	/**
++	 * \brief Number of sampled pixels with a colour channel at or near
++	 *        clipping (over 250 of 255 before white balance)
++	 */
++	uint32_t clipped;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index eadb122..99e7d62 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -49,6 +49,24 @@ static constexpr float kExposureSatisfactory = 0.2;
+ static constexpr float kExpStopsPerBin = 0.7;
+ static constexpr float kExpMaxStop = 1.0;
+ 
++/*
++ * The mean sample value is measured on gamma-encoded values (kMeterGamma),
++ * as in the paper the MSV method comes from, which works on display-referred
++ * 8-bit images. On the linear raw histogram a target in the middle of the
++ * range asked for about 50% linear (1.5 stops over middle grey): previews
++ * and photos came out bright, flat and with clipped highlights (board #92).
++ * Encoded, the target is about 22% linear, close to middle grey.
++ */
++static constexpr double kMeterGamma = 2.2;
++
++/*
++ * Highlight guard: with more than kClipHigh of the samples clipped exposure
++ * goes down even when the mean is on target; between kClipLow and kClipHigh
++ * it is not raised. A backlit scene can still be lifted with ExposureValue.
++ */
++static constexpr double kClipLow = 0.02;
++static constexpr double kClipHigh = 0.05;
++
+ Agc::Agc()
+ {
+ }
+@@ -105,7 +123,8 @@ void Agc::queueRequest(IPAContext &context,
+ 	}
+ }
+ 
+-void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV)
++void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV,
++			 double clipped)
+ {
+ 	int32_t &exposure = frameContext.sensor.exposure;
+ 	double &again = frameContext.sensor.gain;
+@@ -116,6 +135,11 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ 				   1.2, 4.6);
+ 	double error = target - exposureMSV;
+ 
++	if (clipped > kClipHigh && context.activeState.agc.ev <= 0.0f)
++		error = std::min(error, -std::min(1.0, 4.0 * (clipped - kClipHigh)) - kExposureSatisfactory - 0.05);
++	else if (clipped > kClipLow && error > 0.0)
++		error = 0.0;
++
+ 	if (std::abs(error) <= kExposureSatisfactory)
+ 		return;
+ 
+@@ -139,6 +163,7 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ 
+ 	LOG(IPASoftExposure, Debug)
+ 		<< "exposureMSV " << exposureMSV << " target " << target
++		<< " clipped " << clipped
+ 		<< " error " << error << " factor " << factor
+ 		<< " exp " << exposure << " again " << again;
+ }
+@@ -229,10 +254,22 @@ void Agc::process(IPAContext &context,
+ 		return;
+ 	}
+ 
++	/* Bin by the gamma-encoded value of each histogram entry above black. */
++	const double black8 = context.activeState.blc.level;
++	const double binWidth = 256.0 / SwIspStats::kYHistogramSize;
++	unsigned int samples = 0;
+ 	for (unsigned int i = 0; i < histogramSize; i++) {
+-		unsigned int idx = (i - (i / yHistValsPerBinMod)) / yHistValsPerBin;
++		const double v = (blackLevelHistIdx + i + 0.5) * binWidth;
++		const double lin = std::clamp((v - black8) / (255.0 - black8), 0.0, 1.0);
++		const unsigned int idx = std::min(kExposureBinsCount - 1,
++						  static_cast<unsigned int>(std::pow(lin, 1.0 / kMeterGamma) *
++									    kExposureBinsCount));
+ 		exposureBins[idx] += histogram[blackLevelHistIdx + i];
+ 	}
++	for (unsigned int i = 0; i < SwIspStats::kYHistogramSize; i++)
++		samples += histogram[i];
++	const double clipped = samples ? static_cast<double>(stats->clipped) / samples : 0.0;
++	(void)yHistValsPerBinMod;
+ 
+ 	for (unsigned int i = 0; i < kExposureBinsCount; i++) {
+ 		LOG(IPASoftExposure, Debug) << i << ": " << exposureBins[i];
+@@ -253,7 +290,7 @@ void Agc::process(IPAContext &context,
+ 		extra = std::min((target - exposureMSV) * kExpStopsPerBin, 4.0);
+ 	updateLuxIndex(context, frameContext, extra);
+ 
+-	updateExposure(context, frameContext, exposureMSV);
++	updateExposure(context, frameContext, exposureMSV, clipped);
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Agc, "Agc")
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+index 169bf2a..e94bc52 100644
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -34,7 +34,8 @@ private:
+ 			    double extraStops);
+ 	double luxBase_ = 20.0;
+ 
+-	void updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV);
++	void updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV,
++			    double clipped);
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index f3f3c10..ac2a12e 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -358,10 +358,15 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 	window_.height = outputCfg.size.height;
+ 
+ 	/*
+-	 * Don't pass x,y from window_ since process() already adjusts for it.
+-	 * But crop the window to 2/3 of its width and height for speedup.
++	 * Statistics cover the whole input frame. The window used to be the
++	 * output size at (0, 0), which is right only when the output is the
++	 * input size: with the GPU downscale (a 720x540 preview of a 2048x1536
++	 * frame) auto exposure and white balance saw 12% of the picture, so a
++	 * dark or bright object there set the exposure for the whole frame.
++	 * processFrame() reads the input buffer itself and does not apply an
++	 * offset; the stats function is told the full size.
+ 	 */
+-	stats_->setWindow(Rectangle(window_.size()));
++	stats_->setWindow(Rectangle(Size(inputCfg.size.width, inputCfg.size.height)));
+ 
+ 	inputBufferCount_ = inputCfg.bufferCount;
+ 	outputBufferCount_ = outputCfg.bufferCount;
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 4bdd933..9f54cd6 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -203,8 +203,10 @@ static constexpr int kChromaBlack8 = 16;
+ 
+ static inline void chromaAccumulate(SwIspStats &stats, int r, int g, int b)
+ {
+-	if (r > 250 || g > 250 || b > 250)
++	if (r > 250 || g > 250 || b > 250) {
++		stats.clipped++;
+ 		return;
++	}
+ 
+ 	r -= kChromaBlack8;
+ 	g -= kChromaBlack8;
+@@ -428,6 +430,7 @@ void SwStatsCpu::startFrame(uint32_t frame)
+ 		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		s.yHistogram.fill(0);
+ 		s.chroma.fill(0);
++		s.clipped = 0;
+ 	}
+ }
+ 
+@@ -446,7 +449,9 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 		sharedStats_->sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		sharedStats_->yHistogram.fill(0);
+ 		sharedStats_->chroma.fill(0);
++		sharedStats_->clipped = 0;
+ 		for (const auto &s : stats_) {
++			sharedStats_->clipped += s.clipped;
+ 			for (unsigned int j = 0; j < s.chroma.size(); j++)
+ 				sharedStats_->chroma[j] += s.chroma[j];
+ 			sharedStats_->sum_ += s.sum_;
+@@ -613,11 +618,13 @@ void SwStatsCpu::setWindow(const Rectangle &window)
+ 	/*
+ 	 * Fewer lines on big frames (a 12 MP raw frame took about 25 ms of
+ 	 * CPU per statistics run with every other line pair): one line pair
+-	 * in four above 2000 lines still gives over 750 rows of samples.
++	 * in four above 1000 lines, one in eight above 2000, still gives at
++	 * least 250 rows of samples now that the window is the whole frame.
+ 	 * Only for the Bayer patterns that use the default 0x02 mask.
+ 	 */
+-	if (ySkipMask_ == 0x02 || ySkipMask_ == 0x06)
+-		ySkipMask_ = window_.height > 2000 ? 0x06 : 0x02;
++	if (ySkipMask_ == 0x02 || ySkipMask_ == 0x06 || ySkipMask_ == 0x0e)
++		ySkipMask_ = window_.height > 2000 ? 0x0e :
++			     window_.height > 1000 ? 0x06 : 0x02;
+ }
+ 
+ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+-- 
+2.54.0 (Apple Git-157)
+

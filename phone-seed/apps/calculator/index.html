@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<title>Calculator</title>
+<link rel="stylesheet" href="/theme/fonts.css">
+<link rel="stylesheet" href="/theme/theme.css">
+<link rel="stylesheet" href="/theme/app-kit.css">
+<link rel="stylesheet" href="style.css">
+</head><body>
+<main class="calc">
+  <div class="disp"><div class="expr" id="expr"></div><div class="out" id="out" aria-live="polite">0</div></div>
+  <div class="keys" id="keys">
+    <button class="fn" data-k="clear" id="clear">AC</button><button class="fn" data-k="neg" aria-label="Plus or minus">+/−</button><button class="fn" data-k="%">%</button><button class="op" data-k="/" aria-label="Divide">÷</button>
+    <button data-k="7">7</button><button data-k="8">8</button><button data-k="9">9</button><button class="op" data-k="*" aria-label="Multiply">×</button>
+    <button data-k="4">4</button><button data-k="5">5</button><button data-k="6">6</button><button class="op" data-k="-" aria-label="Minus">−</button>
+    <button data-k="1">1</button><button data-k="2">2</button><button data-k="3">3</button><button class="op" data-k="+" aria-label="Plus">+</button>
+    <button class="zero" data-k="0">0</button><button data-k="." aria-label="Decimal point">.</button><button class="op eq" data-k="=" aria-label="Equals">=</button>
+  </div>
+</main>
+<script src="/theme/app-kit.js"></script>
+<script type="module" src="app.js"></script>
+</body></html>

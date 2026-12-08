@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * OnePlus 10T (ovaltine): board thermistors as thermal zones. Applied in build #59 (2026-10-15).
+ *
+ * Goes to kernel/dts/sm8475-oneplus-ovaltine-thermal-sensors.dtsi, included from the board dts
+ * (T2-board-include.patch). Needs a kernel rebuild (device tree only, no config change:
+ * CONFIG_QCOM_SPMI_ADC_TM5=y and CONFIG_QCOM_SPMI_ADC5=y are already set in out/config).
+ *
+ * What it adds:
+ *   pmk8350_adc_tm enabled with four channels, each a 100k NTC read through the existing
+ *   pmk8350_vadc, and four thermal zones on them. Same layout as the mainline SM8450 HDK
+ *   (arch/arm64/boot/dts/qcom/sm8450-hdk.dts:796-860, same PMICs: PMK8350 SID 0, PM8350 SID 1).
+ *
+ *   xo-thermal         PMK8350 AMUX_THM1, stock "xo-therm" (live.dts:9958, adc_tm channel 0x44)
+ *   skin-msm-thermal   PM8350 AMUX_THM1, stock "skin-msm-therm" (live.dts:9810, channel 0x144)
+ *   hot-pocket-thermal PM8350 AMUX_THM3, stock "hot-pock-therm" (live.dts:9852, channel 0x146),
+ *                      the charger-side NTC the OPLUS driver calls its skin_temp_chan
+ *                      (live.dts:13917, 31030)
+ *   wide-rfc-thermal   PM8350 AMUX_THM4, stock "rear-cam-therm" slot (live.dts:9873, channel 0x147),
+ *                      the "wide_rfc" NTC; HDK calls it wide-rfc
+ *
+ * Trips. The stock DT has dummy 125 C trips on every one of these zones except xo-therm: the
+ * real policy lives in the downstream thermal-engine userspace (live.dts:9810-9960). So the
+ * three non-xo zones get one dummy passive trip at 125 C and no cooling map; phone-thermald
+ * (T1) reads their temperature. xo-thermal carries the stock numbers: passive at 78 C
+ * (hysteresis 8 C, live.dts "xo-config0" 0x130b0/0x1f40) and 80 C (hysteresis 10 C, "xo-config1"
+ * 0x13880/0x2710), bound below to the CPU clusters and the GPU. The stock xo map at 78 C jumps
+ * cpu4 and cpu7 straight to cpufreq state 15 and the GPU to devfreq state 7 (live.dts:10022-10040,
+ * cooling-device <.. 0x0f 0xffffffff>); here step_wise walks the state up instead of jumping.
+ *
+ * Not added, but available if wanted (stock adc_tm channels, live.dts:10544-10600):
+ *   pm8350b_cp1_therm 0x34a (PM8350B GPIO1) and cp2 0x34c (PM8350B GPIO3): charge-pump NTCs,
+ *   useful when charging heat becomes the question. pmr735a_pa3_therm 0x44c: RF PA, modem only.
+ *   pm8350_sub_board_therm 0x14d: already a vadc channel in the battery dtsi, raw scaling.
+ */
+
+#include <dt-bindings/iio/qcom,spmi-adc7-pmk8350.h>
+#include <dt-bindings/thermal/thermal.h>
+
+&pmk8350_vadc {
+	channel@44 {
+		reg = <PMK8350_ADC7_AMUX_THM1_100K_PU>;
+		qcom,hw-settle-time = <200>;
+		qcom,ratiometric;
+		label = "pmk8350_xo_therm";
+	};
+
+	channel@144 {
+		reg = <PM8350_ADC7_AMUX_THM1_100K_PU(1)>;
+		qcom,hw-settle-time = <200>;
+		qcom,ratiometric;
+		label = "pm8350_msm_therm";
+	};
+
+	/* channel@146 (hot pocket) is already in the battery dtsi */
+
+	channel@147 {
+		reg = <PM8350_ADC7_AMUX_THM4_100K_PU(1)>;
+		qcom,hw-settle-time = <200>;
+		qcom,ratiometric;
+		label = "pm8350_wide_rfc_therm";
+	};
+};
+
+&pmk8350_adc_tm {
+	status = "okay";
+
+	xo-therm@0 {
+		reg = <0>;
+		io-channels = <&pmk8350_vadc PMK8350_ADC7_AMUX_THM1_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+
+	skin-msm-therm@1 {
+		reg = <1>;
+		io-channels = <&pmk8350_vadc PM8350_ADC7_AMUX_THM1_100K_PU(1)>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+
+	hot-pocket-therm@2 {
+		reg = <2>;
+		io-channels = <&pmk8350_vadc PM8350_ADC7_AMUX_THM3_100K_PU(1)>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+
+	wide-rfc-therm@3 {
+		reg = <3>;
+		io-channels = <&pmk8350_vadc PM8350_ADC7_AMUX_THM4_100K_PU(1)>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+};
+
+&{/thermal-zones} {
+	xo-thermal {
+		/* polling only runs while a passive trip is crossed (thermal_core.c monitor_thermal_zone) */
+		polling-delay-passive = <250>;
+		thermal-sensors = <&pmk8350_adc_tm 0>;
+
+		trips {
+			xo_alert0: trip-point0 {
+				temperature = <78000>;
+				hysteresis = <8000>;
+				type = "passive";
+			};
+
+			xo_alert1: trip-point1 {
+				temperature = <80000>;
+				hysteresis = <10000>;
+				type = "passive";
+			};
+		};
+
+		cooling-maps {
+			map0 {
+				trip = <&xo_alert0>;
+				cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+			};
+
+			/* second trip: same devices, so the state climbs twice as fast above 80 C */
+			map1 {
+				trip = <&xo_alert1>;
+				cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+			};
+		};
+	};
+
+	skin-msm-thermal {
+		polling-delay-passive = <250>;
+		thermal-sensors = <&pmk8350_adc_tm 1>;
+
+		trips {
+			skin_msm_alert0: trip-point0 {
+				temperature = <125000>;
+				hysteresis = <1000>;
+				type = "passive";
+			};
+		};
+	};
+
+	hot-pocket-thermal {
+		polling-delay-passive = <250>;
+		thermal-sensors = <&pmk8350_adc_tm 2>;
+
+		trips {
+			hot_pocket_alert0: trip-point0 {
+				temperature = <125000>;
+				hysteresis = <1000>;
+				type = "passive";
+			};
+		};
+	};
+
+	wide-rfc-thermal {
+		polling-delay-passive = <250>;
+		thermal-sensors = <&pmk8350_adc_tm 3>;
+
+		trips {
+			wide_rfc_alert0: trip-point0 {
+				temperature = <125000>;
+				hysteresis = <1000>;
+				type = "passive";
+			};
+		};
+	};
+};

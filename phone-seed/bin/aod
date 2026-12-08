@@ -1,0 +1,303 @@
+#!/bin/sh
+# Always-on display (Settings > Display > Always-on display). Called by bin/power-key.
+#   aod on     the power key "turns the screen off" but the panel stays powered: save the
+#              brightness, drop it to the lowest usable level, ask the panel for its idle mode
+#              when the kernel exposes it, and show the AOD view on the home page.
+#   aod off    wake: restore brightness and the panel's normal mode, forget the AOD state.
+#   aod timeout  (internal) with "Sleep when screen is off" also on, AOD lasts aodMinutes (default 1) on the
+#              battery and then becomes a full screen off plus suspend, like power-key. On a charger it stays.
+#              Not used when the AOD can doze (below): then it stays until the owner wakes the phone.
+#   aod tick   (internal, phone-idled after each minute wake of a dozing AOD) redraw the clock, pick the preset from
+#              the light, blank the view in a pocket or face down; returns once the frame went out.
+# Doze (aod2, 2026-11-18, issue #894): with kernel 0163/0164 (doze_suspend, msm.dsi_suspend_ulps) the panel keeps
+# its last frame in lp1 while the SoC sleeps in s2idle, so the AOD stays up for good on the battery: phone-idled
+# suspends with it up, wakes once a minute by the RTC, runs "aod tick" and sleeps again. lp1 has two presets (sysfs aod
+# 1 low, 2 high, kernel 0183); the backlight level does nothing there. On by default; "aodDoze": false in settings.json turns it off, and then
+# it the AOD is the normal-mode one with the aodMinutes timeout.
+# The panel is DSI command mode: it keeps showing the last frame by itself, so between the
+# once-a-minute redraws nothing in the SoC has to run for the display.
+# State: $XDG_RUNTIME_DIR/phone-aod (exists while AOD is up; holds the saved brightness).
+# $XDG_RUNTIME_DIR/phone-screen says on, aod or off for phone-shell.py's tap to wake.
+ptok=@${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-api-header; [ -r "${ptok#@}" ] || ptok="X-Phone-Token:"   # phone-server's token (docs/API.md "Token")
+if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+  export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+  HYPRLAND_INSTANCE_SIGNATURE=$(ls -t "$XDG_RUNTIME_DIR/hypr" 2>/dev/null | head -1)
+  export HYPRLAND_INSTANCE_SIGNATURE
+fi
+run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+flag="$run/phone-aod"
+settings="$HOME/.local/share/phone/settings.json"
+api=http://127.0.0.1:7777
+# Raw backlight value (panel range 0 to 3515) while AOD is up. #125 (owner 2026-11-08, "too dim", and "brightest u got
+# was good"): in the panel's lp1 idle mode the backlight level does nothing (kernel patch 0014 sends the panel's LOW
+# AOD preset, which sets the light by itself), so until the kernel can pick the high preset the AOD stays in the panel's
+# normal mode at a readable level. "aodLevel" in settings.json (raw) overrides; 70 or less brings back the old dim lp1
+# AOD. Override with AOD_LEVEL. Measured 20:47: lp1 at any level read 5 to 9 lux, normal mode at 1000+ about 37.
+pin=${AOD_LEVEL:-$(grep -o '"aodLevel": *[0-9]*' "$settings" 2>/dev/null | grep -o '[0-9]*$')}
+# Automatic (no aodLevel): the light sensor picks the level, as Pixel and iPhone do (#125). Four steps, in raw backlight:
+#   under 3 lux (pitch dark) 400, 3 to 50 (dim room) 1500, 50 to 400 (lit room) 2600, over 400 (daylight) 3515.
+# Raised from 1000 and 2000 on 2026-11-15 (owner: "barely see it"): the level costs next to nothing, since the clock
+# lights a few percent of the panel. Measured on charger, paused charging (tools/power/hwp-aodlvl.sh): AOD 2.09 to
+# 2.20 W at 400, 1000, 2000 and 3515 alike (noise), lp1 2.05 W, screen off awake 1.87 W.
+# The owner, 2026-11-08: the old lp1 AOD (any level, the panel's low preset) is "too dim unless pitch black", and the
+# brightest normal-mode step "was good". The sensor sits behind the panel, so the AOD's own light is in the reading:
+# about 3 lux at level 70 and 30 at 1000 and up (measured that night in a dark room); relevel takes 3 % of the level,
+# at most 30, off the reading. The first reading of an AOD applies at once; after that a brighter step applies at once and a
+# darker one needs two readings in a row (20 s apart), so a passing shadow or a hand doesn't dim it. The level of the last AOD is where the next
+# one starts ($run/phone-aod-level), so the reading only corrects it.
+level=${pin:-$(cat "$run/phone-aod-level" 2>/dev/null)}
+level=${level:-1500}
+aod_lux() { timeout 2 monitor-sensor --light 2>/dev/null | grep -m1 -oE "Light changed: [0-9.]+" | grep -oE "[0-9.]+$"; }
+aod_step() { awk -v r="$1" -v c="$2" 'BEGIN { k = c * 0.008; if (k > 12) k = 12; l = r - k;
+  if (l < 2) print 700; else if (l < 40) print 1500; else if (l < 350) print 2600; else print 3515 }'; }
+
+# Optional kernel hook (kernel/drafts/panel): echo 1 > .../aod sends the stock lp1 sequence
+# (DCS idle mode 0x39 plus the panel's AOD registers). Absent on today's kernel, then only
+# the brightness drop happens.
+aod_lp() { grep -qx '[12]' /sys/bus/mipi-dsi/devices/*/aod 2>/dev/null; }
+panel_aod() {
+  for f in /sys/bus/mipi-dsi/devices/*/aod; do
+    [ -w "$f" ] && echo "$1" > "$f" 2>/dev/null
+  done
+  return 0
+}
+
+# The AOD can sleep with the SoC (see Doze above): the kernel knob exists and is writable, sleep is on, not opted out.
+doze_ok() {
+  grep -q '"autoSleep": *false' "$settings" 2>/dev/null && return 1
+  # On by default since 2026-11-18 (owner: "make always on display work all the time no limit just like pixel or
+  # iphone"); "aodDoze": false turns it off. The 15:18 test that slept 22 min was the RTC alarm written as wall time
+  # (fixed in idled.py arm_minute_wake, which refuses to sleep with the AOD up unless the alarm reads back 1 to N+2 s out).
+  grep -q '"aodDoze": *false' "$settings" 2>/dev/null && return 1
+  for f in /sys/bus/mipi-dsi/devices/*/doze_suspend; do [ -w "$f" ] && return 0; done
+  return 1
+}
+doze_set() { for f in /sys/bus/mipi-dsi/devices/*/doze_suspend; do [ -w "$f" ] && echo "$1" > "$f" 2>/dev/null; done; return 0; }
+# lp1 preset for an automatic level step: only pitch dark (700) uses the low preset, every other the high one.
+preset() { if [ "$1" -le 700 ]; then echo 1; else echo 2; fi; }
+# Pocket or face down (tick): proximity near, or the accelerometer's tilt says face-down. One short claim of each,
+# side by side with the light reading; the last value seen wins (the first one printed can be the proxy's cached one).
+sensors() {
+  t=$(mktemp -d "$run/phone-aod-s.XXXXXX") || return 0
+  timeout 1.2 monitor-sensor --proximity > "$t/p" 2>/dev/null &
+  timeout 1.2 monitor-sensor --accel > "$t/a" 2>/dev/null &
+  [ -n "$pin" ] || timeout 1.6 monitor-sensor --light > "$t/l" 2>/dev/null &
+  wait
+  near=$(grep -oiE 'near: *[01]|proximity[^0-9]*[01]' "$t/p" | tail -1 | grep -oE '[01]$')
+  tilt=$(grep -oiE 'face-(up|down)' "$t/a" | tail -1)
+  lux=$(grep -oE 'Light changed: [0-9.]+|value: [0-9.]+' "$t/l" 2>/dev/null | tail -1 | grep -oE '[0-9.]+$')
+  rm -rf "$t"
+}
+
+# A charger that phone-idled's holdWhileCharging honours (same test as idled.py charger_online).
+charging() {
+  grep -q '"holdWhileCharging": *false' "$settings" 2>/dev/null && return 1
+  for d in /sys/class/power_supply/*; do
+    case "$(cat "$d/type" 2>/dev/null)" in USB|Mains|Wireless) [ "$(cat "$d/online" 2>/dev/null)" = 1 ] && return 0;; esac
+  done
+  return 1
+}
+post() { curl -H "$ptok" -s -m 2 -X POST "$api$1" -H 'content-type: application/json' -d "$2" >/dev/null; }
+# drawn VIEW: wait (at most about 0.3 s) until the home page's frame with VIEW (aod or lock) went out: app.js
+# tellHostDrawn, through phone-shell.py, writes it to $run/phone-lock-drawn. Clear the file before asking the page.
+drawn() {
+  i=0
+  while [ $i -lt 30 ] && [ "$(cat "$run/phone-lock-drawn" 2>/dev/null)" != "$1" ]; do sleep 0.01; i=$((i + 1)); done
+}
+
+case "$1" in
+  on)
+    # Already in AOD (flag present): keep the brightness saved the first time.
+    cur=$(cat "$flag" 2>/dev/null)
+    [ -n "$cur" ] || cur=$(brightnessctl -c backlight get 2>/dev/null)
+    echo "${cur:-}" > "$flag"
+    # Black until the page has drawn the AOD frame (lock3 lane, 2026-10-22). The AOD level used to be set here,
+    # before the page had the lock event, so the home screen showed at that level for 100 to 130 ms before the AOD
+    # view, and with an app in front 420 ms of the app, the crossfade to home and the unlocked home screen.
+    [ "$(cat "$run/phone-screen" 2>/dev/null)" = aod ] || brightnessctl -q -c backlight set 0 2>/dev/null
+    echo aod > "$run/phone-screen"
+    "$HOME/phone/bin/hypr" home >/dev/null
+    echo 0 > "$run/phone-lock-shown" 2>/dev/null
+    rm -f "$run/phone-lock-drawn" "$run/phone-locker-drawn"
+    post /api/lock '{"aod":true}'
+    "$0" confirm >/dev/null 2>&1 &
+    drawn aod     # also before the panel's mode switch
+    # The session lock (phone-locker, a fresh WebView per lock) draws its own AOD frame on top of the shell's, up to
+    # about 0.8 s later: lit now, the owner saw one AOD view and then a different one (#162/#169, 2026-11-14). Stay black
+    # until the locker says its AOD frame went out ($run/phone-locker-drawn, phone-locker.py), at most 1.5 s.
+    # The cap is wall time (a loop count ran 4.2 s: each pass costs about 28 ms here). A locker started before
+    # 2026-11-14 22:07 never writes the file, so it always hits the cap; a fresh one answers in about 0.8 s.
+    # Only a locker started after 5eb8e59 (2026-11-14 22:06:29, epoch 1794722789) writes the file; an older one is still
+    # up (the locker is long-lived) and would cost every AOD the whole 1.2 s, so it gets no wait.
+    # No locker yet: a fresh one (new code) is on its way, so wait for it.
+    lp=$(pgrep -of 'shell/phone-locker.py' 2>/dev/null); lstart=$(date +%s)
+    if [ -n "$lp" ]; then
+      lstart=$(awk -v bt="$(awk '/^btime/ {print $2}' /proc/stat)" -v hz="$(getconf CLK_TCK)" \
+        '{sub(/^.*\) /, ""); print int(bt + $20 / hz)}' "/proc/$lp/stat" 2>/dev/null)
+    fi
+    t0=$(date +%s%N); w=0; got=""
+    [ "${lstart:-0}" -gt 1794722789 ] || w=1200
+    while [ "$w" -lt 1200 ]; do
+      read -r got 2>/dev/null < "$run/phone-locker-drawn"
+      [ "$got" = aod ] && break
+      sleep 0.02; w=$(( ($(date +%s%N) - t0) / 1000000 ))
+    done
+    w=$(( ($(date +%s%N) - t0) / 1000000 ))
+    if [ "$got" = aod ]; then logger -t phone-aod "on: locker drawn after ${w} ms"
+    elif [ "${lstart:-0}" -le 1794722789 ]; then :
+    else logger -t phone-aod "on: locker not drawn in ${w} ms, lighting anyway"; fi
+    brightnessctl -q -c backlight set "$level" 2>/dev/null
+    doze_ok && doze_set 1
+    [ "$level" -le 70 ] && panel_aod 1     # lp1 only at the old dim level: the level does nothing there (#125)
+    [ -n "$pin" ] || { "$0" relevel >/dev/null 2>&1 9>&- & }
+    if ! grep -q '"autoSleep": *false' "$settings" 2>/dev/null; then
+      mins=$(sed -n 's/.*"aodMinutes": *\([0-9][0-9]*\).*/\1/p' "$settings" 2>/dev/null | head -1)
+      # One detached timer; it only fires if no later aod on/off changed the token.
+      tok=$(date +%s%N)
+      echo "$tok" > "$run/phone-aod-token"
+      # Default 1 minute: until the panel's own low-power mode works (kernel/drafts/panel), AOD keeps the
+      # display pipeline and the SoC awake at about the power of a lit screen (2.4 W or more, measured
+      # 2026-10-17), so the old 5 minutes cost about 1% of battery per power-key press.
+      # On a charger the AOD stays (aodfix 2026-11-18, owner: "a lot of times the AOD isnt showing it is just black"):
+      # phone-idled never suspends on a charger (holdWhileCharging), so the timeout saved only the panel's 0.22 W from the
+      # wall and left a black screen; 37 of the 44 AODs that went black before the next wake on 11-17/18 were on a charger.
+      # The timer looks again every aodMinutes, so an unplug ends the AOD within that time.
+      # Doze (aod2): on the battery the first aodMinutes stay in the normal mode at the light sensor's level (the bright
+      # glance right after the lock), then the panel goes to lp1 and the AOD stays for good while phone-idled sleeps.
+      # lp1's high preset measured about a tenth of the normal mode at 3515 (light sensor behind the panel, 2026-11-18).
+      (while sleep $(( ${mins:-1} * 60 )); do
+         [ "$(cat "$run/phone-aod-token" 2>/dev/null)" = "$tok" ] || exit 0
+         charging && continue
+         if doze_ok; then
+           doze_set 1; panel_aod "$(preset "$(cat "$run/phone-aod-level" 2>/dev/null || echo "$level")")"
+           logger -t phone-aod "doze: lp1 preset $(cat /sys/bus/mipi-dsi/devices/*/aod 2>/dev/null | head -1), the AOD stays while the phone sleeps"
+           exit 0
+         fi
+         exec "$0" timeout
+       done) >/dev/null 2>&1 9>&- &
+    fi
+    ;;
+  off)
+    rm -f "$run/phone-aod-token" "$run/phone-aod-hidden"
+    pkill -f "phone/bin/aod relevel" 2>/dev/null    # before the owner's level comes back, so it can't step on it
+    saved=$(cat "$flag" 2>/dev/null)
+    rm -f "$flag"
+    panel_aod 0
+    # A fingerprint capture holding HBM for a finger that woke AOD (fprint.mjs spot(), #162) took the saved level and puts
+    # it back itself when the frame is taken; writing it here would darken the capture. Only a marker under 3 s old counts.
+    if [ -n "$(find "$run/phone-fp-hbm" -mmin -0.05 2>/dev/null)" ]; then saved=""
+    elif [ -n "$saved" ]; then brightnessctl -q -c backlight set "$saved" 2>/dev/null; fi
+    # "on" only once the owner's level is back: fprint.mjs spot() waits for it before lighting HBM for a finger that woke
+    # the always-on view (#162), so the level written here can never land on top of the capture's HBM
+    echo on > "$run/phone-screen"
+    # #125: a relevel step that was already on its way (2026-11-08 the owner woke to 400, the dark step) must not stay:
+    # look once more and put the owner's level back if it moved. The steps here must match aod_step (they were still
+    # the old 1000 and 2000 until 2026-11-18, so a step landing at wake left the screen at 1500 or 2600).
+    if [ -n "$saved" ]; then
+      ( sleep 0.4; cur=$(brightnessctl -c backlight get 2>/dev/null)
+        [ "$(cat "$run/phone-screen" 2>/dev/null)" = on ] && [ "$cur" != "$saved" ] && case "$cur" in 400|700|1500|2600|3515)
+          brightnessctl -q -c backlight set "$saved" 2>/dev/null; logger -t phone-aod "wake: put level $saved back over $cur";; esac ) >/dev/null 2>&1 9>&- &
+    fi
+    ;;
+  timeout)
+    [ -e "$flag" ] || exit 0
+    pkill -f "phone/bin/aod relevel" 2>/dev/null
+    # Same as power-key's screen-off branch with autoSleep. Black first (lock3 lane, 2026-10-22): the page swaps the
+    # AOD view for the lock screen here, so the wake shows the lock screen, and that lock screen showed at the AOD
+    # level through Hyprland's 200 ms fade out (about 150 ms of wallpaper and notifications after the AOD clock).
+    brightnessctl -q -c backlight set 0 2>/dev/null
+    post /api/lock '{}'
+    "$HOME/phone/bin/hypr" home >/dev/null
+    # Panel off first, then the saved level: the kernel keeps a level written while the panel is off
+    # and applies it at the next power on. Restoring it first (aod off) lit the AOD frame at full
+    # brightness for a moment (issue #377). Power off also ends the panel's idle mode.
+    rm -f "$run/phone-aod-token"
+    saved=$(cat "$flag" 2>/dev/null)
+    rm -f "$flag"
+    "$HOME/phone/bin/hypr" dpms off >/dev/null
+    echo off > "$run/phone-screen"
+    i=0    # at most 1 s: the connector reads Off once the panel's unprepare returned
+    while [ $i -lt 20 ] && ! grep -qx Off /sys/class/drm/card*-DSI-*/dpms 2>/dev/null; do
+      sleep 0.05; i=$((i + 1))
+    done
+    [ -n "$saved" ] && brightnessctl -q -c backlight set "$saved" 2>/dev/null
+    # phone-idled sees phone-screen go off and suspends after its grace period
+    ;;
+  relevel)
+    # (internal, #125) One per AOD: read the light now and then every minute while AOD is up; move a step as above.
+    want=""; first=1
+    while [ "$(cat "$run/phone-screen" 2>/dev/null)" = aod ]; do
+      raw=$(aod_lux)
+      cur=$(brightnessctl -c backlight get 2>/dev/null)
+      if [ -n "$raw" ] && [ -n "$cur" ] && [ "$cur" -gt 0 ]; then
+        new=$(aod_step "$raw" "$cur")
+        # A brighter step applies at once; a darker one always needs two readings in a row (even on the first check,
+        # so a hand moving away right after locking doesn't slam AOD to the dark step).
+        if [ "$new" != "$cur" ] && { [ "$new" -gt "$cur" ] || [ "$new" = "$want" ]; }; then
+          # only while this AOD is up: aod off removes the flag before it restores the owner's level
+          [ -e "$flag" ] && [ -z "$(find "$run/phone-fp-hbm" -mmin -0.05 2>/dev/null)" ] && [ "$(cat "$run/phone-screen" 2>/dev/null)" = aod ] && {
+            if aod_lp; then panel_aod "$(preset "$new")"; else brightnessctl -q -c backlight set "$new" 2>/dev/null; fi; }
+          echo "$new" > "$run/phone-aod-level"; want=""
+          logger -t phone-aod "relevel: $raw lux, level $cur -> $new"
+        elif [ "$new" != "$cur" ]; then want=$new
+        else want=""
+        fi
+        first=0
+      fi
+      # every 20 s (was 60): the AOD can last for hours on a charger, and a new room should show within a glance
+      i=0; while [ $i -lt 4 ] && [ "$(cat "$run/phone-screen" 2>/dev/null)" = aod ]; do sleep 5; i=$((i + 1)); done
+    done
+    ;;
+  tick)
+    # (internal) phone-idled after a minute wake of a dozing AOD. One light reading moves the preset; a pocket or a
+    # face-down phone gets a black frame (lp1 keeps showing it, at next to no power) until a later tick finds it out.
+    [ -e "$flag" ] && [ "$(cat "$run/phone-screen" 2>/dev/null)" = aod ] || exit 0
+    sensors
+    hide=false; why=""
+    # Proximity near blanks AOD only when ambient light is also dark (pocket/bag), not on a lit desk with a cached
+    # near reading; face-down always blanks.
+    if [ "$near" = 1 ]; then
+      if [ -z "$lux" ] || awk -v l="$lux" 'BEGIN { exit !(l < 5) }'; then hide=true; why=near; fi
+    fi
+    [ "$tilt" = face-down ] && { hide=true; why=face-down; }
+    rm -f "$run/phone-locker-drawn"
+    post /api/aod/tick "{\"hide\": $hide}"
+    if [ -z "$pin" ] && [ "$hide" = false ] && [ -n "$lux" ]; then
+      cur=$(cat "$run/phone-aod-level" 2>/dev/null); cur=${cur:-1500}
+      new=$(aod_step "$lux" "$cur")
+      if [ "$new" != "$cur" ]; then
+        echo "$new" > "$run/phone-aod-level"
+        # in lp1 the preset sets the light (the high one writes its own DBV, 51 0f fe): leave the level alone there
+        if aod_lp; then panel_aod "$(preset "$new")"; else brightnessctl -q -c backlight set "$new" 2>/dev/null; fi
+        logger -t phone-aod "tick: $lux lux, level $cur -> $new"
+      fi
+    fi
+    [ "$hide" = true ] && [ ! -e "$run/phone-aod-hidden" ] && logger -t phone-aod "tick: $why, view blanked"
+    [ "$hide" = false ] && [ -e "$run/phone-aod-hidden" ] && logger -t phone-aod "tick: uncovered, view back"
+    if [ "$hide" = true ]; then : > "$run/phone-aod-hidden"; else rm -f "$run/phone-aod-hidden"; fi
+    i=0     # the frame: at most 1.5 s
+    while [ $i -lt 30 ] && [ "$(cat "$run/phone-locker-drawn" 2>/dev/null)" != aod ]; do sleep 0.05; i=$((i + 1)); done
+    ;;
+  confirm)
+    # (internal, issue #500) The power key must always lock. The AOD view and the lock screen are drawn
+    # by the home page; phone-shell.py writes 1 to phone-lock-shown when the page reports its lock screen
+    # (normally 0.3 to 0.5 s after the press). Nothing after 1.5 s: the page is stuck (2026-10-19 a stuck
+    # shell page left the panel lit and dead through six presses), so the panel goes off anyway; still
+    # nothing 5 s later: restart phone-shell, which loads the page again.
+    shown() { [ "$(cat "$run/phone-lock-shown" 2>/dev/null)" = 1 ]; }
+    i=0
+    while [ $i -lt 15 ]; do shown && exit 0; sleep 0.1; i=$((i + 1)); done
+    logger -t phone-power "lock screen not shown 1.5 s after locking: screen off anyway"
+    if [ -e "$flag" ]; then
+      "$0" timeout
+    elif [ "$(cat "$run/phone-screen" 2>/dev/null)" != off ]; then
+      "$HOME/phone/bin/hypr" dpms off >/dev/null
+      echo off > "$run/phone-screen"
+    fi
+    sleep 5
+    shown && exit 0
+    logger -t phone-power "lock screen still not shown: restarting phone-shell"
+    systemctl --user restart phone-shell
+    ;;
+  *) echo "usage: aod on|off" >&2; exit 2 ;;
+esac

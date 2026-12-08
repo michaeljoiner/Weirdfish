@@ -1,0 +1,9 @@
+{
+ "name": "Documents",
+ "icon": "icon.png",
+ "iconMono": "icon-mono.png",
+ "color": "#1c9cb8",
+ "api": ["files"],
+ "storage": ["documents."],
+ "description": "Read PDFs: every PDF on the phone, pages you can pinch to zoom, jump to a page, search the text and share."
+}

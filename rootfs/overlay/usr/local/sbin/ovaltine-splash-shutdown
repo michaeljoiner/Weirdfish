@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Paint the shutdown/reboot screen once the compositor has let go of the panel.
+# Run from ovaltine-splash-shutdown.service (ExecStop). Never fails the stop.
+S=/usr/local/bin/ovaltine-splash
+IMG=/usr/local/share/ovaltine/off.pam
+[ -x "$S" ] && [ -r "$IMG" ] || exit 0
+# Hyprland owns the display until it exits; drawing earlier is not shown.
+i=0
+while pgrep -x Hyprland >/dev/null 2>&1 && [ $i -lt 24 ]; do
+    sleep 0.25
+    i=$((i + 1))
+done
+"$S" "$IMG"
+exit 0

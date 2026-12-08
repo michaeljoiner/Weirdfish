@@ -1,0 +1,205 @@
+From: isp lane <isp@ovaltine.local>
+Subject: [PATCH 4/5] media: uapi: add the Qualcomm CAMSS IFE parameters and statistics formats
+
+Add the V4L2 ISP extensible formats for the Titan 680 IFE pixel path:
+V4L2_META_FMT_QCOM_IFE_PARAMS (white balance gains, black level, colour
+correction matrix, statistics layout) and V4L2_META_FMT_QCOM_IFE_STATS
+(the AWB Bayer grid and the Bayer histogram), with their blocks in
+linux/media/qcom/camss-ife-config.h. The register field layouts behind
+each block were measured on the OnePlus 10T (SM8475).
+
+---
+--- a/include/uapi/linux/videodev2.h
++++ b/include/uapi/linux/videodev2.h
+@@ -892,6 +892,10 @@
+ /* Vendor specific - used for Dreamchip RPP-X1 ISP */
+ #define V4L2_META_FMT_RPPX1_PARAMS	v4l2_fourcc('D', 'R', '1', 'P') /* Dreamchip RPP-X1 Parameters */
+ #define V4L2_META_FMT_RPPX1_STATS	v4l2_fourcc('D', 'R', '1', 'S') /* Dreamchip RPP-X1 Statistics */
++
++/* Vendor specific - used for the Qualcomm CAMSS IFE (Titan 680) */
++#define V4L2_META_FMT_QCOM_IFE_PARAMS	v4l2_fourcc('Q', 'I', 'F', 'P') /* Qualcomm IFE Parameters */
++#define V4L2_META_FMT_QCOM_IFE_STATS	v4l2_fourcc('Q', 'I', 'F', 'S') /* Qualcomm IFE Statistics */
+ 
+ #ifdef __KERNEL__
+ /*
+--- a/drivers/media/v4l2-core/v4l2-ioctl.c
++++ b/drivers/media/v4l2-core/v4l2-ioctl.c
+@@ -1473,6 +1473,8 @@
+ 	case V4L2_META_FMT_MALI_C55_STATS:	descr = "ARM Mali-C55 ISP 3A Statistics"; break;
+ 	case V4L2_META_FMT_RPPX1_PARAMS:	descr = "Dreamchip RPP-X1 ISP Parameters"; break;
+ 	case V4L2_META_FMT_RPPX1_STATS:	descr = "Dreamchip RPP-X1 ISP Statistics"; break;
++	case V4L2_META_FMT_QCOM_IFE_PARAMS:	descr = "Qualcomm IFE Parameters"; break;
++	case V4L2_META_FMT_QCOM_IFE_STATS:	descr = "Qualcomm IFE Statistics"; break;
+ 	case V4L2_PIX_FMT_NV12_8L128:	descr = "NV12 (8x128 Linear)"; break;
+ 	case V4L2_PIX_FMT_NV12M_8L128:	descr = "NV12M (8x128 Linear)"; break;
+ 	case V4L2_PIX_FMT_NV12_10BE_8L128:	descr = "10-bit NV12 (8x128 Linear, BE)"; break;
+--- /dev/null
++++ b/include/uapi/linux/media/qcom/camss-ife-config.h
+@@ -0,0 +1,165 @@
++/* SPDX-License-Identifier: ((GPL-2.0+ WITH Linux-syscall-note) OR BSD-3-Clause) */
++/*
++ * Qualcomm CAMSS IFE (Titan 680) pixel path: parameters and statistics.
++ *
++ * Both use the V4L2 ISP extensible format (linux/media/v4l2-isp.h): a
++ * struct v4l2_isp_buffer followed by blocks, each starting with a struct
++ * v4l2_isp_block_header whose type is one of the enums below.
++ */
++
++#ifndef _UAPI_QCOM_CAMSS_IFE_CONFIG_H
++#define _UAPI_QCOM_CAMSS_IFE_CONFIG_H
++
++#include <linux/types.h>
++#include <linux/media/v4l2-isp.h>
++
++/* Parameters blocks (V4L2_META_FMT_QCOM_IFE_PARAMS) */
++enum qcom_ife_param_block_type {
++	QCOM_IFE_PARAM_WB_GAIN,
++	QCOM_IFE_PARAM_BLACK_LEVEL,
++	QCOM_IFE_PARAM_CCM,
++	QCOM_IFE_PARAM_BG_CONFIG,
++	QCOM_IFE_PARAM_BHIST_CONFIG,
++};
++
++/**
++ * struct qcom_ife_params_wb_gain - white balance gains, applied on the Bayer data
++ * @header: type QCOM_IFE_PARAM_WB_GAIN
++ * @gain: R, G, B gains, unsigned Q5.11 (0x0800 = 1.0)
++ * @reserved: zero
++ */
++struct qcom_ife_params_wb_gain {
++	struct v4l2_isp_block_header header;
++	__u16 gain[3];
++	__u16 reserved;
++} __attribute__((aligned(8)));
++
++/**
++ * struct qcom_ife_params_black_level - black level subtraction on the Bayer data
++ * @header: type QCOM_IFE_PARAM_BLACK_LEVEL
++ * @level: black level to subtract, in units of the 10 bit input (0 to 1023)
++ * @scale: gain applied after the subtraction, unsigned Q5.11 (0x0800 = 1.0;
++ *	   1023 / (1023 - level) restores the full range)
++ */
++struct qcom_ife_params_black_level {
++	struct v4l2_isp_block_header header;
++	__u16 level;
++	__u16 scale;
++	__u32 reserved;
++} __attribute__((aligned(8)));
++
++/**
++ * struct qcom_ife_params_ccm - colour correction matrix, after the demosaic
++ * @header: type QCOM_IFE_PARAM_CCM
++ * @coeff: rows are the R, G, B outputs, columns the R, G, B inputs; signed
++ *	   Q4.7 (128 = 1.0), -2048 to 2047
++ * @offset: added to the R, G, B outputs, in units of the 10 bit range
++ *	    (-512 to 511)
++ */
++struct qcom_ife_params_ccm {
++	struct v4l2_isp_block_header header;
++	__s16 coeff[3][3];
++	__s16 offset[3];
++	__u32 reserved;
++} __attribute__((aligned(8)));
++
++#define QCOM_IFE_BG_MAX_H		32
++#define QCOM_IFE_BG_MAX_V		24
++
++/**
++ * struct qcom_ife_params_bg_config - AWB Bayer grid statistics layout
++ * @header: type QCOM_IFE_PARAM_BG_CONFIG
++ * @h_regions: regions across the frame (1 to QCOM_IFE_BG_MAX_H)
++ * @v_regions: regions down the frame (1 to QCOM_IFE_BG_MAX_V)
++ *
++ * The grid covers the whole frame (regions of frame width / h_regions by
++ * frame height / v_regions pixels, rounded down to even, at most 512 rows).
++ */
++struct qcom_ife_params_bg_config {
++	struct v4l2_isp_block_header header;
++	__u16 h_regions;
++	__u16 v_regions;
++	__u32 reserved;
++} __attribute__((aligned(8)));
++
++enum qcom_ife_bhist_channel {
++	QCOM_IFE_BHIST_R = 1,
++	QCOM_IFE_BHIST_GR = 2,
++	QCOM_IFE_BHIST_B = 3,
++	QCOM_IFE_BHIST_GB = 4,
++};
++
++/**
++ * struct qcom_ife_params_bhist_config - Bayer histogram channel
++ * @header: type QCOM_IFE_PARAM_BHIST_CONFIG
++ * @channel: one of enum qcom_ife_bhist_channel
++ */
++struct qcom_ife_params_bhist_config {
++	struct v4l2_isp_block_header header;
++	__u8 channel;
++	__u8 reserved[7];
++} __attribute__((aligned(8)));
++
++#define QCOM_IFE_PARAMS_MAX_SIZE					\
++	(sizeof(struct qcom_ife_params_wb_gain) +			\
++	 sizeof(struct qcom_ife_params_black_level) +			\
++	 sizeof(struct qcom_ife_params_ccm) +				\
++	 sizeof(struct qcom_ife_params_bg_config) +			\
++	 sizeof(struct qcom_ife_params_bhist_config))
++
++/* Statistics blocks (V4L2_META_FMT_QCOM_IFE_STATS) */
++enum qcom_ife_stats_block_type {
++	QCOM_IFE_STATS_BG,
++	QCOM_IFE_STATS_BHIST,
++};
++
++/*
++ * One BG region as the hardware writes it: five 64 bit words for the R, Gr,
++ * Gb, B and Y channels, each holding the sum of the 10 bit samples in bits
++ * [47:8] and their count in bits [63:48], then 40 bytes of threshold counts.
++ * Y is 10/32 R + 12/32 G + 10/32 B.
++ */
++#define QCOM_IFE_BG_SUM(v)		(((v) >> 8) & 0xffffffffffULL)
++#define QCOM_IFE_BG_COUNT(v)		((__u32)((v) >> 48))
++
++struct qcom_ife_bg_region {
++	__u64 ch[5];
++	__u32 thresh[10];
++};
++
++/**
++ * struct qcom_ife_stats_bg - AWB Bayer grid
++ * @header: type QCOM_IFE_STATS_BG
++ * @h_regions: regions across
++ * @v_regions: regions down
++ * @region: h_regions * v_regions entries, row major; the rest is unused
++ */
++struct qcom_ife_stats_bg {
++	struct v4l2_isp_block_header header;
++	__u16 h_regions;
++	__u16 v_regions;
++	__u32 reserved;
++	struct qcom_ife_bg_region region[QCOM_IFE_BG_MAX_H * QCOM_IFE_BG_MAX_V];
++} __attribute__((aligned(8)));
++
++/**
++ * struct qcom_ife_stats_bhist - Bayer histogram of one channel
++ * @header: type QCOM_IFE_STATS_BHIST
++ * @channel: the channel (enum qcom_ife_bhist_channel)
++ * @log2: sample counts in power of two bins of a 20 bit value: bin 0 holds
++ *	  zeros, bin n values from 2^(n-1) to 2^n - 1; 10 bit data fills bins 10
++ *	  to 19 (bin 10 + k holds 10 bit values from 2^k to 2^(k+1) - 1)
++ * @fine: the hardware's 1024 linear bins (not configured yet, zero)
++ */
++struct qcom_ife_stats_bhist {
++	struct v4l2_isp_block_header header;
++	__u8 channel;
++	__u8 reserved[7];
++	__u32 fine[1024];
++	__u32 log2[20];
++} __attribute__((aligned(8)));
++
++#define QCOM_IFE_STATS_MAX_SIZE						\
++	(sizeof(struct qcom_ife_stats_bg) + sizeof(struct qcom_ife_stats_bhist))
++
++#endif /* _UAPI_QCOM_CAMSS_IFE_CONFIG_H */
+-- 
+2.47.0

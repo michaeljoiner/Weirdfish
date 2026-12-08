@@ -1,0 +1,74 @@
+From 2346e67648ff9db6abe1d83d9f83fa82dfbe2b0a Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Fri, 16 Oct 2026 05:35:55 -0700
+Subject: [PATCH 34/35] media: qcom: camss: fix the C-PHY link frequency
+ fallback
+
+Fix for "media: qcom: camss: Account for C-PHY when calculating link
+frequency" (C-PHY series v9, patch 8/9).
+
+camss_get_link_freq() passes mul = 16 * bpp and div = 2 * lanes * 7 for
+C-PHY to v4l2_get_link_freq(). When the sensor has no V4L2_CID_LINK_FREQ
+control, that returns pixel_rate * bpp * 16 / (14 * lanes), while
+Documentation/driver-api/media/tx-rx.rst gives
+
+  pixel_rate = link_freq * 2 * nr_of_lanes * 16 / 7 / bits_per_sample
+
+so link_freq = pixel_rate * bpp * 7 / (32 * lanes): the fallback is
+(16/7)^2, about 5.2 times, too high. D-PHY is unchanged. The automated
+review of v7 flagged the same thing (patch 7/8 of v7).
+
+With a LINK_FREQ control on the sensor, as the IMX766 driver will have,
+v4l2_get_link_freq() reads the control and this path is not used; the
+fix matters for sensors that only report a pixel rate.
+
+Not tested on hardware.
+---
+ drivers/media/platform/qcom/camss/camss.c | 21 +++++++++++++--------
+ 1 file changed, 13 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index ac55fc6..1082f50 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -37,12 +37,16 @@
+ #define CAMSS_CLOCK_MARGIN_DENOMINATOR 100
+ 
+ /*
+- * C-PHY encodes data by 16/7 ~ 2.28 bits/symbol
+- * D-PHY doesn't encode data, thus 16/16 = 1 b/s
++ * Link frequency from the pixel rate, Documentation/driver-api/media/tx-rx.rst:
++ *   D-PHY: link_freq = pixel_rate * bpp / (2 * lanes)
++ *   C-PHY: link_freq = pixel_rate * bpp * 7 / (2 * trios * 16)
++ * (C-PHY carries 16 bits in 7 symbols and the link frequency is half the
++ * symbol rate.)
+  */
+-#define CAMSS_COMMON_PHY_DIVIDENT 16
+-#define CAMSS_CPHY_DIVISOR 7
+-#define CAMSS_DPHY_DIVISOR 16
++#define CAMSS_DPHY_LINK_MUL	1
++#define CAMSS_DPHY_LINK_DIV	1
++#define CAMSS_CPHY_LINK_MUL	7
++#define CAMSS_CPHY_LINK_DIV	16
+ 
+ static const struct parent_dev_ops vfe_parent_dev_ops;
+ 
+@@ -4989,14 +4993,15 @@ s64 camss_get_link_freq(struct media_entity *entity, unsigned int bpp,
+ 			unsigned int lanes, const bool cphy)
+ {
+ 	struct media_pad *sensor_pad;
+-	unsigned int div = lanes * 2 * (cphy ? CAMSS_CPHY_DIVISOR :
+-					       CAMSS_DPHY_DIVISOR);
++	unsigned int mul = bpp * (cphy ? CAMSS_CPHY_LINK_MUL : CAMSS_DPHY_LINK_MUL);
++	unsigned int div = lanes * 2 * (cphy ? CAMSS_CPHY_LINK_DIV :
++					       CAMSS_DPHY_LINK_DIV);
+ 
+ 	sensor_pad = camss_find_sensor_pad(entity);
+ 	if (!sensor_pad)
+ 		return -ENODEV;
+ 
+-	return v4l2_get_link_freq(sensor_pad, CAMSS_COMMON_PHY_DIVIDENT * bpp, div);
++	return v4l2_get_link_freq(sensor_pad, mul, div);
+ }
+ 
+ /*

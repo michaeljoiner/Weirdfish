@@ -1,0 +1,7 @@
+/* Home screen side of the notification and control trays (see trays.js and
+   overlay.html). Only the unread chip lives here; the trays themselves are
+   in overlay.css. Theme variables and the --u / --t scale like style.css. */
+#statusbar { position: relative; touch-action: none; }
+.sb-notif { display: inline-flex; align-items: center; gap: calc(5px * var(--u)); height: calc(20px * var(--u)); padding: 0 calc(8px * var(--u)); border-radius: var(--radius-pill);
+  background: var(--surface-2); color: var(--bar-text-dim, var(--text-dim)); font-size: calc(11px * var(--t)); font-weight: 600; font-variant-numeric: tabular-nums; }   /* system face, as the shade's battery pill (#1287; was mono) */
+.sb-notif::before { content: ""; width: calc(6px * var(--u)); height: calc(6px * var(--u)); border-radius: var(--radius-round); background: var(--accent); }

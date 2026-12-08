@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""rename-user: give a built image tree another account name (board #241, docs/RELEASE-CHECKLIST.md section 6).
+
+  rename-user [--always FILE] [--packaged FILE] OLD NEW DIR...     rename in the trees DIR (a staged copy, never the port)
+  rename-user [--always FILE] [--packaged FILE] --check OLD DIR... list what still carries OLD; exit 1 when anything in scope does
+
+The image tree's account (TREE_USER in rootfs/build-rootfs.sh: "phoneuser" in the port's files, or the development
+phone's name from private/phone-user) is in unit files, udev rules, sudoers, greetd's config, the shell's paths and the
+docs. rootfs/build-rootfs.sh runs this on the staged copy of a release image when PHONE_USER is another name, then
+--check; rootfs/release.sh --dry-run runs both on a copy of the overlay and phone-seed.
+
+What is renamed, in each DIR, never following links:
+  - the whole word in text files (so /home/OLD, OLD:x:1000, User=OLD, -M OLD@, but not a longer word);
+  - link targets that hold the word;
+  - file and folder names that hold the word (/home/OLD, /var/lib/systemd/linger/OLD).
+Cache folders (__pycache__, .ruff_cache, .pytest_cache, .mypy_cache) hold compiled paths and are removed.
+Third-party trees are left alone, where the word is some author's name and the files belong to packages: usr/share,
+usr/include, usr/src, usr/lib/{modules,firmware,node_modules,python3*}, var/cache, var/lib/pacman, and any folder
+named node_modules, site-packages, .git or .cache. A file listed in --always FILE (paths relative to the first DIR,
+one per line: the overlay's own files) is renamed wherever it is. --packaged FILE lists more third-party files the
+same way (the files of repo packages outside etc, from pacman -Ql: programs and libraries that carry an author's
+name). The keyboard's word lists (usr/local/lib/phone-osk/data) are left alone too: the name is a word there.
+
+--check reports, without the lines themselves: text files, binary files, names and link targets in scope that still
+hold OLD in any letter case (blocking), and how many third-party files hold the word (a note).
+Uses only the standard library; run it with python3 -I.
+"""
+import os, re, shutil, stat, sys
+
+SKIP_PREFIX = ("usr/share/", "usr/include/", "usr/src/", "usr/lib/modules/", "usr/lib/firmware/", "usr/lib/node_modules/",
+               "var/cache/", "var/lib/pacman/", "usr/local/lib/phone-osk/data/", "proc/", "sys/", "dev/", "run/", "tmp/")
+SKIP_NAMES = {"node_modules", "site-packages", ".git", ".cache"}
+# Legal and copyright notices name authors and projects, never a Unix account to rename.
+NEVER_RENAME = {
+    "usr/share/licenses/ovaltine/ATTRIBUTIONS.txt",
+    "usr/share/licenses/ovaltine/SOURCE.txt",
+}
+CACHES = {"__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache"}   # compiled or cached copies that hold paths: removed
+PY_LIB = re.compile(r"^usr/lib/python3[^/]*/")
+
+
+PACKAGED = set()      # --packaged: files of repo packages, relative to the first DIR
+
+
+def third_party(rel):
+    if rel in PACKAGED:
+        return True
+    r = rel + "/"
+    if r.startswith(SKIP_PREFIX) or PY_LIB.match(r):
+        return True
+    return any(p in SKIP_NAMES for p in rel.split("/")[:-1])
+
+
+def word(old):
+    o = re.escape(old.encode())
+    return re.compile(rb"(?<![A-Za-z0-9_])" + o + rb"(?![A-Za-z0-9_])")
+
+
+def is_text(data):
+    return b"\0" not in data[:8192]
+
+
+def walk(top):
+    """Every entry under top, children before their folder: (path, rel, lstat)."""
+    for base, dirs, files in os.walk(top, topdown=False, followlinks=False):
+        for n in files + dirs:
+            p = os.path.join(base, n)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            yield p, os.path.relpath(p, top), st
+
+
+def rename(old, new, tops, always):
+    rx, nw = word(old), new.encode()
+    done = {"text": 0, "links": 0, "names": 0, "caches": 0}
+    for i, top in enumerate(tops):
+        keep = always if i == 0 else set()
+        for base, dirs, _files in os.walk(top, followlinks=False):
+            for n in [d for d in dirs if d in CACHES]:
+                rel = os.path.relpath(os.path.join(base, n), top)
+                if not third_party(rel) and not os.path.islink(os.path.join(base, n)):
+                    shutil.rmtree(os.path.join(base, n)); dirs.remove(n); done["caches"] += 1
+        for p, rel, st in walk(top):
+            mine = rel not in NEVER_RENAME and (rel in keep or not third_party(rel))
+            if not mine:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                t = os.readlink(p).encode()
+                t2 = rx.sub(nw, t)
+                if t2 != t:
+                    os.unlink(p)
+                    os.symlink(t2.decode(), p)
+                    try:
+                        os.lchown(p, st.st_uid, st.st_gid)
+                    except (OSError, AttributeError):
+                        pass
+                    done["links"] += 1
+            elif stat.S_ISREG(st.st_mode) and st.st_size:
+                with open(p, "rb") as f:
+                    data = f.read()
+                if old.encode() in data and is_text(data):
+                    d2 = rx.sub(nw, data)
+                    if d2 != data:
+                        # in place: the file keeps its owner, mode, links and attributes
+                        ro = not (st.st_mode & stat.S_IWUSR)
+                        if ro:
+                            os.chmod(p, st.st_mode | stat.S_IWUSR)
+                        with open(p, "r+b") as f:
+                            f.write(d2)
+                            f.truncate()
+                        if ro:
+                            os.chmod(p, stat.S_IMODE(st.st_mode))
+                        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+                        done["text"] += 1
+            n = os.path.basename(p).encode()
+            n2 = rx.sub(nw, n)
+            if n2 != n:      # children came first, so the parent's old path is still valid here
+                os.rename(p, os.path.join(os.path.dirname(p), n2.decode()))
+                done["names"] += 1
+    return done
+
+
+def check(old, tops, always):
+    any_case = re.compile(re.escape(old.encode()), re.I)
+    left, others = [], 0
+    for i, top in enumerate(tops):
+        keep = always if i == 0 else set()
+        for p, rel, st in walk(top):
+            mine = rel not in NEVER_RENAME and (rel in keep or not third_party(rel))
+            where = os.path.join(os.path.basename(top.rstrip("/")), rel)
+            if mine and any_case.search(os.path.basename(p).encode()):
+                left.append(("name", where, 1))
+            if stat.S_ISLNK(st.st_mode):
+                if mine and any_case.search(os.readlink(p).encode()):
+                    left.append(("link", where, 1))
+            elif stat.S_ISREG(st.st_mode) and st.st_size:
+                try:
+                    with open(p, "rb") as f:
+                        data = f.read()
+                except OSError:
+                    continue
+                n = len(any_case.findall(data))
+                if not n:
+                    continue
+                if mine:
+                    left.append(("text" if is_text(data) else "binary", where, n))
+                else:
+                    others += 1
+    return left, others
+
+
+def main(argv):
+    always = set()
+    while argv[:1] in (["--always"], ["--packaged"]) and len(argv) >= 2:
+        with open(argv[1]) as f:
+            names = {l.strip().lstrip("./") for l in f if l.strip()}
+        if argv[0] == "--always":
+            always = names
+        else:
+            PACKAGED.update(n for n in names if not n.startswith("etc/"))
+        argv = argv[2:]
+    if argv[:1] == ["--check"] and len(argv) >= 3:
+        left, others = check(argv[1], argv[2:], always)
+        for kind, where, n in sorted(left)[:60]:
+            print("left   %-6s %s%s" % (kind, where, "" if n == 1 else " (%d)" % n))
+        if len(left) > 60:
+            print("left   ... and %d more" % (len(left) - 60))
+        print("rename-user check: %d in scope still hold '%s'; %d third-party files hold it and are left alone" % (len(left), argv[1], others))
+        return 1 if left else 0
+    if len(argv) >= 3 and not argv[0].startswith("-"):
+        old, new = argv[0], argv[1]
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", new) or new in ("root", "phone", "ovaltine") or new == old:
+            print("rename-user: '%s' is not a usable account name (a-z first, then a-z 0-9 -, 31 at most, not root/phone/ovaltine)" % new, file=sys.stderr)
+            return 2
+        for t in argv[2:]:
+            if not os.path.isdir(t):
+                print("rename-user: %s is not a folder" % t, file=sys.stderr)
+                return 2
+        d = rename(old, new, argv[2:], always)
+        print("rename-user: %s -> %s: %d text files, %d links, %d names, %d cache folders removed" % (old, new, d["text"], d["links"], d["names"], d["caches"]))
+        return 0
+    print(__doc__.strip().split("\n\n")[0] + "\n\n" + "\n".join(__doc__.strip().split("\n")[2:4]), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

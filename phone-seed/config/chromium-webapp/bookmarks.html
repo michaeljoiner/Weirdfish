@@ -1,0 +1,94 @@
+<!doctype html>
+<!-- The phone browser's bookmarks page (Menu > Bookmarks), replacing desktop chrome://bookmarks.
+     Built from chrome.bookmarks: folder navigation with breadcrumbs, live search, 44+ px touch targets,
+     and mobile bottom sheets for editing, deleting, and creating folders. -->
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bookmarks</title>
+<link rel="stylesheet" href="http://127.0.0.1:7777/theme/fonts.css">
+<link rel="stylesheet" href="http://127.0.0.1:7777/theme/theme.css">
+<style>
+  html, body { margin: 0; min-height: 100%; background: var(--bg, #0a0a0b); color: var(--text, #ededea);
+    font-family: var(--font, sans-serif); -webkit-tap-highlight-color: transparent; }
+  main { padding: 0 16px 36px; max-width: 600px; margin: 0 auto; box-sizing: border-box; }
+  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer;
+    -webkit-tap-highlight-color: transparent; }
+  .top { position: sticky; top: 0; z-index: 10; background: var(--bg, #0a0a0b); padding: 16px 0 10px; }
+  header { display: flex; align-items: center; justify-content: space-between; margin: 0 4px 12px; }
+  h1 { font-size: 24px; font-weight: 700; margin: 0; }
+  .act { font-size: 15px; font-weight: 600; color: var(--accent, #8ab4f8); min-height: 44px; padding: 0 10px; }
+  .sbar { display: flex; align-items: center; gap: 8px; height: 48px; padding: 0 6px 0 16px;
+    border-radius: var(--radius-pill, 999px); background: var(--surface-2, #1e1e21); }
+  .sbar input { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; background: none;
+    color: var(--text, #ededea); font: inherit; font-size: 16px; }
+  .sbar input::placeholder { color: var(--text-dim, #8e8e94); }
+  .sbar .clr { width: 40px; height: 40px; border-radius: 50%; color: var(--text-dim, #8e8e94); font-size: 16px;
+    display: grid; place-items: center; flex: none; }
+  .crumbs { display: flex; align-items: center; gap: 4px; overflow-x: auto; padding: 8px 4px 2px;
+    scrollbar-width: none; }
+  .crumbs::-webkit-scrollbar { display: none; }
+  .crumb { font-size: 14px; font-weight: 600; color: var(--accent, #8ab4f8); min-height: 36px; padding: 0 8px;
+    border-radius: 10px; white-space: nowrap; flex: none; }
+  .crumb.cur { color: var(--text-dim, #8e8e94); font-weight: 500; }
+  .crumb:active { background: var(--surface-2, #1e1e21); }
+  .sep { color: var(--text-dim, #8e8e94); font-size: 14px; flex: none; }
+  h2.sec { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--text-dim, #8e8e94); margin: 16px 10px 8px; }
+  .card { background: var(--surface, #131315); border-radius: var(--radius-card, 20px); padding: 6px; overflow: hidden; }
+  .row { display: flex; align-items: center; gap: 4px; border-radius: 14px; }
+  .row:active { background: var(--surface-2, #1e1e21); }
+  .main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 14px; padding: 10px 8px 10px 10px;
+    min-height: 58px; box-sizing: border-box; color: inherit; text-decoration: none; text-align: left; }
+  .main img { width: 24px; height: 24px; border-radius: 6px; flex: none; background: var(--surface-2, #1e1e21); }
+  .ficon { width: 28px; height: 28px; border-radius: 8px; flex: none; background: var(--surface-2, #1e1e21);
+    display: grid; place-items: center; font-size: 16px; color: var(--accent, #8ab4f8); }
+  .rt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .t { font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .meta { font-size: 13px; color: var(--text-dim, #8e8e94); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .more { width: 44px; height: 44px; flex: none; border-radius: 50%; color: var(--text-dim, #8e8e94); font-size: 20px;
+    display: grid; place-items: center; }
+  .more:active { background: var(--surface-3, #29292d); color: var(--text, #ededea); }
+  #empty { color: var(--text-dim, #8e8e94); font-size: 15px; margin: 56px 12px; text-align: center; }
+  .scrim { position: fixed; inset: 0; z-index: 50; background: rgba(0, 0, 0, 0.55); display: flex; align-items: flex-end; }
+  .sheet { width: 100%; max-width: 600px; margin: 0 auto; background: var(--surface, #131315);
+    border-radius: 22px 22px 0 0; padding: 10px 16px 24px; box-sizing: border-box; }
+  .grab { width: 40px; height: 5px; border-radius: 3px; background: var(--border-2, #333); margin: 0 auto 14px; }
+  .sheet h3 { font-size: 18px; font-weight: 700; margin: 0 8px 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .field { width: 100%; box-sizing: border-box; height: 48px; border: 0; outline: 0; border-radius: 14px;
+    padding: 0 14px; margin-bottom: 10px; background: var(--surface-2, #1e1e21); color: var(--text, #ededea);
+    font: inherit; font-size: 16px; }
+  .btns { display: flex; gap: 10px; justify-content: flex-end; margin-top: 8px; }
+  .btn { min-height: 46px; padding: 0 20px; border-radius: var(--radius-pill, 999px); font-size: 15px; font-weight: 600; }
+  .btn.pri { background: var(--accent, #8ab4f8); color: var(--accent-text, #0a0a0b); }
+  .btn.sec { background: var(--surface-2, #1e1e21); color: var(--text, #ededea); }
+  .btn.del { background: none; color: var(--danger, #ff6b6b); margin-right: auto; padding: 0 12px; }
+  [hidden] { display: none !important; }
+</style>
+<main>
+  <div class="top">
+    <header>
+      <h1>Bookmarks</h1>
+      <button id="addfolder" class="act" type="button">+ Folder</button>
+    </header>
+    <div class="sbar">
+      <input id="q" type="search" placeholder="Search bookmarks" autocomplete="off" spellcheck="false">
+      <button id="qclr" class="clr" type="button" aria-label="Clear search" hidden>✕</button>
+    </div>
+    <nav id="crumbs" class="crumbs" hidden></nav>
+  </div>
+  <div id="list"></div>
+  <div id="empty" hidden>No bookmarks yet</div>
+</main>
+<div id="edit-scrim" class="scrim" hidden>
+  <div class="sheet" role="dialog" aria-label="Edit bookmark">
+    <div class="grab"></div>
+    <h3 id="ed-title">Edit bookmark</h3>
+    <input id="ed-name" class="field" type="text" placeholder="Title" autocomplete="off">
+    <input id="ed-url" class="field" type="url" placeholder="https://…" autocomplete="off" spellcheck="false">
+    <div class="btns">
+      <button id="ed-del" class="btn del" type="button">Delete</button>
+      <button id="ed-cancel" class="btn sec" type="button">Cancel</button>
+      <button id="ed-save" class="btn pri" type="button">Save</button>
+    </div>
+  </div>
+</div>
+<script src="bookmarks.js"></script>

@@ -1,0 +1,65 @@
+From: camera lane (board #107), 2026-11-07
+Subject: [PATCH] pipeline: simple: Disable leftover links on unused source pads
+
+0021 leaves links on unused source pads alone, for the IMX766 phase detection link (msm_csid0 pad 2 ->
+msm_vfe0_rdi1) that the camera app enables before the camera starts. Any other link there is a leftover of an
+earlier capture through another output of the same receiver, and it keeps that output in the receiver's media
+pipeline, so the next capture's link validation fails on the stale format (VIDIOC_STREAMON: Broken pipe). Seen both
+ways on CAMSS: the front camera's raw capture after an IFE capture (msm_csid0 pad 4 -> msm_vfe0_pix) and an IFE
+capture after the front camera (pad 1 -> msm_vfe0_rdi0). setupLinks() now disables every mutable link on those pads
+except the ones named in LIBCAMERA_SIMPLE_PAD_FORMAT (0026; the camera app names the phase detection link there).
+The cached flags are not trusted, as for the sink links; a refusal (the link streams for another camera) is only
+logged. Applies after 0031.
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 7f67443..0a779b5 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -868,8 +868,46 @@ int SimpleCameraData::setupLinks()
+ 			 * (enabled by the autofocus code before the camera
+ 			 * starts).
+ 			 */
+-			if ((pad->flags() & MEDIA_PAD_FL_SOURCE) && pad != e.source)
++			if ((pad->flags() & MEDIA_PAD_FL_SOURCE) && pad != e.source) {
++				/*
++				 * Except links nobody asked to keep: a link left
++				 * enabled by an earlier capture through another
++				 * output of the same receiver stays in its media
++				 * pipeline, and the next capture's link
++				 * validation fails on the stale format
++				 * (VIDIOC_STREAMON: Broken pipe). Seen both ways
++				 * on CAMSS: the front camera after an IFE capture
++				 * (msm_csid0 pad 4 -> msm_vfe0_pix) and an IFE
++				 * capture after the front camera (pad 1 ->
++				 * msm_vfe0_rdi0). Links named in
++				 * LIBCAMERA_SIMPLE_PAD_FORMAT (the phase detection
++				 * link) are the ones to keep. Not fatal if the
++				 * kernel refuses: the link streams for someone
++				 * else.
++				 */
++				const char *keep = utils::secure_getenv("LIBCAMERA_SIMPLE_PAD_FORMAT");
++				for (MediaLink *link : pad->links()) {
++					if (link->flags() & MEDIA_LNK_FL_IMMUTABLE)
++						continue;
++					const std::string id = link->source()->entity()->name() + ":" +
++							       std::to_string(link->source()->index()) + "=" +
++							       link->sink()->entity()->name() + ":" +
++							       std::to_string(link->sink()->index());
++					bool kept = false;
++					if (keep) {
++						for (std::string item : utils::split(keep, ",")) {
++							std::erase(item, ' ');
++							kept |= item == id;
++						}
++					}
++					if (kept)
++						continue;
++					if (link->setEnabled(false) < 0)
++						LOG(SimplePipeline, Warning)
++							<< "Cannot disable the link " << id;
++				}
+ 				continue;
++			}
+ 
+ 			/*
+ 			 * The cached link flags date from when this process

@@ -1,0 +1,42 @@
+From: gpu lane draft
+Subject: [PATCH] drm/msm/dsi: log the raw FIFO status with "dsi_err_worker"
+
+Diagnostics only, no behaviour change. "dsi_err_worker: status=4" (DSI_ERR_STATE_FIFO) was logged
+8 times during a Half-Life session on 2026-10-17 (19:02-19:06, kernel #111). dsi_fifo_status() sets
+that state for any nonzero REG_DSI_FIFO_STATUS, which also holds plain status bits (lane FIFO
+EMPTY/FULL, command DMA watermarks), so the log does not say whether a FIFO really over- or
+underflowed. CMD_MDP_FIFO_UNDERFLOW (bit 7) was not set: that adds state 0x8 and a DSI reset.
+Keep the raw value and print it, so the next occurrence names the bit (dsi.xml: 10 = command DMA
+underflow, 14 = lane 0 LP overflow, 18/22/26/30 = HS overflow, 19/23/27/31 = HS underflow).
+Applies to drivers/gpu/drm/msm/dsi/dsi_host.c of the 7.3 base (context checked against
+src/linux, senna-7.3).
+---
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -147,6 +147,7 @@
+ 	spinlock_t intr_lock; /* Protect interrupt ctrl register */
+ 
+ 	u32 err_work_state;
++	u32 err_fifo_status;
+ 	struct work_struct err_work;
+ 	struct workqueue_struct *workqueue;
+ 
+@@ -1572,7 +1573,9 @@
+ 		container_of(work, struct msm_dsi_host, err_work);
+ 	u32 status = msm_host->err_work_state;
+ 
+-	pr_err_ratelimited("%s: status=%x\n", __func__, status);
++	pr_err_ratelimited("%s: status=%x fifo=%08x\n", __func__, status,
++			   msm_host->err_fifo_status);
++	msm_host->err_fifo_status = 0;
+ 	if (status & DSI_ERR_STATE_MDP_FIFO_UNDERFLOW)
+ 		dsi_sw_reset(msm_host);
+ 
+@@ -1634,6 +1637,7 @@
+ 	/* fifo underflow, overflow */
+ 	if (status) {
+ 		dsi_write(msm_host, REG_DSI_FIFO_STATUS, status);
++		msm_host->err_fifo_status |= status;
+ 		msm_host->err_work_state |= DSI_ERR_STATE_FIFO;
+ 		if (status & DSI_FIFO_STATUS_CMD_MDP_FIFO_UNDERFLOW)
+ 			msm_host->err_work_state |=

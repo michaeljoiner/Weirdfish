@@ -1,0 +1,90 @@
+#!/bin/sh
+# phone-te-watch: catch the panel's TE (tearing effect, the vblank source of this command-mode
+# panel) stopping while the screen is lit, and try to bring it back (issue #197, 2026-10-16: the
+# DPU rd_ptr interrupt froze, drmWaitVBlank timed out with EBUSY and every animation fell to about
+# 1 frame a second; only a reboot fixed it then).
+# Started by phone-te-watch.path when the shell writes phone-screen; runs only while the screen
+# is on: every 15 s, if the rd_ptr callback is registered (someone waits for vblanks) and its
+# count does not move in 300 ms, it looks three more times over about 3 s. A stall that holds is
+# logged with the recent kernel log and the commands that ran, to /var/log/phone-te-stall.log and the
+# kernel log, and then recovered once by a full modeset: Hyprland DPMS off and on (the CRTC and the
+# panel power down and up; phone-screen is not touched, so idled does not lock or suspend). If TE
+# still does not move, the owner gets a notification to restart the phone. At most one recovery per
+# screen-on and RECOVER_MAX per boot (PHONE_TE_RECOVER=0 only logs).
+# phone-screen can say "on" while the panel is off (a direct `hypr dpms off`), so every check also
+# needs the DRM connector itself to be On; with the CRTC off the rd_ptr count does not move.
+# Test with fake files: port/tools/test-phone-te-watch.sh (PHONE_TE_* variables below).
+S=${PHONE_TE_SCREEN:-/run/user/1000/phone-screen}
+LOG=${PHONE_TE_LOG:-/var/log/phone-te-stall.log}
+COUNT=${PHONE_TE_COUNT:-/run/phone-te-watch.count}
+F=${PHONE_TE_IRQ:-$(ls /sys/kernel/debug/dri/*/debug/core_irq 2>/dev/null | head -1)}
+C=${PHONE_TE_DPMS:-$(ls /sys/class/drm/card*-DSI-1/dpms 2>/dev/null | head -1)}
+PERIOD=${PHONE_TE_PERIOD:-15}
+RECOVER=${PHONE_TE_RECOVER:-1}
+RECOVER_MAX=${PHONE_TE_RECOVER_MAX:-3}
+KMSG=${PHONE_TE_KMSG:-/dev/kmsg}
+[ -n "$F" ] && [ -n "$C" ] || exit 0
+
+# As phoneuser in its session (Hyprland's socket, the notification daemon).
+as_user() {
+  if [ -n "${PHONE_TE_AS_USER:-}" ]; then "$PHONE_TE_AS_USER" "$@"; return; fi
+  timeout -k 2 20 systemd-run --user -M phoneuser@ --quiet --wait --collect "$@"
+}
+te() { grep -m1 te_rd_ptr "$F"; }
+lit() { [ "$(cat "$S" 2>/dev/null)" = on ] && [ "$(cat "$C" 2>/dev/null)" = On ]; }
+# frozen: the callback is registered and the count does not move in 300 ms, while lit
+frozen() {
+  a=$(te); [ -n "$a" ] && lit || return 1
+  sleep 0.3
+  [ "$a" = "$(te)" ] && lit
+}
+confirmed() {
+  for _ in 1 2 3; do sleep 1; frozen || return 1; done
+}
+recover() {
+  n=$(cat "$COUNT" 2>/dev/null || echo 0)
+  if [ "$RECOVER" != 1 ] || [ "$n" -ge "$RECOVER_MAX" ]; then
+    echo "phone-te-watch: not recovering (recovery $RECOVER, $n of $RECOVER_MAX this boot)" >> "$KMSG"
+    return 1
+  fi
+  echo $((n + 1)) > "$COUNT"
+  echo "phone-te-watch: recovering the panel TE by a modeset (DPMS off and on), $((n + 1)) of $RECOVER_MAX this boot" >> "$KMSG"
+  as_user hyprctl dispatch 'hl.dsp.dpms({ action = "off" })' >/dev/null 2>&1
+  sleep 1
+  as_user hyprctl dispatch 'hl.dsp.dpms({ action = "on" })' >/dev/null 2>&1
+  sleep 2
+  if [ "$(cat "$C" 2>/dev/null)" = On ] && ! frozen && ! frozen; then
+    echo "phone-te-watch: panel TE moving again after the modeset" >> "$KMSG"
+    echo "== $(date '+%F %T') recovered by DPMS off/on: $(te)" >> "$LOG"
+    return 0
+  fi
+  echo "phone-te-watch: panel TE still stalled after the modeset" >> "$KMSG"
+  echo "== $(date '+%F %T') NOT recovered by DPMS off/on: $(te)" >> "$LOG"
+  as_user /home/phoneuser/phone/bin/notify -a Display -u critical "Screen is not refreshing" \
+    "The display stopped updating smoothly and could not be restarted. Restart the phone to fix it." >/dev/null 2>&1
+  return 1
+}
+
+stalled=0 tried=0
+while [ "$(cat "$S" 2>/dev/null)" = on ]; do
+  if frozen; then
+    if [ "$stalled" = 0 ] && confirmed; then
+      stalled=1
+      l1=$(te)
+      {
+        echo "== $(date '+%F %T') TE stalled: $l1"
+        dmesg 2>/dev/null | tail -8
+        journalctl --since -15min -o short --no-pager 2>/dev/null | grep -E "COMMAND=|phone-push|Started|Stopped|dpms" | tail -20
+      } >> "$LOG"
+      echo "phone-te-watch: panel TE stalled ($l1), details in $LOG" >> "$KMSG"
+      if [ "$tried" = 0 ]; then
+        tried=1
+        recover && stalled=0
+      fi
+    fi
+  elif [ "$stalled" = 1 ] && [ -n "$(te)" ] && lit; then
+    stalled=0
+    echo "phone-te-watch: panel TE moving again" >> "$KMSG"
+  fi
+  sleep "$PERIOD"
+done

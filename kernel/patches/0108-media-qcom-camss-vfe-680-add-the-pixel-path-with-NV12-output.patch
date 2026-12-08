@@ -1,0 +1,580 @@
+From: isp lane <isp@ovaltine.local>
+Subject: [PATCH 3/3] media: qcom: camss: vfe-680: add the pixel path with NV12 output
+
+Give the three full IFEs of SM8450 their PIX line: raw Bayer in from the CSID
+IPP, NV12 out of the DISP_FULL write masters. The pipeline runs a fixed chain:
+demosaic, colour transform to BT.601 full range, chroma downscale to 4:2:0 and
+crop/round/clamp to 8 bits. Every other module stays disabled, white balance
+gain included (nothing sets gains yet; the comment says what it needs first).
+
+The pipeline always produces all of its outputs, and an output whose write
+masters are off stalls the whole pipeline. The unused outputs are cropped to
+16x2 pixels and written into a 64 KiB scratch buffer.
+
+The pixel modules sit at 0x3900 to 0xc1ff of the IFE, so the PIX line needs
+the 0xf000 register window (patch 1/3); with a smaller window the stream start
+fails with -EOPNOTSUPP and RDI capture is unchanged.
+
+Register offsets from Linaro's camss-vfe-680-pp-regs.h, write master and
+completion group layout from Qualcomm's GPL camera-kernel (cam_vfe680.h); field
+packing of the colour transform, chroma downscale and crop measured on the
+hardware.
+
+---
+--- a/drivers/media/platform/qcom/camss/camss-vfe-680.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-680.c
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include <linux/delay.h>
++#include <linux/dma-mapping.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+@@ -47,6 +48,8 @@
+ #define VFE_BUS_IMAGE_CFG1(vfe, c)		((vfe_is_lite(vfe) ? 0x410 : 0xe10) + (c) * 0x100)
+ #define VFE_BUS_IMAGE_CFG2(vfe, c)		((vfe_is_lite(vfe) ? 0x414 : 0xe14) + (c) * 0x100)
+ #define VFE_BUS_PACKER_CFG(vfe, c)		((vfe_is_lite(vfe) ? 0x418 : 0xe18) + (c) * 0x100)
++#define VFE_BUS_BW_LIMIT(vfe, c)		((vfe_is_lite(vfe) ? 0x41c : 0xe1c) + (c) * 0x100)
++#define		VFE_BUS_BW_LIMIT_DEFAULT	0xf
+ #define VFE_BUS_IRQ_SUBSAMPLE_PERIOD(vfe, c)	((vfe_is_lite(vfe) ? 0x430 : 0xe30) + (c) * 0x100)
+ #define VFE_BUS_IRQ_SUBSAMPLE_PATTERN(vfe, c)	((vfe_is_lite(vfe) ? 0x434 : 0xe34) + (c) * 0x100)
+ #define VFE_BUS_FRAMEDROP_PERIOD(vfe, c)	((vfe_is_lite(vfe) ? 0x438 : 0xe38) + (c) * 0x100)
+@@ -106,6 +109,309 @@
+  */
+ #define RDI_WM(n)			((vfe_is_lite(vfe) ? 0 : 24) + (n))
+ 
++/*
++ * Pixel path of the full IFE.
++ *
++ * The CSID IPP feeds raw Bayer into the IFE pixel pipeline. Its modules ("CLC"
++ * modules) sit at fixed offsets in the IFE register space; each one starts with
++ * HW_VERSION at +0x0 and has MODULE_CFG at +0x60, bit 0 enables it, a disabled
++ * module passes its input through. The driver programs one fixed chain:
++ * demosaic, colour transform to BT.601 full range YCbCr, chroma downscale to
++ * 4:2:0 and crop/round/clamp to 8 bits on the DISP_FULL output, which its two
++ * line based write masters store as NV12.
++ *
++ * WB_GAIN stays off until something sets white balance gains. When it is
++ * enabled, its highlight recovery threshold (register 0x94 of the module,
++ * reset value 0xa) has to be raised to 0x3ff or more first: below it every
++ * green sample above the threshold is replaced by a mix of red and blue.
++ *
++ * The pipeline always produces all of its outputs (VID, DISP and FD at full
++ * size, plus the 4:1 and 16:1 downscaled ones). An output whose write masters
++ * are off holds its data back and stalls the whole pipeline, so every unused
++ * output is cropped to 16x2 pixels and written into a small scratch buffer.
++ *
++ * Black level, lens shading, colour correction, gamma and the statistics
++ * engines stay disabled; they need a parameters interface.
++ */
++#define VFE_PIX_REG_SIZE			0xf000
++#define VFE_PIX_SCRATCH_SIZE			SZ_64K
++
++#define PP_MODULE_CFG				0x60
++#define		PP_MODULE_CFG_EN		BIT(0)
++
++#define PP_WB_GAIN				0x4500
++
++#define PP_DEMOSAIC				0x5600
++#define		PP_DEMOSAIC_DYN_G_CLAMP_EN	BIT(14)
++#define		PP_DEMOSAIC_DYN_RB_CLAMP_EN	BIT(15)
++#define		PP_DEMOSAIC_INTERP_COEFF_CFG_0	0x68
++#define		PP_DEMOSAIC_INTERP_COEFF_CFG_1	0x6c
++#define		PP_DEMOSAIC_INTERP_CLASSIFIER_CFG_0	0x70
++#define		PP_DEMOSAIC_INTERP_CLASSIFIER_CFG_1	0x74
++
++/*
++ * Colour transform: three output channels (Y, Cb, Cr), each with three signed
++ * Q10 coefficients for the inputs G, B and R, an offset added after the
++ * multiply (signed, bits [31:16], 0x4000 = 128 of 255) and a lower and upper
++ * clamp (bits [31:16], 16 bit scale).
++ */
++#define PP_COLOR_XFORM				0x6100
++#define		PP_CST_CH(n)			(0x68 + (n) * 0x18)
++#define		PP_CST_COEFF_CFG_0		0x00
++#define		PP_CST_COEFF_CFG_1		0x04
++#define		PP_CST_ADDOFFSET		0x08
++#define		PP_CST_SUBOFFSET		0x0c
++#define		PP_CST_CLAMP0			0x10
++#define		PP_CST_CLAMP1			0x14
++#define		PP_CST_COEFF(c)			((c) & 0x3fff)
++#define		PP_CST_OFFSET_128		0x40000000
++#define		PP_CST_CLAMP_MAX		0xffff0000
++
++/* DOWNSCALE_MN, chroma: 4:4:4 to 4:2:0 */
++#define PP_MN_CFG				0x64
++#define		PP_MN_CFG_H_EN			BIT(9)
++#define		PP_MN_CFG_V_EN			BIT(10)
++#define PP_MN_IMAGE_SIZE			0x68
++#define PP_MN_H_CFG				0x6c
++#define PP_MN_H_PHASE_CFG			0x70
++#define PP_MN_V_CFG				0x74
++#define PP_MN_V_PHASE_CFG			0x78
++#define		PP_MN_SCALE_DIV2		((2 << 21) | (3 << 30))
++
++/* CROP_RND_CLAMP */
++#define PP_CRC_LINE_CROP			0x68	/* (first << 16) | last */
++#define PP_CRC_PIXEL_CROP			0x6c
++#define PP_CRC_CLAMP_MIN(ch)			(0x70 + (ch) * 8)
++#define PP_CRC_ROUNDING(ch)			(0x74 + (ch) * 8)
++#define		PP_CRC_ROUND_OFF_BITS(n)	((n) << 3)
++#define		PP_CRC_ROUND_INTERLEAVED	BIT(0)
++#define PP_CRC_CLAMP_MAX(ch)			(0x88 + (ch) * 4)
++/* MODULE_CFG values that pass whole lines (bare enable passes none) */
++#define		PP_CRC_CFG_Y			0x0e01
++#define		PP_CRC_CFG_C			0x3e01
++
++#define VFE_BUS_PACKER_PLAIN_8_LSB_MSB_10	0x03
++#define VFE_BUS_PACKER_PLAIN_64			0x0a
++#define VFE_BUS_WRITE_CLIENT_CFG_FRAME_BASED	BIT(16)
++
++struct vfe_pix_output {
++	u32 mn_c;	/* DOWNSCALE_MN_C */
++	u32 crc_y;	/* CROP_RND_CLAMP after the downscaler, Y */
++	u32 crc_c;	/* CROP_RND_CLAMP after the downscaler, CbCr */
++	u8 wm_y;
++	u8 wm_c;
++};
++
++enum { VFE_PIX_OUT_VID, VFE_PIX_OUT_DISP, VFE_PIX_OUT_FD, VFE_PIX_OUT_NUM };
++
++static const struct vfe_pix_output vfe_pix_outputs[VFE_PIX_OUT_NUM] = {
++	[VFE_PIX_OUT_VID]  = { 0x9a00, 0x9c00, 0x9e00, 0, 1 },
++	[VFE_PIX_OUT_DISP] = { 0x8200, 0x8400, 0x8600, 4, 5 },
++	[VFE_PIX_OUT_FD]   = { 0x7a00, 0x7c00, 0x7e00, 8, 9 },
++};
++
++/* the output that carries the picture; its bus completion group is VFE_680_PIX_COMP_GROUP */
++#define VFE_PIX_OUT				VFE_PIX_OUT_DISP
++
++/* downscaled outputs: crop modules (Y, CbCr) and the frame based write master they feed */
++static const struct {
++	u32 crc_y, crc_c;
++	u8 wm;
++} vfe_pix_ds_outputs[] = {
++	{ 0xa400, 0xa600, 2 },	/* VID DSX */
++	{ 0xac00, 0xae00, 3 },	/* VID DS16 */
++	{ 0x8c00, 0x8e00, 6 },	/* DISP DS4 */
++	{ 0x9400, 0x9600, 7 },	/* DISP DS16 */
++};
++
++/* scratch buffer layout for the unused outputs */
++#define VFE_PIX_SCRATCH_FULL(o)			((o) * 0x400)
++#define VFE_PIX_SCRATCH_FULL_C			0x200
++#define VFE_PIX_SCRATCH_DS(i)			(0x2000 + (i) * 0x2000)
++#define VFE_PIX_SCRATCH_DS_SIZE			0x2000
++
++static inline void vfe_pp_write(struct vfe_device *vfe, u32 module, u32 reg, u32 val)
++{
++	writel_relaxed(val, vfe->base + module + reg);
++}
++
++static bool vfe_is_pix(struct vfe_device *vfe, u8 line_id)
++{
++	return line_id == VFE_LINE_PIX && !vfe_is_lite(vfe);
++}
++
++static void vfe_pix_crop(struct vfe_device *vfe, u32 crc, u32 w, u32 h, bool chroma)
++{
++	unsigned int ch;
++
++	/* 10 bit to 8 bit: drop two bits with rounding, clamp to 0..255 */
++	vfe_pp_write(vfe, crc, PP_CRC_LINE_CROP, h - 1);
++	vfe_pp_write(vfe, crc, PP_CRC_PIXEL_CROP, w - 1);
++	for (ch = 0; ch < 3; ch++) {
++		vfe_pp_write(vfe, crc, PP_CRC_CLAMP_MIN(ch), 0);
++		vfe_pp_write(vfe, crc, PP_CRC_CLAMP_MAX(ch), 0xff);
++		vfe_pp_write(vfe, crc, PP_CRC_ROUNDING(ch), PP_CRC_ROUND_OFF_BITS(2) |
++			     (chroma ? PP_CRC_ROUND_INTERLEAVED : 0));
++	}
++	vfe_pp_write(vfe, crc, PP_MODULE_CFG, chroma ? PP_CRC_CFG_C : PP_CRC_CFG_Y);
++}
++
++static void vfe_pix_wm(struct vfe_device *vfe, u8 wm, u32 w, u32 h, u32 stride,
++		       u32 packer, u32 frame_incr)
++{
++	writel_relaxed(0, vfe->base + VFE_BUS_WRITE_CLIENT_CFG(vfe, wm));
++	writel_relaxed((h << 16) | w, vfe->base + VFE_BUS_IMAGE_CFG0(vfe, wm));
++	writel_relaxed(0, vfe->base + VFE_BUS_IMAGE_CFG1(vfe, wm));
++	writel_relaxed(stride, vfe->base + VFE_BUS_IMAGE_CFG2(vfe, wm));
++	writel_relaxed(packer, vfe->base + VFE_BUS_PACKER_CFG(vfe, wm));
++	writel_relaxed(VFE_BUS_BW_LIMIT_DEFAULT, vfe->base + VFE_BUS_BW_LIMIT(vfe, wm));
++	writel_relaxed(frame_incr, vfe->base + VFE_BUS_FRAME_INCR(vfe, wm));
++	writel_relaxed(VFE_BUS_MMU_PREFETCH_CFG_EN, vfe->base + VFE_BUS_MMU_PREFETCH_CFG(vfe, wm));
++	writel_relaxed(~0u, vfe->base + VFE_BUS_MMU_PREFETCH_MAX_OFFSET(vfe, wm));
++	writel_relaxed(1, vfe->base + VFE_BUS_FRAMEDROP_PATTERN(vfe, wm));
++	writel_relaxed(0, vfe->base + VFE_BUS_FRAMEDROP_PERIOD(vfe, wm));
++	writel_relaxed(1, vfe->base + VFE_BUS_IRQ_SUBSAMPLE_PATTERN(vfe, wm));
++	writel_relaxed(0, vfe->base + VFE_BUS_IRQ_SUBSAMPLE_PERIOD(vfe, wm));
++	writel(VFE_BUS_WRITE_CLIENT_CFG_EN | (frame_incr ? VFE_BUS_WRITE_CLIENT_CFG_FRAME_BASED : 0),
++	       vfe->base + VFE_BUS_WRITE_CLIENT_CFG(vfe, wm));
++}
++
++/* BT.601 full range, rows Y, Cb, Cr, columns G, B, R (the transform's input order) */
++static const s16 vfe_pix_cst_601[3][3] = {
++	{  601,  117,  306 },
++	{ -339,  512, -173 },
++	{ -429,  -83,  512 },
++};
++
++static void vfe_pix_start(struct vfe_device *vfe, struct vfe_line *line)
++{
++	struct v4l2_pix_format_mplane *pix = &line->video_out.active_fmt.fmt.pix_mp;
++	const struct vfe_pix_output *out = &vfe_pix_outputs[VFE_PIX_OUT];
++	u32 in_w = line->fmt[MSM_VFE_PAD_SINK].width;
++	u32 in_h = line->fmt[MSM_VFE_PAD_SINK].height;
++	u32 w = pix->width, h = pix->height;
++	u32 stride = pix->plane_fmt[0].bytesperline;
++	unsigned int i, o;
++
++	vfe_pp_write(vfe, PP_WB_GAIN, PP_MODULE_CFG, 0);
++
++	vfe_pp_write(vfe, PP_DEMOSAIC, PP_DEMOSAIC_INTERP_COEFF_CFG_0, 128);
++	vfe_pp_write(vfe, PP_DEMOSAIC, PP_DEMOSAIC_INTERP_COEFF_CFG_1, 0);
++	vfe_pp_write(vfe, PP_DEMOSAIC, PP_DEMOSAIC_INTERP_CLASSIFIER_CFG_0, 128 << 20);
++	vfe_pp_write(vfe, PP_DEMOSAIC, PP_DEMOSAIC_INTERP_CLASSIFIER_CFG_1, 102);
++	vfe_pp_write(vfe, PP_DEMOSAIC, PP_MODULE_CFG, PP_MODULE_CFG_EN |
++		     PP_DEMOSAIC_DYN_G_CLAMP_EN | PP_DEMOSAIC_DYN_RB_CLAMP_EN);
++
++	for (i = 0; i < 3; i++) {
++		const s16 *m = vfe_pix_cst_601[i];
++		u32 ch = PP_COLOR_XFORM + PP_CST_CH(i);
++
++		vfe_pp_write(vfe, ch, PP_CST_COEFF_CFG_0, PP_CST_COEFF(m[1]) << 16 | PP_CST_COEFF(m[0]));
++		vfe_pp_write(vfe, ch, PP_CST_COEFF_CFG_1, PP_CST_COEFF(m[2]));
++		vfe_pp_write(vfe, ch, PP_CST_ADDOFFSET, i ? PP_CST_OFFSET_128 : 0);
++		vfe_pp_write(vfe, ch, PP_CST_SUBOFFSET, 0);
++		vfe_pp_write(vfe, ch, PP_CST_CLAMP0, 0);
++		vfe_pp_write(vfe, ch, PP_CST_CLAMP1, PP_CST_CLAMP_MAX);
++	}
++	vfe_pp_write(vfe, PP_COLOR_XFORM, PP_MODULE_CFG, PP_MODULE_CFG_EN);
++
++	/* the picture: chroma to 4:2:0, then crop to the output size and round to 8 bits */
++	vfe_pp_write(vfe, out->mn_c, PP_MN_CFG, PP_MN_CFG_H_EN | PP_MN_CFG_V_EN);
++	vfe_pp_write(vfe, out->mn_c, PP_MN_IMAGE_SIZE, ((in_w - 1) << 16) | (in_h - 1));
++	vfe_pp_write(vfe, out->mn_c, PP_MN_H_CFG, PP_MN_SCALE_DIV2);
++	vfe_pp_write(vfe, out->mn_c, PP_MN_H_PHASE_CFG, 0);
++	vfe_pp_write(vfe, out->mn_c, PP_MN_V_CFG, PP_MN_SCALE_DIV2);
++	vfe_pp_write(vfe, out->mn_c, PP_MN_V_PHASE_CFG, 0);
++	vfe_pp_write(vfe, out->mn_c, PP_MODULE_CFG, PP_MODULE_CFG_EN);
++	/* the chroma crop counts CbCr pairs */
++	vfe_pix_crop(vfe, out->crc_y, w, h, false);
++	vfe_pix_crop(vfe, out->crc_c, w / 2, h / 2, true);
++	vfe_pix_wm(vfe, out->wm_y, w, h, stride, VFE_BUS_PACKER_PLAIN_8_LSB_MSB_10, 0);
++	vfe_pix_wm(vfe, out->wm_c, w, h / 2, stride, VFE_BUS_PACKER_PLAIN_8_LSB_MSB_10, 0);
++
++	/* the unused outputs: 16x2 pixels into the scratch buffer */
++	for (o = 0; o < VFE_PIX_OUT_NUM; o++) {
++		if (o == VFE_PIX_OUT)
++			continue;
++		vfe_pix_crop(vfe, vfe_pix_outputs[o].crc_y, 16, 2, false);
++		vfe_pix_crop(vfe, vfe_pix_outputs[o].crc_c, 8, 1, true);
++		vfe_pix_wm(vfe, vfe_pix_outputs[o].wm_y, 16, 2, 16, VFE_BUS_PACKER_PLAIN_8_LSB_MSB_10, 0);
++		vfe_pix_wm(vfe, vfe_pix_outputs[o].wm_c, 16, 1, 16, VFE_BUS_PACKER_PLAIN_8_LSB_MSB_10, 0);
++	}
++	for (i = 0; i < ARRAY_SIZE(vfe_pix_ds_outputs); i++) {
++		vfe_pix_crop(vfe, vfe_pix_ds_outputs[i].crc_y, 16, 2, false);
++		vfe_pix_crop(vfe, vfe_pix_ds_outputs[i].crc_c, 8, 1, true);
++		vfe_pix_wm(vfe, vfe_pix_ds_outputs[i].wm, 0, 0, 1, VFE_BUS_PACKER_PLAIN_64,
++			   VFE_PIX_SCRATCH_DS_SIZE);
++	}
++
++	dev_dbg(vfe->camss->dev, "IFE%u pixel path %ux%u -> NV12 %ux%u stride %u\n",
++		vfe->id, in_w, in_h, w, h, stride);
++}
++
++static void vfe_pix_update(struct vfe_device *vfe, u32 addr, struct vfe_line *line)
++{
++	struct v4l2_pix_format_mplane *pix = &line->video_out.active_fmt.fmt.pix_mp;
++	const struct vfe_pix_output *out = &vfe_pix_outputs[VFE_PIX_OUT];
++	u32 scratch = vfe->pix_scratch_dma;
++	unsigned int i, o;
++
++	writel_relaxed(addr, vfe->base + VFE_BUS_IMAGE_ADDR(vfe, out->wm_y));
++	writel_relaxed(addr + pix->plane_fmt[0].bytesperline * pix->height,
++		       vfe->base + VFE_BUS_IMAGE_ADDR(vfe, out->wm_c));
++
++	for (o = 0; o < VFE_PIX_OUT_NUM; o++) {
++		if (o == VFE_PIX_OUT)
++			continue;
++		writel_relaxed(scratch + VFE_PIX_SCRATCH_FULL(o),
++			       vfe->base + VFE_BUS_IMAGE_ADDR(vfe, vfe_pix_outputs[o].wm_y));
++		writel_relaxed(scratch + VFE_PIX_SCRATCH_FULL(o) + VFE_PIX_SCRATCH_FULL_C,
++			       vfe->base + VFE_BUS_IMAGE_ADDR(vfe, vfe_pix_outputs[o].wm_c));
++	}
++	for (i = 0; i < ARRAY_SIZE(vfe_pix_ds_outputs); i++)
++		writel_relaxed(scratch + VFE_PIX_SCRATCH_DS(i),
++			       vfe->base + VFE_BUS_IMAGE_ADDR(vfe, vfe_pix_ds_outputs[i].wm));
++	wmb();
++}
++
++static void vfe_pix_stop(struct vfe_device *vfe)
++{
++	static const u32 modules[] = {
++		PP_DEMOSAIC, PP_COLOR_XFORM,
++		0x7a00, 0x7c00, 0x7e00, 0x8200, 0x8400, 0x8600, 0x9a00, 0x9c00, 0x9e00,
++		0x8c00, 0x8e00, 0x9400, 0x9600, 0xa400, 0xa600, 0xac00, 0xae00,
++	};
++	unsigned int i;
++
++	for (i = 0; i < 10; i++)
++		writel_relaxed(0, vfe->base + VFE_BUS_WRITE_CLIENT_CFG(vfe, i));
++	/* leave the pipeline as reset left it: every module disabled */
++	for (i = 0; i < ARRAY_SIZE(modules); i++)
++		vfe_pp_write(vfe, modules[i], PP_MODULE_CFG, 0);
++	wmb();
++}
++
++/*
++ * vfe_pix_prepare - check and allocate what the pixel path needs, before the
++ * output is enabled (process context)
++ */
++static int vfe_pix_prepare(struct vfe_device *vfe)
++{
++	if (vfe->base_size < VFE_PIX_REG_SIZE) {
++		dev_err(vfe->camss->dev,
++			"IFE%u: register window %pa too small for the pixel path (0x%x)\n",
++			vfe->id, &vfe->base_size, VFE_PIX_REG_SIZE);
++		return -EOPNOTSUPP;
++	}
++	if (!vfe->pix_scratch) {
++		vfe->pix_scratch = dmam_alloc_coherent(vfe->camss->dev, VFE_PIX_SCRATCH_SIZE,
++						       &vfe->pix_scratch_dma, GFP_KERNEL);
++		if (!vfe->pix_scratch)
++			return -ENOMEM;
++	}
++	return 0;
++}
++
+ static void vfe_global_reset(struct vfe_device *vfe)
+ {
+ 	/* VFE680 has no global reset, simply report a completion */
+@@ -149,6 +455,11 @@
+ {
+ 	u8 wm = RDI_WM(rdi);
+ 
++	if (vfe_is_pix(vfe, rdi)) {
++		vfe_pix_update(vfe, addr, line);
++		return;
++	}
++
+ 	writel(addr, vfe->base + VFE_BUS_IMAGE_ADDR(vfe, wm));
+ }
+ 
+@@ -160,6 +471,11 @@
+ 	u32 cfg;
+ 	u8 wm;
+ 
++	if (vfe_is_pix(vfe, rdi)) {
++		vfe_pix_start(vfe, line);
++		return;
++	}
++
+ 	cfg = VFE_BUS_IMAGE_CFG0_DATA(pix->height, stride);
+ 	wm = RDI_WM(rdi);
+ 
+@@ -197,6 +513,11 @@
+ {
+ 	u8 wm = RDI_WM(rdi);
+ 
++	if (vfe_is_pix(vfe, rdi)) {
++		vfe_pix_stop(vfe);
++		return;
++	}
++
+ 	writel(0, vfe->base + VFE_BUS_WRITE_CLIENT_CFG(vfe, wm));
+ 
+ 	if (camss_dbg_trace) {
+@@ -232,6 +553,20 @@
+ 	camss_reg_update(vfe->camss, vfe->id, port_id, true);
+ }
+ 
++static int vfe_enable_680(struct vfe_line *line)
++{
++	struct vfe_device *vfe = to_vfe(line);
++
++	if (vfe_is_pix(vfe, line->id)) {
++		int ret = vfe_pix_prepare(vfe);
++
++		if (ret)
++			return ret;
++	}
++
++	return vfe_enable_v2(line);
++}
++
+ const struct vfe_hw_ops vfe_ops_680 = {
+ 	.global_reset = vfe_global_reset,
+ 	.hw_version = vfe_hw_version,
+@@ -240,7 +575,7 @@
+ 	.pm_domain_on = vfe_pm_domain_on,
+ 	.subdev_init = vfe_subdev_init,
+ 	.vfe_disable = vfe_disable,
+-	.vfe_enable = vfe_enable_v2,
++	.vfe_enable = vfe_enable_680,
+ 	.vfe_halt = vfe_halt,
+ 	.vfe_wm_start = vfe_wm_start,
+ 	.vfe_wm_stop = vfe_wm_stop,
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -279,6 +279,28 @@
+ 	.formats = formats_rdi_845
+ };
+ 
++/*
++ * Titan 680 pixel path: raw Bayer in on the sink pad, NV12 out. The Bayer
++ * entries let the sink pad take the sensor's code, the video node offers NV12.
++ */
++static const struct camss_format_info formats_pix_680[] = {
++	{ MEDIA_BUS_FMT_SBGGR10_1X10, 10, V4L2_PIX_FMT_SBGGR10P, 1,
++	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
++	{ MEDIA_BUS_FMT_SGBRG10_1X10, 10, V4L2_PIX_FMT_SGBRG10P, 1,
++	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
++	{ MEDIA_BUS_FMT_SGRBG10_1X10, 10, V4L2_PIX_FMT_SGRBG10P, 1,
++	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
++	{ MEDIA_BUS_FMT_SRGGB10_1X10, 10, V4L2_PIX_FMT_SRGGB10P, 1,
++	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
++	{ MEDIA_BUS_FMT_YUYV8_1_5X8, 8, V4L2_PIX_FMT_NV12, 1,
++	  PER_PLANE_DATA(0, 1, 1, 2, 3, 8) },
++};
++
++const struct camss_formats vfe_formats_pix_680 = {
++	.nformats = ARRAY_SIZE(formats_pix_680),
++	.formats = formats_pix_680
++};
++
+ /* TODO: Replace with pix formats */
+ const struct camss_formats vfe_formats_pix_845 = {
+ 	.nformats = ARRAY_SIZE(formats_rdi_845),
+@@ -290,6 +312,20 @@
+ {
+ 	struct vfe_device *vfe = to_vfe(line);
+ 
++	/* Titan 680 pixel path: Bayer in, NV12 (as YUYV8_1_5X8) out */
++	if (vfe->camss->res->version == CAMSS_8450 && line->id == VFE_LINE_PIX &&
++	    !vfe_is_lite(vfe)) {
++		switch (sink_code) {
++		case MEDIA_BUS_FMT_SBGGR10_1X10:
++		case MEDIA_BUS_FMT_SGBRG10_1X10:
++		case MEDIA_BUS_FMT_SGRBG10_1X10:
++		case MEDIA_BUS_FMT_SRGGB10_1X10:
++			return index ? 0 : MEDIA_BUS_FMT_YUYV8_1_5X8;
++		default:
++			return 0;
++		}
++	}
++
+ 	switch (vfe->camss->res->version) {
+ 	case CAMSS_8x16:
+ 	case CAMSS_8x39:
+@@ -1014,7 +1050,8 @@
+ 				u32 tmp;
+ 				u8 bpp;
+ 
+-				if (j == VFE_LINE_PIX) {
++				if (j == VFE_LINE_PIX &&
++				    vfe->camss->res->version != CAMSS_8450) {
+ 					tmp = pixel_clock[j];
+ 				} else {
+ 					struct vfe_line *l = &vfe->line[j];
+@@ -1095,7 +1132,8 @@
+ 				u32 tmp;
+ 				u8 bpp;
+ 
+-				if (j == VFE_LINE_PIX) {
++				if (j == VFE_LINE_PIX &&
++				    vfe->camss->res->version != CAMSS_8450) {
+ 					tmp = pixel_clock[j];
+ 				} else {
+ 					struct vfe_line *l = &vfe->line[j];
+@@ -1857,6 +1895,7 @@
+ {
+ 	struct device *dev = camss->dev;
+ 	struct platform_device *pdev = to_platform_device(dev);
++	struct resource *r;
+ 	int i, j;
+ 	int ret;
+ 
+@@ -1896,11 +1935,13 @@
+ 
+ 	/* Memory */
+ 
+-	vfe->base = devm_platform_ioremap_resource_byname(pdev, res->reg[0]);
++	r = platform_get_resource_byname(pdev, IORESOURCE_MEM, res->reg[0]);
++	vfe->base = devm_ioremap_resource(dev, r);
+ 	if (IS_ERR(vfe->base)) {
+ 		dev_err(dev, "could not map memory\n");
+ 		return PTR_ERR(vfe->base);
+ 	}
++	vfe->base_size = resource_size(r);
+ 
+ 	if (vfe->res->has_vbif) {
+ 		vfe->vbif_base = devm_platform_ioremap_resource_byname(pdev,
+--- a/drivers/media/platform/qcom/camss/camss-vfe.h
++++ b/drivers/media/platform/qcom/camss/camss-vfe.h
+@@ -169,6 +169,10 @@
+ 	struct camss_video_ops video_ops;
+ 	struct device *genpd;
+ 	struct device_link *genpd_link;
++	resource_size_t base_size;
++	/* Titan 680 pixel path: target of the outputs nobody reads */
++	void *pix_scratch;
++	dma_addr_t pix_scratch_dma;
+ };
+ 
+ struct camss_subdev_resources;
+@@ -240,6 +244,7 @@
+ extern const struct camss_formats vfe_formats_pix_8x96;
+ extern const struct camss_formats vfe_formats_rdi_845;
+ extern const struct camss_formats vfe_formats_pix_845;
++extern const struct camss_formats vfe_formats_pix_680;
+ 
+ /*
+  * Titan 680: IFE bus completion group of the pixel path output (the DISP_FULL Y
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -2493,11 +2493,11 @@
+ 		.reg = { "vfe0" },
+ 		.interrupt = { "vfe0" },
+ 		.vfe = {
+-			.line_num = 3,
++			.line_num = 4,
+ 			.pd_name = "ife0",
+ 			.hw_ops = &vfe_ops_680,
+ 			.formats_rdi = &vfe_formats_rdi_845,
+-			.formats_pix = &vfe_formats_pix_845
++			.formats_pix = &vfe_formats_pix_680
+ 		},
+ 	},
+ 	/* IFE1 */
+@@ -2514,11 +2514,11 @@
+ 		.reg = { "vfe1" },
+ 		.interrupt = { "vfe1" },
+ 		.vfe = {
+-			.line_num = 3,
++			.line_num = 4,
+ 			.pd_name = "ife1",
+ 			.hw_ops = &vfe_ops_680,
+ 			.formats_rdi = &vfe_formats_rdi_845,
+-			.formats_pix = &vfe_formats_pix_845
++			.formats_pix = &vfe_formats_pix_680
+ 		},
+ 	},
+ 	/* IFE2 */
+@@ -2535,11 +2535,11 @@
+ 		.reg = { "vfe2" },
+ 		.interrupt = { "vfe2" },
+ 		.vfe = {
+-			.line_num = 3,
++			.line_num = 4,
+ 			.pd_name = "ife2",
+ 			.hw_ops = &vfe_ops_680,
+ 			.formats_rdi = &vfe_formats_rdi_845,
+-			.formats_pix = &vfe_formats_pix_845
++			.formats_pix = &vfe_formats_pix_680
+ 		},
+ 	},
+ 	/* IFE_LITE_0 */
+-- 
+2.47.0

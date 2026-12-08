@@ -1,0 +1,52 @@
+From: resets lane <ovaltine@localhost>
+Subject: [PATCH] clk: qcom: clk-alpha-pll: log what the bootloader left in a Lucid OLE PLL
+
+#178 (2026-11-15). Every boot that came up with DPU kickoff timeouts was an ABL hard_reset boot, and 0122
+keeps a display PLL as ABL left it when ABL left it running. The clock framework's debugfs rate cannot show
+that state: by the time userspace runs, msm has set disp_cc_mdss_mdp_clk_src (and with it disp_cc_pll0)
+to its own rate. This logs, once per PLL at dispcc probe and before anything writes it, whether the PLL was
+running and its L, alpha, CONFIG_CTL, CONFIG_CTL_U1 and USER_CTL_U next to the values this driver would
+write. Behaviour does not change (0122's skip stays as it is). Read only; the dispcc registers are
+accessible at probe (the driver writes them right after).
+
+Expected: two "disp_cc_pll0/1: Lucid OLE running|off at probe" lines on each boot (camcc and gpucc OLE
+PLLs log too). One usb_charger and one hard_reset boot side by side say whether 0122 needs to be
+conditional. Note: the desk read of 2026-11-15 points at the panel rather than the clock (a hard_reset
+boot on 11-09 came up clean; the broken boots followed resets that caught the display mid-transfer or
+already faulted), so this is to rule the PLL out.
+
+Applies after 0122. Staged, not compiled, not flashed.
+
+Signed-off-by: resets lane <ovaltine@localhost>
+---
+diff --git a/drivers/clk/qcom/clk-alpha-pll.c b/drivers/clk/qcom/clk-alpha-pll.c
+index a820c52..6761a6b 100644
+--- a/drivers/clk/qcom/clk-alpha-pll.c
++++ b/drivers/clk/qcom/clk-alpha-pll.c
+@@ -2377,7 +2377,25 @@ void clk_lucid_ole_pll_configure(struct clk_alpha_pll *pll, struct regmap *regma
+ 	 * If the bootloader left the PLL enabled it's likely that there are
+ 	 * RCGs that will lock up if we disable the PLL below.
+ 	 */
+-	if (trion_pll_is_enabled(pll, regmap)) {
++	const char *name = pll->clkr.hw.init ? pll->clkr.hw.init->name : "?";
++	u32 l = 0, a = 0, cfg = 0, cfg_u1 = 0, user_u = 0;
++	bool running = trion_pll_is_enabled(pll, regmap);
++
++	/*
++	 * What the bootloader handed over, before anything here touches it (#178): on the OnePlus 10T the
++	 * clock framework's debugfs rate is the kernel's own set_rate by the time userspace reads it, so this
++	 * line is the only record of whether ABL left the display PLLs running and with which settings.
++	 */
++	regmap_read(regmap, PLL_L_VAL(pll), &l);
++	regmap_read(regmap, PLL_ALPHA_VAL(pll), &a);
++	regmap_read(regmap, PLL_CONFIG_CTL(pll), &cfg);
++	regmap_read(regmap, PLL_CONFIG_CTL_U1(pll), &cfg_u1);
++	regmap_read(regmap, PLL_USER_CTL_U(pll), &user_u);
++	pr_info("%s: Lucid OLE %s at probe: L 0x%x alpha 0x%x config_ctl 0x%08x/u1 0x%08x user_ctl_u 0x%08x (ours L 0x%x config_ctl 0x%08x/u1 0x%08x)\n",
++		name, running ? "running" : "off", l & 0xffff, a, cfg, cfg_u1, user_u,
++		config->l, config->config_ctl_val, config->config_ctl_hi1_val);
++
++	if (running) {
+ 		pr_debug("Lucid OLE PLL is already enabled, skipping configuration\n");
+ 		return;
+ 	}

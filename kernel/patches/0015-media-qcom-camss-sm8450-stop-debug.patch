@@ -1,0 +1,376 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Subject: [PATCH DEBUG 1/2] media: qcom: camss: stop path trace markers and skip switches
+
+Debug only, not for upstream. Apply after 0011-media-qcom-camss-add-sm8450-support
+(patches/0012-... in port/kernel/patches). Adds module parameters of qcom_camss
+(see /sys/module/qcom_camss/parameters/) that trace and bisect the stream-off and
+pipeline power-off path. Every parameter defaults to the normal behaviour:
+
+  trace, step_phys, step_delay_ms
+  skip_vfe_wm_stop, skip_csiphy_lanes_off, skip_sensor_stop
+  skip_csid_poweroff, skip_csid_clk_off, skip_vfe_clk_off, skip_vfe_gdsc_off,
+  skip_csiphy_poweroff
+
+Skipping a power-off step leaks a clock or power reference. Reboot after each
+experiment that hangs, and after any skip run that does not.
+---
+diff --git a/drivers/media/platform/qcom/camss/camss-csid.c b/drivers/media/platform/qcom/camss/camss-csid.c
+index 48459b4..e40cec1 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid.c
++++ b/drivers/media/platform/qcom/camss/camss-csid.c
+@@ -737,12 +737,25 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
+ 
+ 		csid->res->hw_ops->hw_version(csid);
+ 	} else {
++		if (camss_skip_csid_poweroff) {
++			camss_dbg_step(0x4000, "SKIP csid%d set_power(0)", csid->id);
++			return 0;
++		}
++		camss_dbg_step(0x4001, "csid%d power off: before disable_irq", csid->id);
+ 		disable_irq(csid->irq);
+-		camss_disable_clocks(csid->nclocks, csid->clock);
++		if (camss_skip_csid_clk_off) {
++			camss_dbg_step(0x4002, "SKIP csid%d clock disable", csid->id);
++		} else {
++			camss_dbg_step(0x4003, "csid%d before clock disable", csid->id);
++			camss_disable_clocks(csid->nclocks, csid->clock);
++			camss_dbg_step(0x4004, "csid%d clocks off", csid->id);
++		}
+ 		regulator_bulk_disable(csid->num_supplies,
+ 				       csid->supplies);
+ 		pm_runtime_put_sync(dev);
++		camss_dbg_step(0x4005, "csid%d before parent (vfe) put", csid->id);
+ 		csid->res->parent_dev_ops->put(camss, csid->id);
++		camss_dbg_step(0x4006, "csid%d power off done", csid->id);
+ 	}
+ 
+ 	return ret;
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+index 03db847..a2144de 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+@@ -1202,6 +1202,14 @@ static void csiphy_lanes_disable(struct csiphy_device *csiphy,
+ 
+ 	writel_relaxed(0, csiphy->base +
+ 			  CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 6));
++
++	if (camss_dbg_trace) {
++		/* non-relaxed read back of the last write, see if the block answers */
++		u32 v = readl(csiphy->base +
++			      CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 6));
++
++		camss_dbg_step(0x5110, "csiphy%d CTRL6 read back 0x%x", csiphy->id, v);
++	}
+ }
+ 
+ static int csiphy_init(struct csiphy_device *csiphy)
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy.c b/drivers/media/platform/qcom/camss/camss-csiphy.c
+index 539ac48..bce2d5f 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy.c
+@@ -241,13 +241,22 @@ static int csiphy_set_power(struct v4l2_subdev *sd, int on)
+ 
+ 		csiphy->res->hw_ops->hw_version_read(csiphy, dev);
+ 	} else {
++		if (camss_skip_csiphy_poweroff) {
++			camss_dbg_step(0x5000, "SKIP csiphy%d set_power(0)", csiphy->id);
++			return 0;
++		}
++		camss_dbg_step(0x5001, "csiphy%d power off: before disable_irq", csiphy->id);
+ 		disable_irq(csiphy->irq);
+ 
++		camss_dbg_step(0x5002, "csiphy%d before clock disable", csiphy->id);
+ 		camss_disable_clocks(csiphy->nclocks, csiphy->clock);
++		camss_dbg_step(0x5003, "csiphy%d clocks off", csiphy->id);
+ 
+ 		regulator_bulk_disable(csiphy->num_supplies, csiphy->supplies);
++		camss_dbg_step(0x5004, "csiphy%d supplies off", csiphy->id);
+ 
+ 		pm_runtime_put_sync(dev);
++		camss_dbg_step(0x5005, "csiphy%d power off done", csiphy->id);
+ 	}
+ 
+ 	return 0;
+@@ -308,7 +317,13 @@ static int csiphy_stream_on(struct csiphy_device *csiphy)
+  */
+ static void csiphy_stream_off(struct csiphy_device *csiphy)
+ {
++	if (camss_skip_csiphy_lanes_off) {
++		camss_dbg_step(0x5100, "SKIP csiphy%d lanes_disable", csiphy->id);
++		return;
++	}
++	camss_dbg_step(0x5101, "csiphy%d before lanes_disable", csiphy->id);
+ 	csiphy->res->hw_ops->lanes_disable(csiphy, &csiphy->cfg);
++	camss_dbg_step(0x5102, "csiphy%d after lanes_disable", csiphy->id);
+ }
+ 
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe-680.c b/drivers/media/platform/qcom/camss/camss-vfe-680.c
+index 99036e7..5fe026f 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe-680.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-680.c
+@@ -198,6 +198,13 @@ static void vfe_wm_stop(struct vfe_device *vfe, u8 rdi)
+ 	u8 wm = RDI_WM(rdi);
+ 
+ 	writel(0, vfe->base + VFE_BUS_WRITE_CLIENT_CFG(vfe, wm));
++
++	if (camss_dbg_trace) {
++		/* non-relaxed read back, makes a dead bus show up right here */
++		u32 v = readl(vfe->base + VFE_BUS_WRITE_CLIENT_CFG(vfe, wm));
++
++		camss_dbg_step(0x2010, "vfe%d wm%u cfg read back 0x%x", vfe->id, wm, v);
++	}
+ }
+ 
+ static const struct camss_video_ops vfe_video_ops_680 = {
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index b86f9ad..16ee2ff 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -817,8 +817,16 @@ static int vfe_disable_output(struct vfe_line *line)
+ 	unsigned int i;
+ 
+ 	spin_lock_irqsave(&vfe->output_lock, flags);
+-	for (i = 0; i < output->wm_num; i++)
++	for (i = 0; i < output->wm_num; i++) {
++		if (camss_skip_vfe_wm_stop) {
++			camss_dbg_step(0x2000, "SKIP vfe%d wm_stop", vfe->id);
++			continue;
++		}
++		camss_dbg_step(0x2001, "vfe%d before wm_stop (wm_idx %u)", vfe->id,
++			       output->wm_idx[i]);
+ 		vfe->res->hw_ops->vfe_wm_stop(vfe, output->wm_idx[i]);
++		camss_dbg_step(0x2002, "vfe%d after wm_stop", vfe->id);
++	}
+ 	output->gen2.active_num = 0;
+ 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+ 
+@@ -1153,13 +1161,27 @@ void vfe_put(struct vfe_device *vfe)
+ 		dev_err(vfe->camss->dev, "vfe power off on power_count == 0\n");
+ 		goto exit;
+ 	} else if (vfe->power_count == 1) {
++		camss_dbg_step(0x3000, "vfe%d put: last user", vfe->id);
+ 		if (vfe->was_streaming) {
+ 			vfe->was_streaming = 0;
+ 			vfe->res->hw_ops->vfe_halt(vfe);
+ 		}
+-		camss_disable_clocks(vfe->nclocks, vfe->clock);
++		if (camss_skip_vfe_clk_off) {
++			camss_dbg_step(0x3001, "SKIP vfe%d clock disable", vfe->id);
++		} else {
++			camss_dbg_step(0x3002, "vfe%d before clock disable", vfe->id);
++			camss_disable_clocks(vfe->nclocks, vfe->clock);
++			camss_dbg_step(0x3003, "vfe%d clocks off", vfe->id);
++		}
+ 		pm_runtime_put_sync(vfe->camss->dev);
+-		vfe->res->hw_ops->pm_domain_off(vfe);
++		camss_dbg_step(0x3004, "vfe%d rpm put done", vfe->id);
++		if (camss_skip_vfe_gdsc_off) {
++			camss_dbg_step(0x3005, "SKIP vfe%d gdsc off", vfe->id);
++		} else {
++			camss_dbg_step(0x3006, "vfe%d before gdsc off", vfe->id);
++			vfe->res->hw_ops->pm_domain_off(vfe);
++			camss_dbg_step(0x3007, "vfe%d gdsc off done", vfe->id);
++		}
+ 	}
+ 
+ 	vfe->power_count--;
+diff --git a/drivers/media/platform/qcom/camss/camss-video.c b/drivers/media/platform/qcom/camss/camss-video.c
+index 0852eb6..df7993f 100644
+--- a/drivers/media/platform/qcom/camss/camss-video.c
++++ b/drivers/media/platform/qcom/camss/camss-video.c
+@@ -306,6 +306,7 @@ static void video_stop_streaming(struct vb2_queue *q)
+ 	struct v4l2_subdev *subdev;
+ 	int ret;
+ 
++	camss_dbg_step(0x1000, "video_stop_streaming enter");
+ 	entity = &vdev->entity;
+ 	while (1) {
+ 		pad = &entity->pads[0];
+@@ -319,7 +320,14 @@ static void video_stop_streaming(struct vb2_queue *q)
+ 		entity = pad->entity;
+ 		subdev = media_entity_to_v4l2_subdev(entity);
+ 
++		if (camss_skip_sensor_stop && strncmp(subdev->name, "msm_", 4)) {
++			camss_dbg_step(0x1101, "SKIP s_stream(0) on %s", subdev->name);
++			continue;
++		}
++
++		camss_dbg_step(0x1100, "before s_stream(0) on %s", subdev->name);
+ 		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
++		camss_dbg_step(0x1102, "after s_stream(0) on %s ret %d", subdev->name, ret);
+ 
+ 		if (ret) {
+ 			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
+@@ -327,9 +335,12 @@ static void video_stop_streaming(struct vb2_queue *q)
+ 		}
+ 	}
+ 
++	camss_dbg_step(0x1200, "before media pipeline stop");
+ 	video_device_pipeline_stop(vdev);
+ 
++	camss_dbg_step(0x1201, "before flush_buffers");
+ 	video->ops->flush_buffers(video, VB2_BUF_STATE_ERROR);
++	camss_dbg_step(0x1202, "video_stop_streaming done");
+ }
+ 
+ static void video_unprepare_streaming(struct vb2_queue *q)
+@@ -337,7 +348,9 @@ static void video_unprepare_streaming(struct vb2_queue *q)
+ 	struct camss_video *video = vb2_get_drv_priv(q);
+ 	struct video_device *vdev = &video->vdev;
+ 
++	camss_dbg_step(0x1300, "unprepare: before v4l2_pipeline_pm_put");
+ 	v4l2_pipeline_pm_put(&vdev->entity);
++	camss_dbg_step(0x1301, "unprepare: pipeline_pm_put done");
+ }
+ 
+ static const struct vb2_ops msm_video_vb2_q_ops = {
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index fb23af9..5d2b414 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -26,6 +26,9 @@
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-mc.h>
+ #include <media/v4l2-fwnode.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/moduleparam.h>
+ 
+ #include "camss.h"
+ 
+@@ -5697,6 +5700,106 @@ static void camss_genpd_cleanup(struct camss *camss)
+  *
+  * Return 0 on success or a negative error code on failure
+  */
++/*
++ * Stop path debug aids. camss_dbg_step() prints with pr_emerg() (so it reaches
++ * the ramoops/pstore console without waiting for a worker) and, when step_phys
++ * is set, also stores 0xca55<step> in that physical word (for example a free
++ * IMEM slot) before it returns, so the last marker reached can be read back
++ * after the watchdog reset. step_delay_ms (max 500) busy-waits after each
++ * marker to give slow consoles time to drain.
++ */
++bool camss_dbg_trace;
++unsigned long camss_dbg_step_phys;
++unsigned int camss_dbg_step_delay_ms;
++bool camss_skip_vfe_wm_stop;
++bool camss_skip_csiphy_lanes_off;
++bool camss_skip_sensor_stop;
++bool camss_skip_csid_poweroff;
++bool camss_skip_csid_clk_off;
++bool camss_skip_vfe_clk_off;
++bool camss_skip_vfe_gdsc_off;
++bool camss_skip_csiphy_poweroff;
++
++static void __iomem *camss_dbg_step_map;
++
++static int camss_dbg_step_phys_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned long phys;
++	void __iomem *map = NULL;
++	int ret;
++
++	ret = kstrtoul(val, 0, &phys);
++	if (ret)
++		return ret;
++
++	if (phys) {
++		if (phys & 3)
++			return -EINVAL;
++		map = ioremap(phys, 4);
++		if (!map)
++			return -ENOMEM;
++	}
++
++	if (camss_dbg_step_map)
++		iounmap(camss_dbg_step_map);
++	camss_dbg_step_map = map;
++	camss_dbg_step_phys = phys;
++
++	return 0;
++}
++
++static const struct kernel_param_ops camss_dbg_step_phys_ops = {
++	.set = camss_dbg_step_phys_set,
++	.get = param_get_ulong,
++};
++
++module_param_cb(step_phys, &camss_dbg_step_phys_ops, &camss_dbg_step_phys, 0644);
++MODULE_PARM_DESC(step_phys, "Physical address (4 byte aligned) that receives 0xca55<step> per trace marker, 0 = off");
++module_param_named(trace, camss_dbg_trace, bool, 0644);
++MODULE_PARM_DESC(trace, "Print pr_emerg step markers in the stop and power-off paths");
++module_param_named(step_delay_ms, camss_dbg_step_delay_ms, uint, 0644);
++MODULE_PARM_DESC(step_delay_ms, "Busy-wait after each marker, ms, capped at 500");
++module_param_named(skip_vfe_wm_stop, camss_skip_vfe_wm_stop, bool, 0644);
++MODULE_PARM_DESC(skip_vfe_wm_stop, "Do not write 0 to the VFE write master client cfg at stream off");
++module_param_named(skip_csiphy_lanes_off, camss_skip_csiphy_lanes_off, bool, 0644);
++MODULE_PARM_DESC(skip_csiphy_lanes_off, "Do not run csiphy lanes_disable (COMMON_CTRL5/6 writes) at stream off");
++module_param_named(skip_sensor_stop, camss_skip_sensor_stop, bool, 0644);
++MODULE_PARM_DESC(skip_sensor_stop, "Do not call s_stream(0) on the sensor (leaves it streaming)");
++module_param_named(skip_csid_poweroff, camss_skip_csid_poweroff, bool, 0644);
++MODULE_PARM_DESC(skip_csid_poweroff, "Skip all of csid_set_power(0), including the VFE put it triggers (leaks power)");
++module_param_named(skip_csid_clk_off, camss_skip_csid_clk_off, bool, 0644);
++MODULE_PARM_DESC(skip_csid_clk_off, "Skip only the CSID clock disable in csid_set_power(0) (leaks clock refs)");
++module_param_named(skip_vfe_clk_off, camss_skip_vfe_clk_off, bool, 0644);
++MODULE_PARM_DESC(skip_vfe_clk_off, "Skip the VFE clock disable in vfe_put (leaks clock refs)");
++module_param_named(skip_vfe_gdsc_off, camss_skip_vfe_gdsc_off, bool, 0644);
++MODULE_PARM_DESC(skip_vfe_gdsc_off, "Skip releasing the IFE GDSC device link in vfe_put (leaks the link)");
++module_param_named(skip_csiphy_poweroff, camss_skip_csiphy_poweroff, bool, 0644);
++MODULE_PARM_DESC(skip_csiphy_poweroff, "Skip all of csiphy_set_power(0) (leaks power)");
++
++void camss_dbg_step(unsigned int step, const char *fmt, ...)
++{
++	struct va_format vaf;
++	va_list args;
++
++	if (!camss_dbg_trace)
++		return;
++
++	if (camss_dbg_step_map) {
++		writel(0xca550000 | (step & 0xffff), camss_dbg_step_map);
++		/* force the store out before anything risky follows */
++		(void)readl(camss_dbg_step_map);
++	}
++
++	va_start(args, fmt);
++	vaf.fmt = fmt;
++	vaf.va = &args;
++	pr_emerg("camss-stop[%04x]: %pV\n", step, &vaf);
++	va_end(args);
++
++	if (camss_dbg_step_delay_ms)
++		mdelay(min(camss_dbg_step_delay_ms, 500u));
++}
++
+ static int camss_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+diff --git a/drivers/media/platform/qcom/camss/camss.h b/drivers/media/platform/qcom/camss/camss.h
+index aeb98f5..5743a02 100644
+--- a/drivers/media/platform/qcom/camss/camss.h
++++ b/drivers/media/platform/qcom/camss/camss.h
+@@ -181,4 +181,23 @@ void camss_buf_done(struct camss *camss, int hw_id, int port_id);
+ void camss_reg_update(struct camss *camss, int hw_id,
+ 		      int port_id, bool is_clear);
+ 
++/*
++ * Stop path debug aids (module qcom_camss, /sys/module/qcom_camss/parameters/).
++ * Every knob defaults to the normal behaviour.
++ */
++extern bool camss_dbg_trace;
++extern unsigned long camss_dbg_step_phys;
++extern unsigned int camss_dbg_step_delay_ms;
++extern bool camss_skip_vfe_wm_stop;
++extern bool camss_skip_csiphy_lanes_off;
++extern bool camss_skip_sensor_stop;
++extern bool camss_skip_csid_poweroff;
++extern bool camss_skip_csid_clk_off;
++extern bool camss_skip_vfe_clk_off;
++extern bool camss_skip_vfe_gdsc_off;
++extern bool camss_skip_csiphy_poweroff;
++
++__printf(2, 3)
++void camss_dbg_step(unsigned int step, const char *fmt, ...);
++
+ #endif /* QC_MSM_CAMSS_H */

@@ -1,0 +1,15 @@
+[Unit]
+Description=Phone lock screen fallback (plain session lock when phone-locker cannot start)
+# Docs: ~/phone/docs/SECURITY.md
+# issue #935. Root-owned and outside ~/phone, so an edit there cannot break it. phone-server starts it when a lock
+# has no locker holding the session lock after 6 s; bin/session-start after 8 s. It exits by itself once phone-locker
+# holds the lock again or the server says unlocked.
+StartLimitIntervalSec=0
+
+[Service]
+Environment=LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so
+ExecStart=/usr/bin/python3 -I /usr/local/lib/phone-lock/locker-fallback.py
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+MemoryMax=300M

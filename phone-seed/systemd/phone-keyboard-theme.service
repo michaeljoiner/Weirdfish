@@ -1,0 +1,9 @@
+[Unit]
+Description=Style the on-screen keyboard like the phone theme
+# settings.json is written several times a second when Settings switches are flipped quickly; with the default
+# start limit (5 in 10 s) the service failed and took phone-keyboard-theme.path down with it (#1348).
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/phone/bin/keyboard-theme

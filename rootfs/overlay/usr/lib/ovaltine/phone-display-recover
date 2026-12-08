@@ -1,0 +1,73 @@
+#!/bin/sh
+# phone-display-recover: power cycle a wedged display at runtime (board #194, issue #53f511fb).
+# Drafted 2026-11-15, UNTESTED on a phone, not deployed. Started by phone-flightd's display watchdog (root) when DPU
+# frame done / kickoff timeouts keep coming with the screen on; it can also be run by hand as root.
+#
+# 11-14 23:15 (boot c7ccb046): the DPU wedged (ctl 1 reset failure, frame done and kickoff timeouts, wait_for_idle
+# -110) and stayed wedged for 19 minutes, because nothing turned the screen off. A screen off runtime-suspends the
+# MDSS and the DPU (mdss_gdsc and mmcx go off) and drops the panel's rails, and the screen on brings all of it back
+# from reset: the same full DPU and panel power cycle Android's display HAL does after an ESD or TE timeout.
+#
+#   1. root: ask the panel for a full power cycle (sysfs "recover", kernel patch 0187): no doze retain, no off
+#      commands to a wedged link, rails down for at least power_off_ms. A kernel without 0187 has no such file;
+#      the cycle below still powers everything down, only without those three.
+#   2. root: hold sleep (systemd-inhibit), or phone-idled suspends the phone 5 s into the screen off.
+#   3. the phone user, under power-key's lock: end the always-on view if it is up, lock (the screen goes off, so
+#      the phone locks as it would on a power key press), `hypr dpms off`, wait for the connector to read Off and
+#      the MDSS to runtime-suspend, then `hypr dpms on` and the lock screen; back into the always-on view if it
+#      was up before.
+# Exit: 0 cycled, 1 not cycled (screen off already, or no Hyprland), 2 the MDSS never suspended (cycled anyway).
+set -u
+LOG="logger -t phone-display-recover"
+if [ "${1:-}" != --user ]; then
+  [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+  exec 8>/run/phone-display-recover.lock
+  flock -n 8 || { $LOG "another recovery is running"; exit 1; }
+  for f in /sys/bus/mipi-dsi/devices/*/recover; do
+    [ -w "$f" ] && echo 1 > "$f" && $LOG "panel: full power cycle requested ($f)"
+  done
+  u=$(stat -c %U /home/phoneuser 2>/dev/null || echo phoneuser)
+  uid=$(id -u "$u")
+  systemd-inhibit --what=sleep --who=phone-display-recover --why="display power cycle" --mode=block \
+    runuser -u "$u" -- env XDG_RUNTIME_DIR=/run/user/$uid HOME=/home/$u "$0" --user 8>&-
+  rc=$?
+  for f in /sys/bus/mipi-dsi/devices/*/recover; do
+    [ -r "$f" ] && $LOG "panel recover: $(cat "$f")"
+    # a cycle that never reached the panel's unprepare leaves the request pending: cancel it, so a later
+    # ordinary screen off is not turned into a recovery
+    grep -q pending "$f" 2>/dev/null && echo 0 > "$f"
+  done
+  exit $rc
+fi
+
+# --- the phone user's part ---
+run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+B=$HOME/phone/bin
+ptok=@$run/phone-api-header; [ -r "${ptok#@}" ] || ptok="X-Phone-Token:"
+HYPRLAND_INSTANCE_SIGNATURE=$(ls -t "$run/hypr" 2>/dev/null | head -1)
+[ -n "$HYPRLAND_INSTANCE_SIGNATURE" ] || { $LOG "no Hyprland session"; exit 1; }
+export HYPRLAND_INSTANCE_SIGNATURE PHONE_POWER_KEY=1   # bin/hypr: no redirect of `dpms on` to power-key wake
+exec 9>"$run/phone-power-lock"                         # one press at a time, as bin/power-key
+flock -w 2 9 || true
+dpms() { cat /sys/class/drm/card*-DSI-*/dpms 2>/dev/null | head -1; }
+mdss() { cat /sys/bus/platform/devices/ae00000.*/power/runtime_status 2>/dev/null | head -1; }
+[ "$(dpms)" = On ] || { $LOG "screen is off already: the next screen on is the cycle"; exit 1; }
+was=on; [ -e "$run/phone-aod" ] && was=aod
+t0=$(date +%s%N)
+ms() { echo $(( ($(date +%s%N) - t0) / 1000000 )); }
+[ $was = aod ] && "$B/aod" off 9>&-
+curl -H "$ptok" -s -m 2 -X POST http://127.0.0.1:7777/api/lock >/dev/null
+"$B/hypr" dpms off >/dev/null
+# A wedged CRTC can spend up to 10 s in drm_atomic_helper_wait_for_flip_done before dpms off completes.
+i=0; while [ $i -lt 120 ] && [ "$(dpms)" != Off ]; do sleep 0.1; i=$((i + 1)); done
+off=$(ms)
+i=0; while [ $i -lt 120 ] && [ "$(mdss)" != suspended ]; do sleep 0.1; i=$((i + 1)); done
+sus=$(mdss)
+sleep 0.2                    # hold the GDSC off a moment past the suspend
+rc=0; [ "$sus" = suspended ] || rc=2
+curl -H "$ptok" -s -m 2 -X POST http://127.0.0.1:7777/api/navigate -H 'content-type: application/json' -d '{"view":"lock"}' >/dev/null 9>&- &
+"$B/hypr" dpms on >/dev/null
+echo on > "$run/phone-screen" 2>/dev/null
+[ $was = aod ] && "$B/aod" on 9>&-
+$LOG "cycled: was $was, connector off after ${off} ms, mdss $sus, back on after $(ms) ms (rc $rc)"
+exit $rc

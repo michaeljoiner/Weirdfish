@@ -1,0 +1,19 @@
+diff --git a/src/libcamera/sensor/camera_sensor_legacy.cpp b/src/libcamera/sensor/camera_sensor_legacy.cpp
+index 6a68382..44f90dd 100644
+--- a/src/libcamera/sensor/camera_sensor_legacy.cpp
++++ b/src/libcamera/sensor/camera_sensor_legacy.cpp
+@@ -657,6 +657,14 @@ int CameraSensorLegacy::discoverAncillaryDevices()
+ 	for (MediaEntity *ancillary : entity_->ancillaryEntities()) {
+ 		switch (ancillary->function()) {
+ 		case MEDIA_ENT_F_LENS:
++			/*
++			 * The simple pipeline never moves the lens, and opening
++			 * its subdev powers the voice coil for the life of the
++			 * process. LIBCAMERA_SKIP_LENS=1 leaves it alone (the
++			 * Camera app of the OnePlus 10T port does its own autofocus).
++			 */
++			if (utils::secure_getenv("LIBCAMERA_SKIP_LENS"))
++				break;
+ 			focusLens_ = std::make_unique<CameraLens>(ancillary);
+ 			ret = focusLens_->init();
+ 			if (ret) {

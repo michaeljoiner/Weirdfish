@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sat, 17 Oct 2026 15:10:00 -0700
+Subject: [PATCH] media: i2c: ak7375: add the AK7377
+
+The OnePlus 10T main camera (IMX766 module) has an AK7377 voice coil
+driver at 0x0c on CCI0. Add it with the AK7375 register layout: 12-bit
+position at 0x00/0x01 (shifted left by 4), control at 0x02, 0x40 for
+standby. The register map comes from the stock actuator settings and is
+not confirmed against a datasheet.
+---
+diff --git a/drivers/media/i2c/ak7375.c b/drivers/media/i2c/ak7375.c
+--- a/drivers/media/i2c/ak7375.c
++++ b/drivers/media/i2c/ak7375.c
+@@ -65,6 +65,26 @@
+ 	.power_delay_us	= 10000,
+ };
+ 
++/*
++ * AK7377 (OnePlus 10T main camera, Qtech IMX766 module): same register map as
++ * the AK7375 as far as the stock actuator settings show (position MSB/LSB at
++ * 0x00/0x01, control at 0x02, 0x40 standby). UNVERIFIED on hardware: check
++ * that focus_absolute moves the lens (sharpness changes) before relying on it.
++ */
++static const struct ak73xx_chipdef ak7377_cdef = {
++	.reg_position	= 0x0,
++	.reg_cont	= 0x2,
++	.shift_pos	= 4,	/* 12 bits position values, need to << 4 */
++	.mode_active	= 0x0,
++	.mode_standby	= 0x40,
++	.has_standby	= true,
++	.focus_pos_max	= 4095,
++	.focus_steps	= 1,
++	.ctrl_steps	= 64,
++	.ctrl_delay_us	= 1000,
++	.power_delay_us	= 10000,
++};
++
+ static const char * const ak7375_supply_names[] = {
+ 	"vdd",
+ 	"vio",
+@@ -331,6 +351,7 @@
+ static const struct of_device_id ak7375_of_table[] = {
+ 	{ .compatible = "asahi-kasei,ak7345", .data = &ak7345_cdef, },
+ 	{ .compatible = "asahi-kasei,ak7375", .data = &ak7375_cdef, },
++	{ .compatible = "asahi-kasei,ak7377", .data = &ak7377_cdef, },
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, ak7375_of_table);

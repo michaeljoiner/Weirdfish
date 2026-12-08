@@ -1,0 +1,25 @@
+[Unit]
+StartLimitIntervalSec=0
+Description=Phone shell server (home screen, agents) on 127.0.0.1:7777
+PartOf=graphical-session.target
+# The port is phone-server.socket's (held across restarts, docs/SECURITY.md R1); server.mjs listens on fd 3.
+Requires=phone-server.socket
+After=phone-server.socket
+
+[Service]
+Environment=PHONE_CAMERA_PREVIEW_ISP=ife
+Environment=PHONE_CAMERA_VIDEO_ISP=ife
+Environment=PHONE_CAMERA_VIEW=1
+Environment=PHONE_CAMERA_ZSL=hw
+ExecStart=/usr/bin/node --import %h/phone/shell/mods-loader.mjs %h/phone/shell/server.mjs
+Restart=always
+RestartSec=2
+# Never give up after a crash loop (no start limit: the default 5 starts in 10 s would leave it dead until
+# reboot, #80), but back off to 30 s between tries while it keeps failing.
+RestartSteps=5
+RestartMaxDelaySec=30
+# Core: its pages stay out of swap while apps are reclaimed (OOM score -900 is inherited, see docs/MEMORY.md).
+MemoryLow=96M
+
+[Install]
+WantedBy=graphical-session.target

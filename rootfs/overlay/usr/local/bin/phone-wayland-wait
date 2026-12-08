@@ -1,0 +1,88 @@
+#!/usr/bin/python3 -I
+"""phone-wayland-wait [SECONDS]: wait until the session's compositor is up and answering.
+
+ExecStartPre of the user units that need the display: phone-shell, phone-osk and
+xdg-desktop-portal-gtk (drop-in 10-wayland.conf). Each round it reads WAYLAND_DISPLAY and
+HYPRLAND_INSTANCE_SIGNATURE from the user manager (systemctl --user show-environment), where
+hyprland.start imports them, and is happy when the Wayland socket accepts a connection and the
+Hyprland instance named there is alive (the pid in hypr/<signature>/hyprland.lock).
+
+Why not just "WAYLAND_DISPLAY is set": the user manager outlives the compositor. After a Hyprland
+crash, a greetd restart or a logout it still holds the old values, so a unit restarted in that
+window found WAYLAND_DISPLAY set, started, and crashed with no display (phone-shell, phone-osk and
+the GTK portal, 2026-10-21 16:16, 17:53, 18:16). systemd gives ExecStart the manager environment as
+it is when ExecStart runs, so values imported while this waits reach the program.
+
+Exit 0 when ready, 1 (with a message) after SECONDS, default 60.
+"""
+import os
+import socket
+import subprocess
+import sys
+import time
+
+
+def manager_env():
+    try:
+        # our own runtime dir, also when started from su or sudo with someone else's in the environment
+        env = dict(os.environ, XDG_RUNTIME_DIR="/run/user/%d" % os.getuid())
+        out = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True,
+                             text=True, timeout=5, env=env).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    env = {}
+    for line in out.splitlines():
+        k, sep, v = line.partition("=")
+        if sep:
+            env[k] = v
+    return env
+
+
+def wayland_ok(runtime, name):
+    path = name if name.startswith("/") else os.path.join(runtime, name)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1)
+    try:
+        s.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def hyprland_ok(runtime, sig):
+    try:
+        with open(os.path.join(runtime, "hypr", sig, "hyprland.lock")) as f:
+            pid = int(f.readline().strip())
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def main():
+    limit = float(sys.argv[1]) if len(sys.argv) > 1 else 60.0
+    end = time.monotonic() + limit
+    why = ""
+    while True:
+        env = manager_env()
+        runtime = env.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+        name = env.get("WAYLAND_DISPLAY", "")
+        sig = env.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+        if not name:
+            why = "WAYLAND_DISPLAY is not in the user manager environment yet"
+        elif not wayland_ok(runtime, name):
+            why = "the Wayland socket %s does not answer" % name
+        elif sig and not hyprland_ok(runtime, sig):
+            why = "Hyprland instance %s is gone" % sig
+        else:
+            return 0
+        if time.monotonic() >= end:
+            print("phone-wayland-wait: no display after %g s: %s" % (limit, why), file=sys.stderr)
+            return 1
+        time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

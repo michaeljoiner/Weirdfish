@@ -1,0 +1,40 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# check-modules ROOT [KREL]: the kernel modules a root image needs to boot (board task #44, from #27 and #7's item 8).
+# 8.2's first upload had an empty /usr/lib/modules: no dm-mod, so the first-boot firmware copy could not map vendor
+# and odm, the GPU had no firmware and the phone sat on the splash. This checks a mounted or unpacked root tree:
+#   - exactly one kernel release under ROOT/usr/lib/modules (and it is KREL when given: out/modules.release)
+#   - .ko files and a non-empty modules.dep (depmod ran)
+#   - each module in $REQUIRED_MODULES (default: dm-mod, the firmware copy's device mapper) is in modules.dep or
+#     modules.builtin
+# Prints one line per check; exit 0 when all pass, 1 when one fails, 2 for usage. POSIX sh: rootfs/release.sh runs it
+# in the build container on the image it just wrote.
+REQUIRED_MODULES=${REQUIRED_MODULES:-dm-mod}
+[ $# -ge 1 ] && [ $# -le 2 ] && [ -d "$1" ] || { echo "usage: check-modules ROOT [KREL]" >&2; exit 2; }
+ROOT=$1 KREL=${2:-}
+M=$ROOT/usr/lib/modules
+bad=0
+fail() { echo "BLOCK  modules: $*"; bad=1; }
+kvers=$(find "$M" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sed 's|.*/||' | sort)
+n=$(printf '%s' "$kvers" | grep -c .)
+if [ "$n" != 1 ]; then
+  fail "/usr/lib/modules holds $n kernel releases (expected 1): $(echo $kvers)"
+  exit 1
+fi
+K=$M/$kvers
+if [ -n "$KREL" ] && [ "$kvers" != "$KREL" ]; then fail "/usr/lib/modules/$kvers, but the boot image's kernel is $KREL"; fi
+nko=$(find "$K" -name '*.ko' -o -name '*.ko.xz' -o -name '*.ko.zst' -o -name '*.ko.gz' | wc -l | tr -d ' ')
+[ "$nko" -gt 0 ] || fail "/usr/lib/modules/$kvers has no .ko files"
+[ -s "$K/modules.dep" ] || fail "/usr/lib/modules/$kvers has no modules.dep (depmod did not run)"
+for m in $REQUIRED_MODULES; do
+  # module names match with - and _ alike (dm-mod.ko, dm_mod)
+  pat=$(echo "$m" | sed 's/[-_]/[-_]/g')
+  if grep -Eq "(^|/)$pat\.ko(\.(xz|zst|gz))?(:|\$)" "$K/modules.dep" 2>/dev/null; then
+    [ -n "$(find "$K" -name "$(echo "$m" | tr _ -).ko*" -o -name "$(echo "$m" | tr - _).ko*" | head -1)" ] \
+      || fail "$m is in modules.dep but its .ko file is missing"
+  elif grep -Eq "(^|/)$pat\.ko\$" "$K/modules.builtin" 2>/dev/null; then :
+  else fail "$m is neither a module (modules.dep) nor built in (modules.builtin): the first-boot firmware copy needs it"
+  fi
+done
+[ $bad = 0 ] && echo "ok     modules: /usr/lib/modules/$kvers, $nko .ko files, modules.dep, has $(echo $REQUIRED_MODULES)"
+exit $bad

@@ -1,0 +1,134 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 19:00:00 -0700
+Subject: [PATCH] media: i2c: imx766: power the AK7377 lens while the sensor is powered
+
+With ak7375 no longer powering the lens at subdev open (previous patch),
+the sensor takes it: a runtime PM reference on the lens-focus device after
+the sensor's own power-up and dropped before its power-down. That is the
+stock order (actuator after sensor), so the lens finds VIO (l2c, also the
+sensor's DOVDD) already up. A lens that does not start costs autofocus for
+that power cycle, not the stream.
+
+The lens is then on while the sensor streams and for the sensor's
+autosuspend time after it, and off when apps only hold the camera open.
+---
+--- a/drivers/media/i2c/imx766.c
++++ b/drivers/media/i2c/imx766.c
+@@ -183,6 +183,9 @@
+ 	struct regulator_bulk_data supplies[IMX766_NUM_SUPPLIES];
+ 	/* When the rails were last turned off, 0 if never */
+ 	ktime_t off_time;
++	/* The AK7377 lens (DT lens-focus), powered while the sensor is */
++	struct device *lens;
++	bool lens_on;
+ 
+ 	struct v4l2_subdev sd;
+ 	struct media_pad pad;
+@@ -1613,10 +1616,80 @@
+ 	for (i = 0; i < IMX766_NUM_SUPPLIES; i++)
+ 		regulator_disable(imx766->supplies[imx766_supply_off_order[i]].consumer);
+ 	imx766->off_time = ktime_get();
++
++	return 0;
++}
++
++/*
++ * The lens follows the sensor's power: it is taken after the sensor's own
++ * power-up (the order of the stock sequence, which powers the actuator after
++ * the sensor, so its VIO is already up) and dropped before the power-down.
++ * A lens that fails to start costs autofocus, not the stream.
++ */
++static int imx766_runtime_resume(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct imx766 *imx766 = to_imx766(sd);
++	int ret;
++
++	ret = imx766_power_on(dev);
++	if (ret)
++		return ret;
+ 
++	if (imx766->lens && !imx766->lens_on)
++		imx766->lens_on = !pm_runtime_resume_and_get(imx766->lens);
++
+ 	return 0;
+ }
+ 
++static int imx766_runtime_suspend(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct imx766 *imx766 = to_imx766(sd);
++
++	if (imx766->lens_on) {
++		pm_runtime_put(imx766->lens);
++		imx766->lens_on = false;
++	}
++
++	return imx766_power_off(dev);
++}
++
++static void imx766_put_lens(void *data)
++{
++	put_device(data);
++}
++
++/*
++ * Without this the lens driver (ak7375) powered the lens whenever its subdev
++ * was open, which libcamera clients such as WirePlumber keep for as long as
++ * they run.
++ */
++static int imx766_get_lens(struct imx766 *imx766)
++{
++	struct fwnode_handle *fwnode;
++	struct i2c_client *lens;
++
++	fwnode = fwnode_find_reference(dev_fwnode(imx766->dev), "lens-focus", 0);
++	if (IS_ERR(fwnode))
++		return 0;
++	if (!fwnode_device_is_available(fwnode)) {
++		fwnode_handle_put(fwnode);
++		return 0;
++	}
++
++	lens = i2c_find_device_by_fwnode(fwnode);
++	fwnode_handle_put(fwnode);
++	if (!lens)
++		return dev_err_probe(imx766->dev, -EPROBE_DEFER,
++				     "lens device not created yet\n");
++
++	imx766->lens = &lens->dev;
++
++	return devm_add_action_or_reset(imx766->dev, imx766_put_lens,
++					imx766->lens);
++}
++
+ static int imx766_probe(struct i2c_client *client)
+ {
+ 	struct imx766 *imx766;
+@@ -1667,6 +1740,10 @@
+ 		return dev_err_probe(imx766->dev, ret,
+ 				     "failed to get supply regulators\n");
+ 
++	ret = imx766_get_lens(imx766);
++	if (ret)
++		return ret;
++
+ 	/* The sensor must be powered on to read the CHIP_ID register */
+ 	ret = imx766_power_on(imx766->dev);
+ 	if (ret)
+@@ -1760,13 +1837,13 @@
+ 	pm_runtime_dont_use_autosuspend(imx766->dev);
+ 
+ 	if (!pm_runtime_status_suspended(imx766->dev)) {
+-		imx766_power_off(imx766->dev);
++		imx766_runtime_suspend(imx766->dev);
+ 		pm_runtime_set_suspended(imx766->dev);
+ 	}
+ }
+ 
+ static const struct dev_pm_ops imx766_pm_ops = {
+-	SET_RUNTIME_PM_OPS(imx766_power_off, imx766_power_on, NULL)
++	SET_RUNTIME_PM_OPS(imx766_runtime_suspend, imx766_runtime_resume, NULL)
+ };
+ 
+ static const struct of_device_id imx766_of_match[] = {

@@ -1,0 +1,122 @@
+#!/usr/bin/python3
+# phone-location-agent: the GeoClue authorization agent for this phone (user service).
+# GeoClue asks it whether an app may see the location. Location off (Settings > Location, `phone-gnss
+# on|off`, flag file /var/lib/phone-locd/disabled): no. Location on: the phone server decides per app
+# (POST /api/location/geoclue, shell/location-perm.mjs): the first time an app asks, the owner gets the
+# permission sheet (While using, Only this time, Don't allow; Precise or Approximate) and the answer is
+# kept per app (Settings > Location). Approximate gives GeoClue's neighbourhood level (about 1 km).
+# The question runs in a thread so the D-Bus loop stays free; GeoClue waits about 25 s, so the server
+# gets 22 s. If the server cannot be reached, the old rule applies (yes while Location is on).
+# Registered with GeoClue under the id "phone-location-agent", which
+# /etc/geoclue/conf.d/90-phone.conf whitelists. Docs: docs/GPS.md.
+import json
+import os
+import sys
+import threading
+import urllib.request
+
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+OFF_FILE = "/var/lib/phone-locd/disabled"
+AGENT_ID = "phone-location-agent"
+XML = """<node><interface name="org.freedesktop.GeoClue2.Agent">
+<method name="AuthorizeApp"><arg type="s" name="desktop_id" direction="in"/>
+<arg type="u" name="req_accuracy_level" direction="in"/>
+<arg type="b" name="authorized" direction="out"/>
+<arg type="u" name="allowed_accuracy_level" direction="out"/></method>
+<property name="MaxAccuracyLevel" type="u" access="read"/></interface></node>"""
+EXACT = 8
+
+
+API = "http://127.0.0.1:7777/api/location/geoclue"
+TOKEN_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid()), "phone-api-token")
+
+
+def ask_server(desktop_id, level):
+    """(allowed, level) from the phone server, or None when it cannot be reached."""
+    try:
+        with open(TOKEN_FILE) as f:
+            token = f.read().strip()
+    except OSError:
+        token = ""
+    req = urllib.request.Request(API, data=json.dumps({"desktop_id": desktop_id, "level": level}).encode(),
+                                 headers={"Content-Type": "application/json", "X-Phone-Token": token}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=22) as r:
+            j = json.load(r)
+        if not j.get("ok"):
+            return None
+        return bool(j.get("allowed")), int(j.get("level") or 0)
+    except (OSError, ValueError):
+        return None
+
+
+def on_call(conn, sender, path, iface, method, params, inv):
+    desktop_id, level = params.unpack()
+    if os.path.exists(OFF_FILE):
+        print(f"authorize {desktop_id} level {level}: no (location off)", flush=True)
+        inv.return_value(GLib.Variant("(bu)", (False, 0)))
+        return
+
+    def work():
+        r = ask_server(desktop_id, level)
+        if r is None:
+            r, how = (True, min(level, EXACT)), "yes (server not reachable)"
+        else:
+            how = ("yes, level %d" % r[1]) if r[0] else "no"
+        print(f"authorize {desktop_id} level {level}: {how}", flush=True)
+        GLib.idle_add(lambda: inv.return_value(GLib.Variant("(bu)", (r[0], r[1] if r[0] else 0))) and False)
+    threading.Thread(target=work, daemon=True).start()
+
+
+def on_prop(conn, sender, path, iface, name):
+    return GLib.Variant("u", EXACT) if name == "MaxAccuracyLevel" else None
+
+
+def register(bus):
+    mgr = Gio.DBusProxy.new_sync(bus, Gio.DBusProxyFlags.NONE, None, "org.freedesktop.GeoClue2",
+                                 "/org/freedesktop/GeoClue2/Manager", "org.freedesktop.GeoClue2.Manager", None)
+    # Async: GeoClue reads our MaxAccuracyLevel while it handles AddAgent, so the main loop must
+    # stay free to answer (a sync call here deadlocks until the 25 s timeout).
+    def done(proxy, res):
+        try:
+            proxy.call_finish(res)
+            print("registered with geoclue", flush=True)
+        except GLib.Error as e:
+            print("geoclue: " + e.message, flush=True)
+    mgr.call("AddAgent", GLib.Variant("(s)", (AGENT_ID,)), Gio.DBusCallFlags.NONE, 10000, None, done)
+
+
+def main():
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    info = Gio.DBusNodeInfo.new_for_xml(XML)
+    bus.register_object("/org/freedesktop/GeoClue2/Agent", info.interfaces[0], on_call, on_prop, None)
+    loop = GLib.MainLoop()
+
+    def attempt():
+        try:
+            register(bus)
+        except GLib.Error as e:
+            print("geoclue: " + e.message, flush=True)
+        return False
+
+    # Do not wake GeoClue just to register: only register when it is already running.
+    if bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+                     GLib.Variant("(s)", ("org.freedesktop.GeoClue2",)), GLib.VariantType("(b)"),
+                     Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]:
+        attempt()
+    # GeoClue exits when idle; it forgets the agent. Re-register when it comes back.
+    def owner_changed(conn, sender, path, iface, signal, params):
+        name, _old, new = params.unpack()
+        if name == "org.freedesktop.GeoClue2" and new:
+            attempt()
+    bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+                         "/org/freedesktop/DBus", None, Gio.DBusSignalFlags.NONE, owner_changed)
+    loop.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

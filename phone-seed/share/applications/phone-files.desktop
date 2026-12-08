@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Comment=Files and folders on the phone
+Exec=/home/phoneuser/phone/bin/phone-files %f
+Icon=/home/phoneuser/phone/apps/files/icon.png
+MimeType=inode/directory;
+NoDisplay=false
+Terminal=false

@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# back-to-android: docs/INSTALL.md section 13 ("Going back to Android") as a script, board task #44 (from #7).
+#   1. boot_a, vendor_boot_a, dtbo_a, vbmeta_a: the four stock images of slot A, from your section 5 backup
+#      (boot_a.img, vendor_boot_a.img, dtbo_a.img, vbmeta_a.img) or from the rollback zip's payload (boot.img, ...)
+#   2. slot A active
+#   3. userdata and metadata erased (--wipe erase, the default), so Android can't find the Linux root
+#   4. reboot: the phone lands in OnePlus recovery; choose Format data there, then Reboot (INSTALL.md section 13)
+#
+# DRY RUN BY DEFAULT: it checks the images and the phone and prints every fastboot command. Nothing is written
+# without --run. Wipe choices: --wipe erase (fastboot erase userdata and metadata: works from WSL, where
+# `fastboot -w` fails with "make_f2fs failed"), --wipe format (fastboot -w: erase and format, needs a working
+# make_f2fs on this computer), --wipe none (keep userdata; Android won't start until recovery's Format data).
+# Never writes persist, modemst1/2, fsg, super, slot B or any firmware partition.
+#
+# Phone: exactly one 10T in the bootloader's fastboot (product taro; tools/lib-phone-serial.sh picks it, or
+# OVALTINE_SERIAL / tmp/phone.serial). The images must match the OxygenOS build in super (A.09 for this guide).
+#
+# usage: tools/back-to-android --images DIR [--run] [--wipe erase|format|none]
+set -u
+PORT=$(cd "$(dirname "$0")/.." && pwd)
+FASTBOOT=${FASTBOOT:-fastboot}
+RUN=0 DIR="" WIPE=erase
+die() { echo "back-to-android: $*" >&2; exit 2; }
+usage() { sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+while [ $# -gt 0 ]; do
+  case $1 in
+    --run) RUN=1 ;;
+    --images) [ $# -ge 2 ] || usage; DIR=$2; shift ;;
+    --wipe) [ $# -ge 2 ] || usage; WIPE=$2; shift ;;
+    -h|--help) usage 0 ;;
+    *) echo "back-to-android: unknown argument: $1" >&2; usage ;;
+  esac
+  shift
+done
+case $WIPE in erase|format|none) ;; *) die "--wipe must be erase, format or none" ;; esac
+[ -n "$DIR" ] || die "--images DIR is required: the folder with your section 5 backup (boot_a.img ...) or the payload's images (boot.img ...)"
+[ -d "$DIR" ] || die "no folder $DIR"
+
+# ---- the four images: the backup name first, then the payload name; each checked by its header ----
+magic() { head -c "$2" "$1" | od -An -tx1 | tr -d ' \n'; }
+declare -A IMG
+for p in boot vendor_boot dtbo vbmeta; do
+  f=""
+  for n in "${p}_a.img" "$p.img"; do [ -f "$DIR/$n" ] && { f=$DIR/$n; break; }; done
+  [ -n "$f" ] || die "no ${p}_a.img or $p.img in $DIR"
+  case $p in
+    boot) want=414e44524f494421 len=8 ;;          # ANDROID!
+    vendor_boot) want=564e4452424f4f54 len=8 ;;   # VNDRBOOT
+    dtbo) want=d7b7ab1e len=4 ;;
+    vbmeta) want=41564230 len=4 ;;                # AVB0
+  esac
+  [ "$(magic "$f" $len)" = "$want" ] || die "$f is not a $p image (wrong header)"
+  IMG[$p]=$f
+done
+command -v "$FASTBOOT" >/dev/null 2>&1 || die "fastboot not found (Debian/Ubuntu: sudo apt install fastboot)"
+fastboot() { command "$FASTBOOT" "$@"; }   # the lib calls fastboot; FASTBOOT= picks another binary
+. "$PORT/tools/lib-phone-serial.sh"
+SER=${OVALTINE_SERIAL:-}   # fastboot only: no adb lookup (a real adb in WSL can hang, #7)
+[ -z "$SER" ] || _phone_allowed "$SER" || _phone_refuse "$SER"
+if ! phone_in_fastboot; then
+  [ $RUN = 1 ] && die "no 10T in fastboot: hold Volume Down while powering on, or 'adb reboot bootloader' (INSTALL.md section 4)"
+  echo "(no 10T in fastboot now; the plan below is what --run would do)"
+  SER=SERIAL
+else
+  phone_fastboot_verify
+fi
+
+# One step per line: fastboot's arguments separated by tabs, so image paths may hold spaces.
+T=$'\t'
+plan="flash${T}boot_a${T}${IMG[boot]}
+flash${T}vendor_boot_a${T}${IMG[vendor_boot]}
+flash${T}dtbo_a${T}${IMG[dtbo]}
+flash${T}vbmeta_a${T}${IMG[vbmeta]}
+--set-active=a"
+case $WIPE in
+  erase) plan="$plan
+erase${T}userdata
+erase${T}metadata" ;;
+  format) plan="$plan
+-w" ;;
+esac
+plan="$plan
+reboot"
+
+[ $RUN = 1 ] || echo "DRY RUN: nothing is written. Add --run to do this:"
+while IFS=$'	' read -r -a c; do
+  if [ $RUN = 0 ]; then echo "  would run: fastboot -s $SER ${c[*]}"; continue; fi
+  echo "+ fastboot -s $SER ${c[*]}"
+  out=$("$FASTBOOT" -s "$SER" "${c[@]}" 2>&1); rc=$?
+  echo "$out" | tail -2
+  if [ $rc != 0 ]; then
+    if [ "${c[0]}" = "-w" ] && echo "$out" | grep -q 'make_f2fs'; then
+      echo "back-to-android: 'fastboot -w' could not format userdata (make_f2fs); the erase itself usually worked."
+      echo "Going on: recovery's Format data does the format. Next time use --wipe erase."
+      continue
+    fi
+    die "fastboot ${c[*]} failed (rc $rc); stopped. Steps before it are done; nothing after it ran"
+  fi
+done <<< "$plan"
+[ $RUN = 1 ] || exit 0
+echo "BACK_TO_ANDROID_DONE"
+[ $WIPE = none ] || cat <<'EOF'
+The phone now boots to OnePlus recovery. Pick a language, choose Format data, confirm, then Reboot.
+Android starts at its "Hello" screen. Settings > About device > Version should say CPH2417_11_A.09.
+EOF
+[ $WIPE != none ] || echo "userdata was kept: Android won't start until you choose Format data in recovery."

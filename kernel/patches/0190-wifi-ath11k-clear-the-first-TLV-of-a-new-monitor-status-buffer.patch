@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 15 Nov 2026 07:00:00 -0800
+Subject: [PATCH] wifi: ath11k: clear the first TLV of a new monitor status buffer
+
+ath11k_dp_rx_reap_mon_status_ring() takes a status buffer from the ring
+when the first TLV tag in the buffer reads HAL_RX_STATUS_BUFFER_DONE. The
+buffers come from dev_alloc_skb(), which does not clear them, and the
+allocator tends to hand back memory that was a status buffer a moment
+ago, with the same alignment. A new buffer can therefore already carry a
+DONE tag. If the host looks at it before the device has written it, the
+buffer is unmapped and passed up while the device still holds its
+address, and the device's later write lands on an address that is no
+longer mapped for it.
+
+Clear the first TLV header before the buffer is mapped.
+
+Candidate for the SID 0x1c01 write fault on the OnePlus 10T (issue
+#397, board #98): an arm-smmu permission fault a few seconds after an
+association, followed by a firmware crash. NOT a proven cause: the
+recorded fault addresses end in 0x40 modulo 0x200, which is not where
+ath11k places the start of these buffers (128-byte aligned), and the
+11-14 occurrence printed no "mon status DONE not set" line. The change
+is safe on its own merits.
+
+Draft (hwparity, 2026-11-15), made against v7.3-rc7 dp_rx.c from
+kernel.org. Applies on the port series (offset 7) and dp_rx.c compiles W=1 clean
+(2026-11-15 check); not in the series, not flashed.
+---
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
+@@ -2878,6 +2878,16 @@
+ 		skb_pull(skb, PTR_ALIGN(skb->data, DP_RX_BUFFER_ALIGN_SIZE) -
+ 			 skb->data);
+ 	}
++
++	/* The reap path decides that the device has finished with a status
++	 * buffer by reading the first TLV tag from the buffer itself.
++	 * dev_alloc_skb() does not clear the data, and the memory often comes
++	 * straight back from an earlier status buffer, at the same offset and
++	 * with HAL_RX_STATUS_BUFFER_DONE still in place. Such a buffer would
++	 * be taken for done before the device has written to it, unmapped and
++	 * passed on while the device still holds its address.
++	 */
++	memset(skb->data, 0, sizeof(struct hal_tlv_hdr));
+ 
+ 	paddr = dma_map_single(ab->dev, skb->data,
+ 			       skb->len + skb_tailroom(skb),

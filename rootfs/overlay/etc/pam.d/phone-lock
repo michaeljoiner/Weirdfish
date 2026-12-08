@@ -1,0 +1,10 @@
+#%PAM-1.0
+# The lock screen PIN (usr/local/sbin/phone-pin). The PIN is the password of the account "phonepin".
+# No pam_faillock here: phone-pin does its own growing delays and counts them across reboots.
+# Fingerprints are a second service, phone-lock-fingerprint (pam_fprintd), tried by the lock screen
+# first; this one stays PIN only so a wrong PIN never waits for a finger.
+# nodelay (2026-11-04, passcode task #45): pam_unix's own 2 s wait after a failure made every wrong passcode hang before
+# the shake. phone-pin's counted waits (persisted outside rollbacks, boot clock) are the rate limit; the yescrypt cost
+# is the same for every guess, so the answer time says nothing about the passcode.
+auth      required  pam_unix.so nodelay
+account   required  pam_permit.so

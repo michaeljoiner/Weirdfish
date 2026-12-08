@@ -1,0 +1,132 @@
+{
+  "manifest_version": 3,
+  "name": "Phone browser",
+  "version": "2.0",
+  "description": "The phone's browser bar, tabs and web app links (docs/BROWSER.md).",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2i4SpfHbqd5HfGmOZf88ShcDvUF/EwRQ4K6rSUgSnEh4Nqku0Q7gLqY7MwwxcWTNI5i1aobAAHI78Bo+UIxsrMsNodBAm4W2His4sa05eafE0bgPYKjYkFbtHv1TLNsV+7da1ri6jWX7sZxroVZUMkqqB0b6rVVg97lhlgHdJUjLn/nFhn3zygTX0d3jNiIessyCfKwpGJJy9ITCw1kz771nj+p0TNJCwD45HyQ6iV2xxEP3fOCNByguhUaioLJQeIR4kvQmANovF974xaqBaxcF7kdT2GHmcNK6UE4HgjWaS8FEHFvdcpFdwmxRZTdFzg1jk30np5ZELIijMhGgEQIDAQAB",
+  "background": {
+    "service_worker": "bg.js"
+  },
+  "permissions": [
+    "tabs",
+    "nativeMessaging",
+    "webNavigation",
+    "history",
+    "bookmarks",
+    "downloads",
+    "downloads.ui",
+    "scripting",
+    "search",
+    "topSites",
+    "storage",
+    "declarativeNetRequest",
+    "favicon",
+    "management",
+    "contentSettings"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "ua.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "applinks.js",
+        "cs.js",
+        "color.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "codecs.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "pip.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "geo.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "notify.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://voice.google.com/*"
+      ],
+      "js": [
+        "voice-call.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://mail.google.com/*"
+      ],
+      "js": [
+        "gmail.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://m.youtube.com/*",
+        "https://www.youtube.com/*",
+        "https://music.youtube.com/*"
+      ],
+      "js": [
+        "bgplay.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+[Unit]
+Description=Phone on-screen keyboard (prediction, autocorrect, glide typing); replaces squeekboard
+PartOf=graphical-session.target
+StartLimitIntervalSec=0
+After=phone-hapticd.service
+
+[Service]
+Environment=LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so
+# Wait for a live compositor, not just a WAYLAND_DISPLAY in the user manager: after a Hyprland crash or a
+# session restart that still names the old, dead socket (phone-wayland-wait has the details).
+ExecStartPre=/usr/bin/env -u LD_PRELOAD /usr/local/bin/phone-wayland-wait 60
+ExecStart=/usr/bin/python3 /usr/local/lib/phone-osk/osk/main.py
+Restart=on-failure
+RestartSec=2
+# Never give up (no start limit), but back off to 30 s between tries when it keeps failing.
+RestartSteps=5
+RestartMaxDelaySec=30
+MemoryHigh=200M
+MemoryMax=400M
+
+[Install]
+WantedBy=graphical-session.target

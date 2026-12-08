@@ -1,0 +1,33 @@
+--- a/drivers/watchdog/gunyah_wdt.c	2026-10-15 14:20:08.283429858 +0000
++++ b/drivers/watchdog/gunyah_wdt.c	2026-10-15 14:20:08.287429876 +0000
+@@ -8,6 +8,7 @@
+ #include <linux/errno.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/mod_devicetable.h>
+ #include <linux/platform_device.h>
+ #include <linux/watchdog.h>
+ 
+@@ -252,9 +253,22 @@
+ };
+ MODULE_DEVICE_TABLE(platform, gunyah_wdt_id);
+ 
++/*
++ * Older Gunyah builds (e.g. OnePlus 10T, 2022 firmware) do not answer the
++ * SMCCC hypervisor UUID query qcom_scm uses to register this device, but
++ * their downstream DT describes the watchdog as qcom,gh-watchdog. Bind to
++ * that too; probe still checks the hypervisor answers the status call.
++ */
++static const struct of_device_id gunyah_wdt_of_match[] = {
++	{ .compatible = "qcom,gh-watchdog" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, gunyah_wdt_of_match);
++
+ static struct platform_driver gunyah_wdt_driver = {
+ 	.driver = {
+ 		.name = "gunyah-wdt",
++		.of_match_table = gunyah_wdt_of_match,
+ 		.pm = pm_sleep_ptr(&gunyah_wdt_pm_ops),
+ 	},
+ 	.id_table = gunyah_wdt_id,

@@ -1,0 +1,32 @@
+[
+ {
+  "id": "chime",
+  "name": "Chime",
+  "file": "chime.wav"
+ },
+ {
+  "id": "glass",
+  "name": "Glass",
+  "file": "glass.wav"
+ },
+ {
+  "id": "pop",
+  "name": "Pop",
+  "file": "pop.wav"
+ },
+ {
+  "id": "note",
+  "name": "Note",
+  "file": "note.wav"
+ },
+ {
+  "id": "ping",
+  "name": "Ping",
+  "file": "ping.wav"
+ },
+ {
+  "id": "bloom",
+  "name": "Bloom",
+  "file": "bloom.wav"
+ }
+]

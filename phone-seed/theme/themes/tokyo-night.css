@@ -1,0 +1,45 @@
+/* name: Tokyo Night, mode: dark, accent: #7AA2F7 */
+:root {
+  --bg: #1A1B26;
+  --bg-outer: #0E0F15;
+  --surface: #252631;
+  --surface-2: #33343E;
+  --surface-3: #292A34;
+  --card: #21222D;
+  --border: #31323C;
+  --border-2: #3A3B44;
+  --track: #31323C;
+  --dot-off: #4C4D56;
+  --text: #BFC5E1;
+  --text-dim: #9C9FB0;
+  --text-dim-2: #999EB6;
+  --text-dim-3: #9DA0AE;
+  --text-dim-4: #9DA0AE;
+  --text-dim-5: #9C9FAF;
+  --text-label: #A6ACC5;
+  --accent: #7AA2F7;
+  --accent-text: #1A1B26;
+  --danger: #FF7A93;
+  --ok: #B9F27C;
+  --tile-from: #3A3B44;
+  --tile-to: #252631;
+  --tile-border: rgba(255, 255, 255, 0.07);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --wallpaper: radial-gradient(120% 55% at 50% 110%, #374465 0%, transparent 60%), linear-gradient(var(--bg), var(--bg));
+}

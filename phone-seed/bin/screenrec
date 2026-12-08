@@ -1,0 +1,140 @@
+#!/bin/sh
+# screenrec: record the screen to ~/Videos/Recording_<time>.mp4.
+#   screenrec start [DELAY_MS]   start (after DELAY_MS, so a closing tray is not in the video)
+#   screenrec stop               stop and save; a notification offers to play it
+#   screenrec toggle | status
+# The recorder runs in the user unit phone-screenrec (systemd-run, so it survives a
+# phone-server restart). While it runs, $XDG_RUNTIME_DIR/phone-screenrec holds
+# "<start epoch> <file>"; the server, the status bars and the control center read it.
+# Encoding (board #144, 2026-11-09): the hardware encoder (iris, /dev/video-enc0) through GStreamer, at the screen's
+# full size, 30 fps, 10 Mbit/s, no audio. iris takes only landscape frames whose width is a multiple of 128 (every
+# portrait size fails with firmware session error 0x1000005), and FFmpeg 9's h264_v4l2m2m does not work on it at all
+# (EINVAL or a crash), so wf-recorder scales the screen to 1032x2304 and turns it a quarter clockwise into raw NV12 in a
+# FIFO, gst-launch encodes it, and the MP4 is tagged to turn it back on playback (upright in every player).
+# Measured on the home screen and Settings: 145% of a core (wf-recorder's colour conversion 119%, the encode 26%) for
+# 1032x2304 against 113% for the old libx264 720x1608 (x264 at full size would be far more). If the encoder does not
+# start (no device, firmware refusal), libx264 as before: 720 px wide, 30 fps, veryfast, CRF 26.
+# SCREENREC_ENGINE=x264 in the environment forces software.
+# Options (environment of the start call, board #326): SCREENREC_FPS (default 30; 60 for the sizzle reel),
+# SCREENREC_BITRATE in bit/s (default 10000000), SCREENREC_SIZE=native pads the 1080x2412 screen to 1088x2432 instead
+# of scaling it to 1032x2304 (2432 is a multiple of 128, so iris takes it; crop the 8 and 20 px pad on the right and
+# bottom in the edit). Measured 2026-11-22: iris encodes 2432x1088 and 2304x1032 at 60 fps (600 of 600 frames).
+# SCREENREC_SIZE=portrait records 1024x2288 upright with no quarter turn (iris takes portrait too; the limit is a
+# side over 2304, not the orientation) and a 4-thread scaler: 60 fps holds on swipes at about 100% of a core,
+# where the default turn-and-scale path holds only 30 (2026-11-22, #326).
+# SCREENREC_QUIET=1 (demo footage only) leaves the status bar alone: no red clock pill and no privacy dot, because
+# no flag file is written and the page is not told, and no "saved" banner. stop and the power key still work.
+# Stop: wf-recorder gets SIGINT (and a kill after 6 s on a still screen, where it waits for a frame), never the
+# encoder: gst-launch sees the end of the FIFO, drains iris and finishes the file (a kill mid-encode once left iris at STREAMON EIO, docs/VIDEO.md).
+ptok=@${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-api-header; [ -r "${ptok#@}" ] || ptok="X-Phone-Token:"   # phone-server's token (docs/API.md "Token")
+if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+  export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+  export WAYLAND_DISPLAY=$(ls "$XDG_RUNTIME_DIR" 2>/dev/null | grep '^wayland-[0-9]*$' | head -1)
+fi
+run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+flag=$run/phone-screenrec
+api=${PHONE_API:-http://127.0.0.1:7777}
+unit=phone-screenrec
+dir=${XDG_VIDEOS_DIR:-$HOME/Videos}
+tell() { curl -H "$ptok" -s -m 2 -X POST "$api/api/screenrec/changed" -H 'content-type: application/json' -d '{}' >/dev/null 2>&1; }
+haptic() { curl -H "$ptok" -s -m 1 -X POST "$api/api/haptic" -H 'content-type: application/json' -d "{\"pattern\":\"$1\"}" >/dev/null 2>&1; }
+running() { systemctl --user -q is-active "$unit" 2>/dev/null; }
+
+case "${1:-status}" in
+  start)
+    running && { echo "already recording"; exit 0; }
+    mkdir -p "$dir"
+    file="$dir/Recording_$(date +%Y%m%d-%H%M%S).mp4"
+    systemctl --user reset-failed "$unit" >/dev/null 2>&1
+    systemd-run --user --quiet --collect --unit="$unit" -p KillSignal=SIGINT -p KillMode=mixed -p TimeoutStopSec=40 \
+      -p Nice=5 -E WAYLAND_DISPLAY="$WAYLAND_DISPLAY" -E PHONE_API="$api" \
+      -E SCREENREC_FPS="${SCREENREC_FPS:-}" -E SCREENREC_BITRATE="${SCREENREC_BITRATE:-}" -E SCREENREC_SIZE="${SCREENREC_SIZE:-}" -E SCREENREC_QUIET="${SCREENREC_QUIET:-}" \
+      "$0" run "$file" "${2:-0}" || { haptic error; exit 1; }
+    echo "$file" ;;
+  stop)
+    running || { rm -f "$flag"; tell; echo "not recording"; exit 0; }
+    systemctl --user stop "$unit" ;;
+  toggle)
+    if running; then exec "$0" stop; else exec "$0" start "${2:-0}"; fi ;;
+  status)
+    if running && [ -f "$flag" ]; then cat "$flag"; else echo "off"; fi ;;
+  run)
+    # Inside the unit. SIGINT reaches wf-recorder (it finishes the file) and this shell.
+    file=$2
+    fps=${SCREENREC_FPS:-30}; case $fps in ''|*[!0-9]*) fps=30 ;; esac
+    br=${SCREENREC_BITRATE:-10000000}; case $br in ''|*[!0-9]*) br=10000000 ;; esac
+    tag=' ! taginject tags="image-orientation=rotate-270"'
+    if [ "${SCREENREC_SIZE:-}" = portrait ]; then ew=1024 eh=2288 tag= vf="fps=$fps,scale=1024:2288:flags=fast_bilinear:threads=4"
+    elif [ "${SCREENREC_SIZE:-}" = native ]; then ew=2432 eh=1088 vf="fps=$fps,pad=1088:2432:0:0,transpose=clock"
+    else ew=2304 eh=1032 vf="fps=$fps,scale=1032:2304,transpose=clock"; fi
+    [ "${3:-0}" -gt 0 ] 2>/dev/null && sleep "$(awk "BEGIN{print $3/1000}")"
+    # systemd sends the stop signal (SIGINT, KillMode=mixed) to this shell only; it passes it on.
+    # wf-recorder writes the end of the file at once, but can then hang until another frame
+    # arrives (a still screen), so it gets 6 s and is then killed; the file is complete by then.
+    x264() {
+      wf-recorder -y -c libx264 -x yuv420p -F fps=$fps,scale=720:-2 \
+        -p preset=veryfast -p crf=26 -p tune=zerolatency -f "$file" </dev/null >/dev/null 2>>"$run/phone-screenrec.log" &
+      pid=$!; gpid=
+    }
+    : > "$run/phone-screenrec.log"
+    gpid=
+    if [ "${SCREENREC_ENGINE:-}" != x264 ] && [ -e /dev/video-enc0 ] && command -v gst-launch-1.0 >/dev/null; then
+      fifo=$run/phone-screenrec.fifo; rm -f "$fifo"; mkfifo -m 600 "$fifo"
+      gst-launch-1.0 -e -q fdsrc fd=0 blocksize=$((ew * eh * 3 / 2)) ! rawvideoparse width=$ew height=$eh format=nv12 framerate=$fps/1 \
+        ! v4l2h264enc extra-controls="controls,video_bitrate=$br" ! h264parse \
+        $tag ! mp4mux ! filesink location="$file" <"$fifo" >/dev/null 2>>"$run/phone-screenrec.log" &
+      gpid=$!
+      wf-recorder -y -c rawvideo -x nv12 -m rawvideo -F "$vf" -f "$fifo" \
+        </dev/null >/dev/null 2>>"$run/phone-screenrec.log" &
+      pid=$!
+    else
+      x264
+    fi
+    # a stop at any time from here goes to wf-recorder only (the encoder ends at the FIFO's end, below)
+    # On stop, first take the recording dot off the status bar: that redraw is the frame that ends a still stretch, so
+    # the fps filter fills the time up to the stop (without it a still screen at the end was cut from the video:
+    # 5 s recorded, 3.07 s in the file, 2026-11-09). Then wf-recorder ends.
+    trap 'stopped=1; rm -f "$flag"; tell; sleep 0.4; kill -INT $pid 2>/dev/null' INT TERM
+    stopped=
+    if [ "${SCREENREC_QUIET:-}" != 1 ]; then echo "$(date +%s) $file" > "$flag"; tell; fi
+    haptic click
+    if [ -n "$gpid" ]; then
+      for i in 1 2 3 4 5 6; do [ -n "$stopped" ] && break; sleep 0.5; done
+      if [ -z "$stopped" ] && ! kill -0 $gpid 2>/dev/null; then   # the encoder refused (at once): software instead
+        kill -KILL $pid 2>/dev/null; wait $pid 2>/dev/null
+        echo "screenrec: iris did not start, libx264 instead" >>"$run/phone-screenrec.log"
+        rm -f "$file" "$fifo"; x264
+      fi
+    fi
+    wait $pid
+    if kill -0 $pid 2>/dev/null; then
+      for i in 1 2 3 4 5 6 7 8 9 10 11 12; do kill -0 $pid 2>/dev/null || break; sleep 0.5; done
+      kill -KILL $pid 2>/dev/null
+    fi
+    if [ -n "$gpid" ]; then                      # the encoder ends by itself at the FIFO's end; give it 15 s, then INT
+      for i in $(seq 1 30); do kill -0 $gpid 2>/dev/null || break; sleep 0.5; done
+      kill -0 $gpid 2>/dev/null && { kill -INT $gpid; for i in $(seq 1 10); do kill -0 $gpid 2>/dev/null || break; sleep 0.5; done; }
+      rm -f "$fifo"
+    fi
+    rm -f "$flag"
+    tell
+    if [ -s "$file" ]; then
+      haptic success
+      # The banner waits for a tap in its own unit: this one ends (and is cleaned up) now.
+      [ "${SCREENREC_QUIET:-}" = 1 ] || systemd-run --user --quiet --collect -E WAYLAND_DISPLAY="$WAYLAND_DISPLAY" "$0" saved "$file"
+    else
+      rm -f "$file"
+      haptic error
+      notify-send -a "Screen recording" -u low -i "$HOME/phone/theme/icons/screenrec.png" "Screen recording failed" \
+        "$(tail -n 2 "$run/phone-screenrec.log" 2>/dev/null | tr '\n' ' ' | cut -c1-160)"
+    fi ;;
+  saved)
+    file=$2
+    act=$(notify-send -w -a "Screen recording" -i "$HOME/phone/theme/icons/screenrec.png" -A "default=Play" \
+      "Screen recording saved" "$(basename "$file")")
+    if [ "$act" = default ]; then
+      if command -v showtime >/dev/null 2>&1; then exec "$HOME/phone/bin/hypr" exec --id showtime showtime "$file"
+      else exec "$HOME/phone/bin/hypr" exec xdg-open "$file"; fi
+    fi ;;
+  *) sed -n 2,12p "$0"; exit 2 ;;
+esac

@@ -1,0 +1,195 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# emulate: try the release image's userspace on a Mac (Apple Silicon) or arm64 Linux, before any phone (board #323).
+#
+#   tools/release/emulate [start] [--image IMG] [--fresh] [--headless] [--mem MB] [--size WxH]
+#   tools/release/emulate shot FILE.png      screenshot of the emulated screen
+#   tools/release/emulate tap X Y            tap at pixel X,Y of the screen (as in the screenshot)
+#   tools/release/emulate swipe X1 Y1 X2 Y2  drag from one point to another
+#   tools/release/emulate type 'TEXT'        type text (US layout: letters, digits, space and common symbols)
+#   tools/release/emulate key NAME           one key: ret, backspace, esc, tab, up, down, left, right, ...
+#   tools/release/emulate stop               power the emulator off
+#
+# The phone's own kernel can't run in a VM, so this boots the release root image (rootfs/out-release/ovaltine-root.img
+# by default) with Arch Linux ARM's generic kernel from the tarball the build already uses
+# (rootfs/ArchLinuxARM-aarch64-latest.tar.gz) on QEMU's "virt" machine with HVF (macOS) or KVM (Linux). The userspace
+# is the release image as built: the first-boot setup, the shell and the apps. Things that need the phone's hardware
+# (modem, cameras, sensors, fingerprint, Wi-Fi, battery) are absent and should say so instead of breaking.
+#
+# It never changes the image you give it. It works on a copy-on-write clone in tmp/emulate/ (cp -c on APFS, reflink
+# elsewhere) and adds the generic kernel's modules to that clone (Docker, the same build image as image-scan). The
+# clone keeps its state between runs (the first-boot setup happens once); --fresh starts from the image again.
+# In the clone only, the screen timeout is off: the emulated tablet does not count as touch for phone-idled.
+#
+# Needs: qemu-system-aarch64 (brew install qemu), Docker with the build image (docs/INSTALL.md 8.1; DOCKER_IMAGE
+# overrides the name), the Arch Linux ARM tarball in rootfs/, about 6 GB free, 4 GB of RAM for the VM.
+# The screen is 1080x2412 like the phone (--size to change). With a window (the default on a Mac) click to tap; drag
+# to swipe. --headless runs without a window (use shot, tap and type from another terminal).
+set -euo pipefail
+PORT=$(cd "$(dirname "$0")/../.." && pwd)
+W=$PORT/tmp/emulate
+QMP=$W/qmp.sock
+DOCKER_IMAGE=${DOCKER_IMAGE:-ovaltine-build}
+SIZE=1080x2412
+
+die() { echo "emulate: $*" >&2; exit 1; }
+
+qmp() {  # qmp JSON...: send QMP commands in order, print errors
+  [ -S "$QMP" ] || die "not running (no $QMP); start it first"
+  python3 -I - "$QMP" "$@" <<'PY'
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); f = s.makefile("rw")
+def rd():
+    while True:
+        m = json.loads(f.readline())
+        if "event" not in m: return m
+rd(); f.write(json.dumps({"execute": "qmp_capabilities"}) + "\n"); f.flush(); rd()
+for c in sys.argv[2:]:
+    f.write(c + "\n"); f.flush(); r = rd()
+    if "error" in r: print("emulate:", r["error"].get("desc"), file=sys.stderr); sys.exit(1)
+PY
+}
+
+screen_wh() { cat "$W/size" 2>/dev/null || echo "$SIZE"; }
+abs() {  # abs X Y -> QMP absolute coordinates (0..32767) as "ax ay"
+  local wh; wh=$(screen_wh)
+  python3 -I -c 'import sys; w,h=map(int,sys.argv[3].split("x")); print(int(int(sys.argv[1])*32767/(w-1)), int(int(sys.argv[2])*32767/(h-1)))' "$1" "$2" "$wh"
+}
+move_ev() { printf '{"type":"abs","data":{"axis":"x","value":%s}},{"type":"abs","data":{"axis":"y","value":%s}}' "$1" "$2"; }
+btn_ev() { printf '{"type":"btn","data":{"button":"left","down":%s}}' "$1"; }
+send() { qmp "{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[$1]}}"; }
+
+keyname() {  # one character -> "qcode" or "shift qcode"
+  python3 -I - "$1" <<'PY'
+import sys
+c = sys.argv[1]
+plain = {" ": "spc", "-": "minus", "=": "equal", "[": "bracket_left", "]": "bracket_right", ";": "semicolon",
+         "'": "apostrophe", ",": "comma", ".": "dot", "/": "slash", "\\": "backslash", "`": "grave_accent"}
+shifted = {"!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
+           "_": "minus", "+": "equal", "{": "bracket_left", "}": "bracket_right", ":": "semicolon", '"': "apostrophe",
+           "<": "comma", ">": "dot", "?": "slash", "|": "backslash", "~": "grave_accent"}
+if c.isascii() and (c.islower() or c.isdigit()): print(c)
+elif c.isascii() and c.isupper(): print("shift", c.lower())
+elif c in plain: print(plain[c])
+elif c in shifted: print("shift", shifted[c])
+else: sys.exit(1)
+PY
+}
+press() {  # press [shift] QCODE
+  local ev
+  if [ "$1" = shift ] && [ $# -gt 1 ]; then
+    ev='{"type":"key","data":{"down":true,"key":{"type":"qcode","data":"shift"}}},{"type":"key","data":{"down":true,"key":{"type":"qcode","data":"'$2'"}}},{"type":"key","data":{"down":false,"key":{"type":"qcode","data":"'$2'"}}},{"type":"key","data":{"down":false,"key":{"type":"qcode","data":"shift"}}}'
+  else
+    ev='{"type":"key","data":{"down":true,"key":{"type":"qcode","data":"'$1'"}}},{"type":"key","data":{"down":false,"key":{"type":"qcode","data":"'$1'"}}}'
+  fi
+  send "$ev"
+}
+
+prepare() {  # prepare IMG FRESH: kernel from the tarball, the clone with its modules
+  local img=$1 fresh=$2 tar=$PORT/rootfs/ArchLinuxARM-aarch64-latest.tar.gz
+  command -v qemu-system-aarch64 >/dev/null || die "qemu-system-aarch64 not found (brew install qemu, or apt install qemu-system-arm)"
+  [ -f "$img" ] || die "no image at $img (rootfs/release.sh --build, or unpack a release)"
+  case "$img" in "$PORT"/*) ;; *) die "the image must be inside $PORT (the build container sees only that folder)" ;; esac
+  mkdir -p "$W"
+  if [ ! -f "$W/kernel/Image" ]; then
+    [ -f "$tar" ] || die "no $tar (docs/INSTALL.md 8.1)"
+    echo "emulate: taking the generic kernel and its modules from the Arch Linux ARM tarball" >&2
+    rm -rf "$W/kernel"; mkdir -p "$W/kernel"
+    tar -xzf "$tar" -C "$W/kernel" ./boot/Image ./usr/lib/modules
+    mv "$W/kernel/boot/Image" "$W/kernel/Image"
+  fi
+  local kver; kver=$(ls "$W/kernel/usr/lib/modules" | head -1)
+  if [ "$fresh" = 1 ] || [ ! -f "$W/disk.img" ] || [ ! -f "$W/disk.ready" ]; then
+    rm -f "$W/disk.img" "$W/disk.ready"
+    echo "emulate: cloning $(basename "$img") (copy on write; the image itself is never written)"  >&2
+    cp -c "$img" "$W/disk.img" 2>/dev/null || cp --reflink=auto --sparse=always "$img" "$W/disk.img"
+    docker image inspect "$DOCKER_IMAGE" >/dev/null 2>&1 || die "Docker image $DOCKER_IMAGE not available (docs/INSTALL.md 8.1)"
+    echo "emulate: adding kernel modules $kver to the clone" >&2
+    docker run --rm --privileged -v "$PORT":/port "$DOCKER_IMAGE" bash -c '
+      set -e; m=/mnt/emu; mkdir -p $m
+      mount -o loop,subvol=@ /port/tmp/emulate/disk.img $m
+      cp -a /port/tmp/emulate/kernel/usr/lib/modules/'"$kver"' $m/usr/lib/modules/
+      umount $m
+      # The emulated tablet is not a touch screen to phone-idled, so taps here never count as use: after the 60 s
+      # screen timeout the screen goes dark with no power key to wake it. In this clone only, the timeout is off
+      # (screenTimeout 0, "never", as Settings > Battery can set it).
+      mount -o loop,subvol=@home /port/tmp/emulate/disk.img $m
+      for h in $m/*/; do
+        [ -d "$h/phone" ] || continue
+        s=$h/.local/share/phone/settings.json; owner=$(stat -c %u:%g "$h")
+        mkdir -p "$(dirname "$s")"; [ -s "$s" ] || echo "{}" > "$s"
+        python3 -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d[\"screenTimeout\"]=0; json.dump(d, open(p, \"w\"), indent=2)" "$s"
+        chown -R "$owner" "$h/.local"
+      done
+      umount $m'
+    : > "$W/disk.ready"
+  fi
+  echo "$kver"
+}
+
+cmd=${1:-start}; case "$cmd" in start|shot|tap|swipe|type|key|stop) [ $# -gt 0 ] && shift ;; -*) cmd=start ;; *) sed -n '3,27p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;; esac
+
+case "$cmd" in
+  shot)
+    out=${1:?usage: emulate shot FILE.png}; case "$out" in /*) ;; *) out=$PWD/$out ;; esac
+    qmp "{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"$W/shot.ppm\",\"format\":\"ppm\"}}"
+    if command -v sips >/dev/null; then sips -s format png "$W/shot.ppm" --out "$out" >/dev/null
+    elif command -v convert >/dev/null; then convert "$W/shot.ppm" "$out"
+    else cp "$W/shot.ppm" "${out%.png}.ppm"; out=${out%.png}.ppm; fi
+    rm -f "$W/shot.ppm"; echo "$out" ;;
+  tap)
+    read -r ax ay < <(abs "${1:?X}" "${2:?Y}")
+    # move first and let the page see the pointer arrive: a press in the same instant as the move went to the old spot
+    send "$(move_ev "$ax" "$ay")"; sleep 0.15; send "$(btn_ev true)"; sleep 0.08; send "$(btn_ev false)" ;;
+  swipe)
+    read -r x1 y1 < <(abs "${1:?X1}" "${2:?Y1}"); read -r x2 y2 < <(abs "${3:?X2}" "${4:?Y2}")
+    send "$(move_ev "$x1" "$y1")"; send "$(btn_ev true)"
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      send "$(move_ev $((x1 + (x2 - x1) * i / 10)) $((y1 + (y2 - y1) * i / 10)))"; sleep 0.02
+    done
+    send "$(btn_ev false)" ;;
+  type)
+    t=${1?usage: emulate type TEXT}
+    for ((i = 0; i < ${#t}; i++)); do k=$(keyname "${t:i:1}") || die "can't type '${t:i:1}'"; press $k; sleep 0.03; done ;;
+  key) press "${1:?usage: emulate key NAME}" ;;
+  stop) qmp '{"execute":"quit"}' 2>/dev/null || true; rm -f "$QMP"; echo "emulate: stopped" ;;
+  start)
+    IMG=$PORT/rootfs/out-release/ovaltine-root.img; FRESH=0; HEADLESS=0; MEM=4096
+    [ "$(uname)" = Darwin ] || HEADLESS=1
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --image) IMG=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+        --fresh) FRESH=1; shift ;;
+        --headless) HEADLESS=1; shift ;;
+        --window) HEADLESS=0; shift ;;
+        --mem) MEM=$2; shift 2 ;;
+        --size) SIZE=$2; shift 2 ;;
+        *) die "unknown option $1" ;;
+      esac
+    done
+    [ "$MEM" -le 4096 ] || die "--mem above 4096 is not allowed on this shared Mac"
+    [ -S "$QMP" ] && qmp '{"execute":"query-status"}' 2>/dev/null && die "already running (emulate stop first)"
+    rm -f "$QMP"
+    KVER=$(prepare "$IMG" "$FRESH" | tail -1)
+    echo "$SIZE" > "$W/size"
+    # HVF on a Mac, KVM on arm64 Linux. An x86 host (WSL on the PC, docs/PC-DEV.md) can't accelerate an arm64 guest,
+    # so it falls back to TCG (slow, but it boots). EMULATE_ACCEL overrides.
+    ACCEL=hvf; CPU=host
+    if [ "$(uname)" != Darwin ]; then
+      case "$(uname -m)" in aarch64|arm64) ACCEL=kvm ;; *) ACCEL=tcg; CPU=max ;; esac
+    fi
+    ACCEL=${EMULATE_ACCEL:-$ACCEL}; [ "$ACCEL" = tcg ] && CPU=max
+    CPU=${EMULATE_CPU:-$CPU}   # e.g. cortex-a76 under TCG: -cpu max adds SVE/SME, unlike the Mac's host CPU
+    DISPLAY_ARG=(-display cocoa,zoom-to-fit=on); [ "$HEADLESS" = 1 ] && DISPLAY_ARG=(-display none)
+    echo "emulate: booting (kernel $KVER, $ACCEL, ${MEM} MB, screen $SIZE); serial log in tmp/emulate/serial.log"
+    exec qemu-system-aarch64 -name weirdfish-emulate -M virt -accel "$ACCEL" -cpu "$CPU" -smp 4 -m "$MEM" \
+      -kernel "$W/kernel/Image" \
+      -append "root=/dev/vda rootfstype=btrfs rootflags=subvol=@ rw console=ttyAMA0 loglevel=4" \
+      -drive if=none,id=d0,file="$W/disk.img",format=raw,cache=writeback -device virtio-blk-pci,drive=d0 \
+      -device virtio-gpu-pci,xres="${SIZE%x*}",yres="${SIZE#*x}" \
+      -device virtio-tablet-pci -device virtio-keyboard-pci \
+      -nic user,model=virtio-net-pci \
+      -serial file:"$W/serial.log" -monitor none \
+      -qmp unix:"$QMP",server=on,wait=off \
+      "${DISPLAY_ARG[@]}" ;;
+esac

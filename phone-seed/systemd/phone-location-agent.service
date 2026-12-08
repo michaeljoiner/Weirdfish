@@ -1,0 +1,16 @@
+[Unit]
+StartLimitIntervalSec=0
+Description=Location: GeoClue authorization agent (follows the Location toggle)
+
+[Service]
+ExecStart=/usr/bin/python3 %h/phone/bin/phone-location-agent
+Restart=on-failure
+RestartSec=3
+# Never give up after a crash loop (no start limit: the default 5 starts in 10 s would leave it dead until
+# reboot, #80), but back off to 30 s between tries while it keeps failing.
+RestartSteps=5
+RestartMaxDelaySec=30
+Nice=10
+
+[Install]
+WantedBy=default.target

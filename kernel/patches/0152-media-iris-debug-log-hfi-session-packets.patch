@@ -1,0 +1,48 @@
+From: media lane <draft>
+Subject: [PATCH] media: iris: debug: log every HFI session packet and returned CAPTURE buffer (dyndbg only)
+
+Debug aid, not for upstream. dev_dbg() lines, silent unless enabled with
+  echo "module qcom_iris +p" > /proc/dynamic_debug/control
+Needed to find which packet after an unchanged IPSC sends the instance to IRIS_INST_ERROR on #162
+(0148 enters DRC|INPUT_PAUSE, then the state goes 4 -> 5 within 0.2 ms in the same batch, no log line).
+---
+ .../qcom/iris/iris_hfi_gen2_response.c        | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+index facbcfb..2fb05f9 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+@@ -1022,14 +1022,31 @@ static int iris_hfi_gen2_handle_session_response(struct iris_core *core,
+ 		pkt = (u8 *)((u8 *)hdr + sizeof(*hdr));
+ 		for (j = 0; j < hdr->num_packets; j++) {
+ 			packet = (struct iris_hfi_packet *)pkt;
++			if (!i) {
++				u32 *pl = (u32 *)((u8 *)packet + sizeof(*packet));
++
++				dev_dbg(core->dev, "dbgpkt %u/%u type %#x port %#x flags %#x pinfo %#x size %u state %d sub %#x int %d pl %#x %#x %#x %#x %#x %#x\n",
++					j, hdr->num_packets, packet->type, packet->port, packet->flags,
++					packet->payload_info, packet->size, inst->state, inst->sub_state,
++					inst->drc_internal,
++					packet->size >= sizeof(*packet) + 4 ? pl[0] : 0,
++					packet->size >= sizeof(*packet) + 8 ? pl[1] : 0,
++					packet->size >= sizeof(*packet) + 12 ? pl[2] : 0,
++					packet->size >= sizeof(*packet) + 16 ? pl[3] : 0,
++					packet->size >= sizeof(*packet) + 20 ? pl[4] : 0,
++					packet->size >= sizeof(*packet) + 24 ? pl[5] : 0);
++			}
+ 			if (packet->flags & HFI_FW_FLAGS_SESSION_ERROR)
+ 				iris_hfi_gen2_handle_session_error(inst, packet);
+ 
+ 			if (packet->type > range[i].begin && packet->type < range[i].end) {
+ 				dequeue |= (packet->type == HFI_CMD_BUFFER);
+ 				ret = range[i].handle(inst, packet);
+-				if (ret)
++				if (ret) {
++					dev_dbg(core->dev, "dbgfail type %#x port %#x ret %d sub %#x\n",
++						packet->type, packet->port, ret, inst->sub_state);
+ 					iris_inst_change_state(inst, IRIS_INST_ERROR);
++				}
+ 			}
+ 			pkt += packet->size;
+ 		}

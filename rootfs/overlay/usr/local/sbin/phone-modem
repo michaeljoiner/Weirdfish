@@ -1,0 +1,89 @@
+#!/bin/sh
+# phone-modem boot|start|stop|off|status: the cellular modem.
+# boot (phone-cellular.service, at every boot since 2026-11-18): boot it and leave it parked, so ModemManager can see
+# a SIM; with no SIM it stays parked and costs nothing. start puts it online (GPS through phone-locd). The
+# firmware lives outside the kernel's search path (/usr/lib/firmware-modem) and is exposed through
+# /run only after a start, so a modem that crashes the phone can never boot by itself on the next
+# start-up. rmtfs runs read-only (-r): the modem's EFS partitions (modemst1/2, fsg) are never written.
+#
+# stop parks the modem: it stays booted in low-power (airplane) mode and sleeps by itself, as on
+# Android. Shutting the remote processor down (off) leaves the SoC with no AOSS/CX/DDR sleep in every
+# later suspend until a reboot (2026-10-17, issue #246: fresh boot 89 of 90 s asleep, modem parked
+# 85 to 89 s, after a shutdown 0 s), so stop never does that; off is for debugging only.
+# State for the shell and phone-locd: /run/phone-modem.state = online | parked | off.
+set -eu
+SRC=/usr/lib/firmware-modem
+RUN=/run/modemfw
+DIR=$RUN/qcom/sm8475/oneplus/ovaltine
+STATE=/run/phone-modem.state
+rproc() { for r in /sys/class/remoteproc/remoteproc*; do [ "$(cat "$r/name")" = modem ] && echo "$r"; done; }
+R=$(rproc)
+# The DMS service answers a few seconds after the modem is up ("couldn't create client" before that).
+set_mode() { for _ in $(seq 30); do qmicli -d qrtr://0 --dms-set-operating-mode="$1" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
+# Cellular in use: ModemManager runs and its modem has a SIM and is enabled (NetworkManager enables it while the WWAN
+# radio is on). stop then leaves the modem online, so a GPS session ending never cuts calls, texts or data.
+cellular_in_use() {
+  systemctl is-active -q ModemManager || return 1
+  s=$(mmcli -m any -K 2>/dev/null | sed -n 's/^modem.generic.state *: *//p')
+  case "$s" in enabling|enabled|searching|registered|connecting|connected|disconnecting) return 0 ;; esac
+  return 1
+}
+boot_modem() {
+    modprobe ipa                       # data path first, or the modem's watchdog trips
+    mkdir -p "$DIR"; mountpoint -q "$DIR" || mount --bind "$SRC" "$DIR"
+    printf %s "$RUN" > /sys/module/firmware_class/parameters/path
+    systemctl start tqftpserv
+    systemctl is-active -q rmtfs-ro || systemd-run --unit=rmtfs-ro --property=Restart=on-failure /usr/bin/rmtfs -r -P
+    if [ "$(cat "$R/state")" != running ]; then
+      # issue #258: about half of the modem starts lose the kernel's service announcement
+      # ("failed to announce new service": the modem's HELLO beats ours), and the modem then stalls
+      # 40 s in init and crashes. Detect it right after the start and restart the modem at once (what
+      # the crash recovery does 40 s later). Kernel fix: kernel/drafts/modem/.
+      sleep 2
+      for _ in 1 2 3 4; do
+        n0=$(dmesg | grep -c 'failed to announce new service' || true)
+        echo start > "$R/state"
+        sleep 1
+        n1=$(dmesg | grep -c 'failed to announce new service' || true)
+        [ "$n1" -gt "$n0" ] || break
+        logger -t phone-modem "service announcement lost, restarting the modem (#258)"
+        echo stop > "$R/state"; sleep 1
+      done
+    fi
+}
+case "${1:-status}" in
+  boot)
+    boot_modem
+    # A modem that was already online (GPS, cellular) keeps its mode; a fresh one comes up in low-power by itself
+    # only sometimes, so park it unless cellular uses it.
+    if ! cellular_in_use && [ "$(cat "$STATE" 2>/dev/null)" != online ]; then set_mode low-power || true; echo parked > "$STATE"; fi
+    echo "modem $(cat "$R/state") $(cat "$STATE")" ;;
+  start)
+    boot_modem
+    set_mode online || true
+    echo online > "$STATE"
+    echo "modem $(cat "$R/state")" ;;
+  stop)
+    if [ "$(cat "$R/state")" = running ] && cellular_in_use; then
+      echo online > "$STATE"
+      echo "modem kept online (cellular in use)"
+    elif [ "$(cat "$R/state")" = running ]; then
+      set_mode low-power || true
+      echo parked > "$STATE"
+      echo "modem parked (low-power)"
+    else
+      echo off > "$STATE"
+      echo "modem $(cat "$R/state")"
+    fi ;;
+  off)
+    [ "$(cat "$R/state")" = running ] && echo stop > "$R/state" || true
+    systemctl stop rmtfs-ro tqftpserv 2>/dev/null || true
+    mountpoint -q "$DIR" && umount "$DIR" || true
+    printf %s "" > /sys/module/firmware_class/parameters/path
+    echo off > "$STATE"
+    echo "modem $(cat "$R/state") (no deep sleep until a reboot, see issue #246)" ;;
+  status)
+    echo "modem $(cat "$R/state") $(cat "$STATE" 2>/dev/null || echo off)"
+    qmicli -d qrtr://0 --dms-get-operating-mode 2>/dev/null | sed -n 's/.*Mode: //p' | sed 's/^/mode /' ;;
+  *) echo "usage: phone-modem boot|start|stop|off|status" >&2; exit 2 ;;
+esac

@@ -1,0 +1,89 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# gpl-source: the complete corresponding source of what a phone image ships under GPL/LGPL, as one tarball
+# (docs/SOURCE.md: published beside every image). Nothing from backup/, private/ or the firmware directories goes in.
+#
+#   tools/gpl-source [--dry-run]   list what would go in (default; no Docker, a few file reads)
+#   tools/gpl-source --build       write tmp/gpl-source/ovaltine-source-<date>/ and its .tar (kernel tree via Docker,
+#                                  through tools/mac-heavy: git archive of the base commit is a large write)
+#
+# Contents:
+#   linux-<base>.tar.gz     the kernel tree we build on: commit BASE_COMMIT (mainline, 7.3-rc7), git archive
+#   kernel/                 patches/ (applied in order by build-in-container.sh), dts/, src/, dtbo/, ovaltine.config,
+#                           cmdline, layout, build-in-container.sh, and build.sh + docker/Dockerfile (the build recipe)
+#   initramfs/              init and src/ (built into boot.img with BusyBox)
+#   busybox.txt             the exact Ubuntu busybox-static version in the build image and where its source is
+#   packages/               PKGBUILDs and patches of every package in rootfs/pkgs (docs/RELEASE-CHECKLIST.md has the table)
+#   rootfs-pkgs-patches/    patches for the AUR sensor and modem packages (rootfs/pkgs-patches)
+#   assistant/              the voice assistant's prebuilt sherpa-onnx (#347) links espeak-ng (GPL-3.0) into
+#                           libsherpa-onnx-c-api.so: the sherpa-onnx v1.13.8 source and the espeak-ng commit its
+#                           cmake/espeak-ng-for-piper.cmake pins, both checked by sha256
+#   SHA256SUMS, README.txt
+set -euo pipefail
+PORT=$(cd "$(dirname "$0")/.." && pwd)
+BASE_COMMIT=568f67832bd412ad47d8da3e77be9a835aff9986
+MODE=${1:---dry-run}
+# The voice assistant's sherpa-onnx (assistant/build.sh, assistant/pins.sha256) and the espeak-ng inside it.
+SHERPA_V=1.13.8
+SHERPA_SRC_SHA=b0374cc56dbc186d442ae73d5de743bb092470b640c4c50ce7b029044c0c4fa8
+ESPEAK_COMMIT=ed530aa113046142eb5115cf2fc9157854d0ffe1
+ESPEAK_SHA=e4e262cbe34f7fe21f91f1ba3397f2728e1f30eafbae7853f2b753a9ed13f0dd
+case "$MODE" in --dry-run|--build) ;; *) sed -n '3,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2;; esac
+D=$(date +%Y%m%d)
+OUTD=$PORT/tmp/gpl-source/ovaltine-source-$D
+
+PARTS="kernel/patches kernel/dts kernel/src kernel/dtbo kernel/ovaltine.config kernel/cmdline kernel/layout
+kernel/build-in-container.sh build.sh docker/Dockerfile initramfs/init initramfs/src packages rootfs/pkgs-patches"
+echo "base kernel tree: $BASE_COMMIT (git archive from the ovaltine-kbuild volume)"
+for p in $PARTS; do
+  if [ -e "$PORT/$p" ]; then echo "  $p: $(find "$PORT/$p" -type f | wc -l | tr -d ' ') files"; else echo "  $p: MISSING"; fi
+done
+# Patches that are not applied (rejected, superseded, drafts) stay out: the source must match the binary.
+echo "  assistant: sherpa-onnx $SHERPA_V source and espeak-ng ${ESPEAK_COMMIT:0:7} (downloaded on --build, sha256 pinned)"
+echo "  not included: kernel/drafts, kernel/patches-rejected, kernel/patches-superseded, firmware, backup/, private/"
+n=$(ls "$PORT/kernel/patches"/*.patch | wc -l | tr -d ' ')
+echo "kernel patches applied: $n (last $(ls "$PORT/kernel/patches" | tail -1))"
+[ "$MODE" = --build ] || exit 0
+
+rm -rf "$OUTD"; mkdir -p "$OUTD"
+for p in $PARTS; do
+  [ -e "$PORT/$p" ] || continue
+  case "$p" in
+    rootfs/pkgs-patches) dest=rootfs-pkgs-patches ;;
+    *) dest=$p ;;
+  esac
+  mkdir -p "$OUTD/$(dirname "$dest")"; cp -R "$PORT/$p" "$OUTD/$dest"
+done
+# assistant/: kept in tmp/assistant-src between runs, checked every time
+mkdir -p "$PORT/tmp/assistant-src" "$OUTD/assistant"
+getsrc() { # URL FILE SHA256
+  local f="$PORT/tmp/assistant-src/$2"
+  [ -s "$f" ] || { curl -fsSL --retry 3 -o "$f.part" "$1" && mv -f "$f.part" "$f"; } || true
+  [ "$(shasum -a 256 "$f" 2>/dev/null | cut -d' ' -f1)" = "$3" ] || { echo "gpl-source: $2 missing or not $3"; rm -f "$f"; exit 1; }
+  cp "$f" "$OUTD/assistant/$2"
+}
+getsrc "https://github.com/k2-fsa/sherpa-onnx/archive/refs/tags/v$SHERPA_V.tar.gz" "sherpa-onnx-$SHERPA_V.tar.gz" "$SHERPA_SRC_SHA"
+getsrc "https://github.com/csukuangfj/espeak-ng/archive/$ESPEAK_COMMIT.zip" "espeak-ng-$ESPEAK_COMMIT.zip" "$ESPEAK_SHA"
+# packages/: build recipes and patches only, never built binaries or downloaded sources
+find "$OUTD/packages" -type f \( -name '*.pkg.tar.*' -o -name '*.tar.gz' -o -name '*.tar.xz' -o -name '*.zip' \) -delete 2>/dev/null || true
+"$PORT/tools/mac-heavy" run gpl-source -- docker run --rm -v ovaltine-kbuild:/build:ro -v "$OUTD":/x ovaltine-build bash -c "
+  cd /build/linux && git archive --format=tar --prefix=linux-$BASE_COMMIT/ $BASE_COMMIT | gzip -6 > /x/linux-$BASE_COMMIT.tar.gz
+  v=\$(dpkg -s busybox-static | sed -n 's/^Version: //p')
+  printf 'BusyBox in the initramfs: Ubuntu package busybox-static %s (build image ovaltine-build, docker/Dockerfile).\nSource: https://launchpad.net/ubuntu/+source/busybox/%s (orig tarball and Ubuntu patches).\n' \"\$v\" \"\${v#*:}\" > /x/busybox.txt"
+cat > "$OUTD/README.txt" <<EOF
+Corresponding source for the OnePlus 10T Linux port images built from this tree ($(date +%Y-%m-%d)).
+Kernel: extract linux-$BASE_COMMIT.tar.gz, apply kernel/patches/*.patch in order (patch -p1), copy kernel/dts/* to
+arch/arm64/boot/dts/qcom/ and kernel/src/* as kernel/build-in-container.sh does, configure with kernel/ovaltine.config.
+build.sh and kernel/build-in-container.sh are the exact build steps (Docker image from docker/Dockerfile).
+Initramfs: initramfs/init plus initramfs/src, with BusyBox (busybox.txt).
+Packages: makepkg recipes and patches for the packages built for the phone.
+Voice assistant: ~/.local/share/phone/assistant/sherpa is the prebuilt sherpa-onnx v$SHERPA_V linux-aarch64-shared-cpu
+release; its libsherpa-onnx-c-api.so contains espeak-ng (GPL-3.0). assistant/ holds the sherpa-onnx v$SHERPA_V source
+and espeak-ng commit $ESPEAK_COMMIT (the one sherpa-onnx's cmake/espeak-ng-for-piper.cmake fetches); build it with
+sherpa-onnx's own CMake (-DBUILD_SHARED_LIBS=ON) for aarch64 Linux.
+Licences: LICENSE and NOTICE in the port tree.
+EOF
+cp "$PORT/LICENSE" "$PORT/NOTICE" "$OUTD/" 2>/dev/null || true
+( cd "$OUTD" && find . -type f ! -name SHA256SUMS -print0 | xargs -0 shasum -a 256 > SHA256SUMS )
+tar -C "$(dirname "$OUTD")" -cf "$OUTD.tar" "$(basename "$OUTD")"
+echo "GPL_SOURCE_OK $OUTD.tar ($(du -h "$OUTD.tar" | cut -f1))"

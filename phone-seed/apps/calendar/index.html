@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Calendar</title>
+<link rel="stylesheet" href="/theme/fonts.css">
+<link rel="stylesheet" href="/theme/theme.css">
+<link rel="stylesheet" href="/theme/app-kit.css">
+<link rel="stylesheet" href="style.css">
+</head><body>
+<div class="pk-app">
+  <header class="pk-header" id="hdr">
+    <div class="pk-nav">
+      <button id="today" class="pk-tb">Today</button>
+      <span class="pk-nav-title" id="navtitle"></span>
+      <span class="hdr-r">
+        <button id="cals" class="pk-ib" aria-label="Calendars"><i class="g" style="--m:url(ic/cals.png)"></i></button>
+        <button id="add" class="pk-ib pk-accent" aria-label="New event"><i class="g" style="--m:url(ic/add.png)"></i></button>
+      </span>
+    </div>
+    <div class="titlebar">
+      <h1 class="pk-title" id="title">Calendar</h1>
+      <span class="arrows">
+        <button id="prev" class="pk-ib" aria-label="Previous"><i class="g" style="--m:url(ic/prev.png)"></i></button>
+        <button id="next" class="pk-ib" aria-label="Next"><i class="g" style="--m:url(ic/next.png)"></i></button>
+      </span>
+    </div>
+    <div class="pk-seg" id="mode" role="tablist">
+      <button data-v="month" role="tab">Month</button>
+      <button data-v="week" role="tab">Week</button>
+      <button data-v="day" role="tab">Day</button>
+    </div>
+  </header>
+  <main id="view" class="pk-scroll"></main>
+</div>
+<script src="/theme/app-kit.js"></script>
+<script type="module" src="app.js"></script>
+</body></html>

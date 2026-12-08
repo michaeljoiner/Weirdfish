@@ -1,0 +1,23 @@
+From: display lane (2026-10-18)
+Subject: [PATCH] drm/msm/dsi: give ACK errors their own state bit
+
+DRAFT (display lane, issue #382). On top of 0077 (dsi 0003), #129/#130 tree.
+
+DSI_ERR_STATE_ACK is 0, so dsi_ack_err_status() records nothing in
+err_work_state when the peripheral sends an error report. On the OnePlus
+10T every such report was logged as "status=4" (FIFO) only because
+FIFO_STATUS bit 4, which dsi.xml does not name and which is set in every
+sample we have, counts as an error. With its own bit the line reads
+status=44 and says which source fired.
+---
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -86,7 +86,7 @@
+ 	}
+ }
+ 
+-#define DSI_ERR_STATE_ACK			0x0000
++#define DSI_ERR_STATE_ACK			0x0040
+ #define DSI_ERR_STATE_TIMEOUT			0x0001
+ #define DSI_ERR_STATE_DLN0_PHY			0x0002
+ #define DSI_ERR_STATE_FIFO			0x0004

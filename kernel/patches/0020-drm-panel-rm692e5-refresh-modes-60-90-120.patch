@@ -1,0 +1,197 @@
+DRAFT, UNTESTED, NOT COMPILED. D4 rewrite: advertise 120 (preferred), 90 and 60 Hz on the OnePlus 10T panel and
+send the stock refresh register ("fe 40; bd 05|06|00") for the mode being set up. Replaces
+0001-drm-panel-rm692e5-advertise-90-and-60hz-modes.patch (that one read ctx->panel.connector, which does not exist).
+Apply after every file in kernel/patches/ (needs 0004 for the driver and 0014 for the AOD code).
+Mode source: get_modes() keeps the connector pointer; prepare() reads connector->state->crtc->state->adjusted_mode
+(already swapped in when the commit tail calls the panel). Fallback 120 Hz. The AOD idle-mode wait follows the
+refresh (stock lp1 wait 17/23/34 ms). A mode switch is a full modeset (unprepare, prepare, about 0.3 s black).
+---
+--- a/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
++++ b/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
+@@ -26,6 +26,8 @@
+ 
+ #include <drm/display/drm_dsc.h>
+ #include <drm/display/drm_dsc_helper.h>
++#include <drm/drm_connector.h>
++#include <drm/drm_crtc.h>
+ #include <drm/drm_mipi_dsi.h>
+ #include <drm/drm_modes.h>
+ #include <drm/drm_panel.h>
+@@ -43,6 +45,15 @@
+ 	struct mutex aod_lock;
+ 	bool prepared;
+ 	bool aod;
++	/*
++	 * Refresh switching. drm_panel has no mode argument and no connector pointer, so the
++	 * connector handed to get_modes() is kept and its committed CRTC state is read in
++	 * prepare(). bd is the "fe 40; bd <val>" refresh register, aod_wait_ms the idle-mode
++	 * settle time (two frames), both set in prepare() under aod_lock.
++	 */
++	struct drm_connector *connector;
++	u8 bd;
++	unsigned int aod_wait_ms;
+ };
+ 
+ /* Downstream qcom,panel-supply-entries: vddio 1.8 V (pm8350c L12), vci 3.1 V (pm8350c L13) */
+@@ -78,7 +89,8 @@
+  * through page 0xd2 (0x50..0x6f etc, 1.2 version byte, 10 bpc / 10 bpp,
+  * 1080x2412, 540x12 slices, pre-SCR RC values), see NOTES.md.
+  */
+-static void oneplus_boe_rm692e5_init_regs(struct mipi_dsi_multi_context *dsi_ctx)
++static void oneplus_boe_rm692e5_init_regs(struct mipi_dsi_multi_context *dsi_ctx,
++					  u8 refresh_bd)
+ {
+ 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0xf4);
+ 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x00, 0xff);
+@@ -234,7 +246,8 @@
+ 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0x38);
+ 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x18, 0x13);
+ 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0x40);
+-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xbd, 0x05);
++	/* refresh select, stock timing-switch-command: bd 05 = 120 Hz, 06 = 90 Hz, 00 = 60 Hz */
++	mipi_dsi_dcs_write_buffer_multi(dsi_ctx, (const u8[]){ 0xbd, refresh_bd }, 2);
+ 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0xd0);
+ 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x86, 0x14);
+ 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfe, 0xa1);
+@@ -253,14 +266,14 @@
+  * qcom,mdss-dsi-on-command, tail: 05 01 00 00 64 00 01 11 (sleep out, 100 ms
+  * after) and 05 01 00 00 0a 00 01 29 (display on, 10 ms after).
+  */
+-static int oneplus_boe_rm692e5_on(struct oneplus_boe_rm692e5 *ctx)
++static int oneplus_boe_rm692e5_on(struct oneplus_boe_rm692e5 *ctx, u8 refresh_bd)
+ {
+ 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+ 	struct drm_dsc_picture_parameter_set pps;
+ 
+ 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+ 
+-	oneplus_boe_rm692e5_init_regs(&dsi_ctx);
++	oneplus_boe_rm692e5_init_regs(&dsi_ctx, refresh_bd);
+ 
+ 	/*
+ 	 * Downstream sends the PPS and enables compression from the DSI host
+@@ -327,7 +340,8 @@
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb3, 0x50);
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_ENTER_IDLE_MODE);
+-		mipi_dsi_msleep(&dsi_ctx, 17);
++		/* stock lp1 wait: 17 / 23 / 34 ms at 120 / 90 / 60 Hz (two frames) */
++		mipi_dsi_msleep(&dsi_ctx, ctx->aod_wait_ms);
+ 	} else {
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x40);
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x84, 0x24);
+@@ -380,6 +394,33 @@
+ };
+ ATTRIBUTE_GROUPS(oneplus_boe_rm692e5);
+ 
++/*
++ * Pick the refresh register for the mode being set up. prepare() runs from the atomic
++ * commit tail after the new state was swapped in, so the connector's CRTC state already
++ * holds the adjusted mode. 120 Hz is the fallback (no connector yet, no CRTC).
++ */
++static void oneplus_boe_rm692e5_pick_refresh(struct oneplus_boe_rm692e5 *ctx)
++{
++	struct drm_connector *conn = READ_ONCE(ctx->connector);
++	struct drm_crtc *crtc = conn && conn->state ? conn->state->crtc : NULL;
++	int fps = 120;
++
++	if (crtc && crtc->state && crtc->state->adjusted_mode.clock)
++		fps = drm_mode_vrefresh(&crtc->state->adjusted_mode);
++
++	if (fps <= 65) {
++		ctx->bd = 0x00;
++		ctx->aod_wait_ms = 34;
++	} else if (fps <= 95) {
++		ctx->bd = 0x06;
++		ctx->aod_wait_ms = 23;
++	} else {
++		ctx->bd = 0x05;
++		ctx->aod_wait_ms = 17;
++	}
++	dev_dbg(&ctx->dsi->dev, "refresh %d Hz, bd %02x\n", fps, ctx->bd);
++}
++
+ static int oneplus_boe_rm692e5_prepare(struct drm_panel *panel)
+ {
+ 	struct oneplus_boe_rm692e5 *ctx = to_oneplus_boe_rm692e5(panel);
+@@ -401,7 +442,8 @@
+ 	oneplus_boe_rm692e5_reset(ctx);
+ 
+ 	mutex_lock(&ctx->aod_lock);
+-	ret = oneplus_boe_rm692e5_on(ctx);
++	oneplus_boe_rm692e5_pick_refresh(ctx);
++	ret = oneplus_boe_rm692e5_on(ctx, ctx->bd);
+ 	if (!ret) {
+ 		ctx->prepared = true;
+ 		ctx->aod = false;
+@@ -442,12 +484,11 @@
+ }
+ 
+ /*
+- * Downstream timing nodes sdc_fhd_120 / sdc_fhd_90 / sdc_fhd_60. Only the
+- * horizontal front porch differs (9 / 10 / 8). The panel refresh rate is
+- * selected with "fe 40; bd <val>; fe 00" (qcom,mdss-dsi-timing-switch-command:
+- * bd 05 = 120 Hz, 06 = 90 Hz, 00 = 60 Hz); the on-command already contains
+- * the 120 Hz one. drm_panel has no mode switch hook, so only 120 Hz is
+- * advertised until switching is implemented.
++ * Downstream timing nodes sdc_fhd_120 / sdc_fhd_90 / sdc_fhd_60 are identical but for
++ * the 9 / 10 / 8 front porch. The panel refresh rate is selected with
++ * "fe 40; bd <val>; fe 00" (qcom,mdss-dsi-timing-switch-command: bd 05 = 120 Hz,
++ * 06 = 90 Hz, 00 = 60 Hz); the stock on-command differs between the three timings in
++ * that one byte only, and prepare() sends it (see pick_refresh()).
+  *
+  * Command mode has no real porches; msm's DSI host sizes the link from the
+  * mode clock and treats the porches as transfer overhead. It also counts
+@@ -455,7 +496,10 @@
+  * so with the stock porches the link runs about 20% slower than a frame
+  * needs (9 ms per 8.3 ms frame) and the panel scan overtakes the write: a
+  * fixed tear line near the top during motion. A 228 front porch at 120 Hz
+- * gives 1.1 Gbps per lane, stock's qcom,mdss-dsi-panel-clockrate.
++ * gives 1.1 Gbps per lane, stock's qcom,mdss-dsi-panel-clockrate. The same
++ * 228 porch is used at 90 and 60 Hz: the link rate follows the clock, so the
++ * share of each frame spent transferring stays what 120 Hz has (stock keeps
++ * 1.1 Gbps at every rate, which would be faster than needed).
+  */
+ #define OBR_HDISPLAY	1080
+ #define OBR_VDISPLAY	2412
+@@ -482,16 +526,35 @@
+ }
+ 
+ static const struct drm_display_mode oneplus_boe_rm692e5_modes[] = {
+-	OBR_MODE(120, 228),	/* 399300 kHz (stock porch 9), bd 05 */
+-	OBR_MODE(90, 10),	/* 250425 kHz, bd 06, not advertised yet */
+-	OBR_MODE(60, 8),	/* 166650 kHz, bd 00, not advertised yet */
++	OBR_MODE(120, 228),	/* 399300 kHz, bd 05, preferred */
++	OBR_MODE(90, 228),	/* 299475 kHz, bd 06 */
++	OBR_MODE(60, 228),	/* 199650 kHz, bd 00 */
+ };
+ 
+ static int oneplus_boe_rm692e5_get_modes(struct drm_panel *panel,
+ 					 struct drm_connector *connector)
+ {
+-	return drm_connector_helper_get_modes_fixed(connector,
+-						    &oneplus_boe_rm692e5_modes[0]);
++	struct oneplus_boe_rm692e5 *ctx = to_oneplus_boe_rm692e5(panel);
++	int i, n = 0;
++
++	WRITE_ONCE(ctx->connector, connector);
++
++	for (i = 0; i < ARRAY_SIZE(oneplus_boe_rm692e5_modes); i++) {
++		struct drm_display_mode *mode =
++			drm_mode_duplicate(connector->dev, &oneplus_boe_rm692e5_modes[i]);
++
++		if (!mode)
++			break;
++		drm_mode_set_name(mode);
++		if (i == 0)
++			mode->type |= DRM_MODE_TYPE_PREFERRED;
++		drm_mode_probed_add(connector, mode);
++		n++;
++	}
++	connector->display_info.width_mm = 70;
++	connector->display_info.height_mm = 155;
++
++	return n;
+ }
+ 
+ static const struct drm_panel_funcs oneplus_boe_rm692e5_panel_funcs = {

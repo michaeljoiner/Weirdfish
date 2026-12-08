@@ -1,0 +1,20 @@
+# Boot straight into the phone session as phoneuser. When it exits, greetd
+# falls back to a text login on tty1.
+[terminal]
+vt = 1
+
+[default_session]
+command = "agreety --cmd /bin/bash"
+user = "greeter"
+
+# 2026-10-21: start-hyprland runs /usr/local/bin/phone-hyprland in place of Hyprland, so a crash
+# restarts the normal phone session instead of Hyprland's safe mode (up to 3 crashes in 10 minutes,
+# then safe mode).
+# 2026-11-02 (task #7): no AQ_NO_MODIFIERS any more, so aquamarine scans out UBWC (the QCOM compressed modifier the
+# DPU planes offer). AQ_NO_MODIFIERS=1 (linear) stayed from the 2026-10-16 icon-flash hunt and was not its cause;
+# the A/B of 2026-11-01 (logs/day/media-1101.md "Task #7") found no flash, frame, error or screencopy difference.
+# Back to linear: put "env AQ_NO_MODIFIERS=1 " before start-hyprland, then reboot (or tmp/media/ubwc.sh off: a plain
+# greetd restart does not rerun this session while /run/greetd.run exists).
+[initial_session]
+command = "start-hyprland --path /usr/local/bin/phone-hyprland"
+user = "phoneuser"

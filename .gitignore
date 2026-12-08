@@ -1,0 +1,41 @@
+# Build output and scratch
+tmp/
+out*/
+**/out/
+*.log
+__pycache__/
+*.pyc
+.ruff_cache/
+.pytest_cache/
+.venv/
+node_modules/
+.DS_Store
+*.o
+*.ko
+*.mod.c
+*.pkg.tar.*
+
+# Images and downloads: release files are GitHub release assets, never commits
+*.img
+*.img.*
+*.sparse
+*.zst
+*.zst.part*
+SHA256SUMS
+weirdfish-*.mp4
+
+# Your phone's own firmware and identity: never commit these. The few redistributable firmware files under
+# initramfs/firmware/ are tracked on purpose (see NOTICE); add anything new there only after a licence check.
+/firmware/
+/firmware-owner/
+/backup/
+rootfs/firmware-modem/
+rootfs/phone-stock/
+*.mbn
+*.mdt
+*.b[0-9][0-9]
+*.elf
+persist*/
+modemst*
+fsg*
+*imei*

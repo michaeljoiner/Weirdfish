@@ -1,0 +1,262 @@
+#!/usr/bin/python3 -I
+# phone-crashd (passcode, #120): records app and service crashes for Settings > Privacy > Diagnostics.
+# Follows the journal (journalctl -f with matches, so it sleeps until one of these is logged) and writes one record per
+# crash to /var/lib/phone-crash/app/<ISO>-<name>.json (format v1, tmp/passcode/diag120/FORMAT.md; Agent 30's #119
+# collector writes the reboot records next to it). Sources:
+#   - a core dump (systemd-coredump): kind "app", or "service" when it came from a unit's main process;
+#   - a unit that failed (signal, core dump, watchdog, the OOM killer; an exit code only for long-running services);
+#   - systemd-oomd killing a unit for memory pressure;
+#   - a web view that ended (phone-shell / phone-locker log "web process ended (<reason>)"): kind "renderer".
+# One crash often logs twice (the core, then the unit failing): those merge. A unit crashing again within 10 minutes
+# adds to the same record ("count") instead of filling the list. The newest 50 records are kept.
+# It remembers the journal cursor, so a crash logged while it was down (or just before a freeze) is still recorded.
+import json, os, re, signal, subprocess, sys, time
+from datetime import datetime, timezone
+
+DIR = os.environ.get("CRASHD_DIR", "/var/lib/phone-crash/app")
+CURSOR = os.path.join(DIR, ".cursor")
+KEEP = 50
+MERGE_S = 10 * 60        # the same thing crashing again within this joins its record
+PAIR_S = 5               # a core and its unit's failure within this are one crash
+
+COREDUMP = "fc2e22bc6ee647b6b90729ab34a250b1"
+UNIT_FAILED = "d9b373ed55a64feb8242e02dbe79a49c"
+UNIT_EXIT = "98e322203f7a4ed290d09fe03c09fe15"
+OOMD_KILL = "d989611b15e44c9dbf31e3c81256e4ed"
+OOM_KILL = "fe6faa94e7774663a0da52717891d8ef"
+WEBVIEW_UNITS = {"phone-shell.service": "shell", "phone-locker.service": "lock"}
+WEBVIEW_RE = re.compile(r"web process ended(?: \((\w[\w-]*)\))?")
+ALWAYS = {"signal", "core-dump", "watchdog", "oom-kill"}     # UNIT_RESULT values that are a crash for any unit
+SELF = "phone-crashd.service"
+# logind: "The system will reboot now!" / "System is rebooting." (or powering off). Everything a boot logs after these is
+# the session and services being stopped (a burst of exit 1 failures and portal crashes), not crashes.
+SHUTDOWN_IDS = ("9e706627", "98268866")
+
+
+def signame(v):
+    v = str(v or "")
+    if v.startswith("SIG"):
+        return v
+    try:
+        return signal.Signals(int(v)).name
+    except ValueError:
+        return "SIG" + v
+    except Exception:
+        return "SIG" + v
+
+
+def log(*a):
+    print("crashd:", *a, file=sys.stderr, flush=True)
+
+
+def iso(us):
+    return datetime.fromtimestamp(int(us) / 1e6, timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def safe(s):
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", s or "unknown").strip("-")[:60] or "unknown"
+
+
+def short_unit(u):
+    # "app-desktop:steam-bigpicture-1234.scope" -> "steam-bigpicture"; "phone-server.service" -> "phone-server"
+    u = re.sub(r"\.(service|scope|socket|timer)$", "", u or "")
+    u = re.sub(r"^app-(?:desktop:|flatpak-|gnome-)?", "", u) if u.startswith("app-") else u
+    return re.sub(r"-[0-9a-f]{6,}$|-\d+$|@.*$", "", u) or u
+
+
+def wanted_exit(unit):
+    # an exit code is a crash only for a long-running service: not a template instance (phone-pin@...), not a
+    # transient systemd-run unit, not a scope (a stopped app's scope is the 5 s stop, #351d608)
+    return unit.endswith(".service") and "@" not in unit and not unit.startswith("run-") and unit != SELF
+
+
+class Recorder:
+    def __init__(self):
+        os.makedirs(DIR, mode=0o755, exist_ok=True)
+        self.exits = {}       # unit -> (code, status) from its last "Main process exited"
+        self.recent = {}      # merge key -> (path, record)
+        self.down = set()     # boots that began shutting down
+        self.last_t = 0       # the newest entry's time: merging goes by journal time, so a catch-up replay merges too
+
+    def write(self, rec):
+        key = (rec["kind"], rec["name"], rec.get("unit") or rec.get("exe") or "")
+        t = rec["_t"]
+        self.last_t = max(self.last_t, t)
+        # the core already recorded this unit's failure (or the other way round): one crash
+        for (k, (p, old)) in list(self.recent.items()):
+            if abs(t - old["_t"]) <= PAIR_S and rec.get("unit") and rec.get("unit") == old.get("unit") and p:
+                for f in ("signal", "exit", "core", "exe", "cause"):
+                    if old.get(f) in (None, "") and rec.get(f) not in (None, ""):
+                        old[f] = rec[f]
+                if rec["kind"] == "service" and old["kind"] != "service":
+                    # the unit failed right after the core: its main process crashed. File it under the unit's name
+                    # and merge key, so the next crash of this service joins it.
+                    old["kind"], old["name"] = "service", rec["name"]
+                    del self.recent[k]
+                    np = self.path(old)
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+                    p = np
+                    self.recent[(old["kind"], old["name"], old.get("unit") or "")] = (p, old)
+                self.save(p, old)
+                return
+        prev = self.recent.get(key)
+        if prev and t - prev[1]["_t"] <= MERGE_S:
+            p, old = prev
+            old["count"] = old.get("count", 1) + 1
+            old["ended"] = rec["ended"]
+            old["_t"] = t
+            for f in ("signal", "exit", "core", "cause"):
+                if rec.get(f) not in (None, ""):
+                    old[f] = rec[f]
+            self.save(p, old)
+            return
+        p = self.path(rec)
+        self.recent[key] = (p, rec)
+        self.save(p, rec)
+        self.prune()
+        log("recorded", os.path.basename(p), rec["kind"], rec.get("signal") or rec.get("exit") or rec.get("cause") or "")
+
+    def path(self, rec):
+        stem = "%s-%s" % (rec["ended"].replace(":", "")[:17], safe(rec["name"]))
+        p, n = os.path.join(DIR, stem + ".json"), 1
+        while os.path.exists(p):
+            n += 1
+            p = os.path.join(DIR, "%s-%d.json" % (stem, n))
+        return p
+
+    def save(self, p, rec):
+        out = {k: v for k, v in rec.items() if not k.startswith("_")}
+        tmp = p + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(out, f, separators=(",", ":"))
+            f.write("\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, p)
+
+    def prune(self):
+        files = sorted(f for f in os.listdir(DIR) if f.endswith(".json"))
+        for f in files[:-KEEP]:
+            try:
+                os.remove(os.path.join(DIR, f))
+            except OSError:
+                pass
+        alive = {os.path.join(DIR, f) for f in files[-KEEP:]}
+        self.recent = {k: v for k, v in self.recent.items() if v[0] in alive and self.last_t - v[1]["_t"] < 3600}
+
+    def base(self, e, kind, name):
+        return {"v": 1, "kind": kind, "name": name, "exe": None, "signal": None, "exit": None, "core": None,
+                "ended": iso(e["__REALTIME_TIMESTAMP"]), "boot": e.get("_BOOT_ID"),
+                "_t": int(e["__REALTIME_TIMESTAMP"]) / 1e6}
+
+    def entry(self, e):
+        mid = e.get("MESSAGE_ID") or ""
+        if e.get("SYSLOG_IDENTIFIER") == "systemd-logind":
+            if mid.startswith(SHUTDOWN_IDS):
+                self.down.add(e.get("_BOOT_ID"))
+            return
+        if e.get("_BOOT_ID") in self.down:
+            return
+        unit = e.get("UNIT") or e.get("USER_UNIT") or ""
+        if mid == UNIT_EXIT:
+            self.exits[unit] = (e.get("EXIT_CODE"), e.get("EXIT_STATUS"))
+            return
+        if mid == COREDUMP:
+            cu = e.get("COREDUMP_USER_UNIT") or e.get("COREDUMP_UNIT") or ""     # user@1000.service holds every user unit
+            exe = e.get("COREDUMP_EXE") or ""
+            # an app until its unit fails right after (then its main process crashed: a service); a child the unit
+            # started (grim from the shell) leaves the unit running and stays an app under its own name
+            r = self.base(e, "app", os.path.basename(exe) or e.get("COREDUMP_COMM"))
+            r.update(exe=exe or None, signal=e.get("COREDUMP_SIGNAL_NAME") or signame(e.get("COREDUMP_SIGNAL")),
+                     core=e.get("COREDUMP_PID"), unit=cu or None)
+            self.write(r)
+            return
+        if mid == UNIT_FAILED:
+            res = e.get("UNIT_RESULT", "")
+            if unit == SELF or not (res in ALWAYS or (res == "exit-code" and wanted_exit(unit))):
+                return
+            code, status = self.exits.pop(unit, (None, None))
+            kind = "app" if unit.endswith(".scope") else "service"
+            r = self.base(e, kind, short_unit(unit))
+            r["unit"] = unit
+            if res == "oom-kill":
+                r["cause"] = "memory"
+            elif res == "watchdog":
+                r["cause"] = "watchdog"
+            if code in ("killed", "dumped") and status:
+                r["signal"] = signame(status)
+            elif code == "exited" and status is not None:
+                try:
+                    r["exit"] = int(status)
+                except ValueError:
+                    r["exit"] = status
+            self.write(r)
+            return
+        if mid in (OOMD_KILL, OOM_KILL):
+            r = self.base(e, "app" if unit.endswith(".scope") else "service", short_unit(unit))
+            r.update(unit=unit or None, cause="memory")
+            self.write(r)
+            return
+        su = e.get("_SYSTEMD_USER_UNIT") or e.get("_SYSTEMD_UNIT") or ""
+        if su in WEBVIEW_UNITS:
+            m = WEBVIEW_RE.search(e.get("MESSAGE") or "")
+            if m:
+                r = self.base(e, "renderer", WEBVIEW_UNITS[su])
+                r.update(unit=su, cause=(m.group(1) or "ended").replace("-", "_"))
+                self.write(r)
+
+
+def journal_args():
+    a = ["journalctl", "-f", "-o", "json", "--no-pager", "--output-fields=" + ",".join([
+        "MESSAGE", "MESSAGE_ID", "UNIT", "USER_UNIT", "UNIT_RESULT", "EXIT_CODE", "EXIT_STATUS",
+        "COREDUMP_EXE", "COREDUMP_COMM", "COREDUMP_PID", "COREDUMP_SIGNAL", "COREDUMP_SIGNAL_NAME", "COREDUMP_UNIT",
+        "COREDUMP_USER_UNIT", "_SYSTEMD_USER_UNIT", "_SYSTEMD_UNIT", "SYSLOG_IDENTIFIER", "_BOOT_ID"])]
+    try:
+        with open(CURSOR) as f:
+            c = f.read().strip()
+        a += ["--after-cursor", c] if c else ["-b", "-n", "all"]
+    except OSError:
+        a += ["-b", "-n", "all"]
+    # matches: each group is OR'd ("+"); a crash message from systemd, or a line from a web view's unit
+    groups = [["MESSAGE_ID=" + m] for m in (COREDUMP, UNIT_FAILED, UNIT_EXIT, OOMD_KILL, OOM_KILL)]
+    groups += [["_SYSTEMD_USER_UNIT=" + u] for u in WEBVIEW_UNITS]
+    groups += [["SYSLOG_IDENTIFIER=systemd-logind"]]                  # the shutdown messages (low volume)
+    for i, g in enumerate(groups):
+        a += (["+"] if i else []) + g
+    return a
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--stdin":       # tests: journal JSON lines on stdin, no cursor
+        rec = Recorder()
+        for line in sys.stdin:
+            if line.strip():
+                rec.entry(json.loads(line))
+        return
+    rec = Recorder()
+    p = subprocess.Popen(journal_args(), stdout=subprocess.PIPE, text=True, bufsize=1)
+    last_c = 0
+    for line in p.stdout:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        try:
+            rec.entry(e)
+        except Exception as ex:                             # one odd entry must not stop the recorder
+            log("skipped an entry:", type(ex).__name__, ex)
+        c = e.get("__CURSOR")
+        # the web view units log a lot; keep the cursor fresh without writing for every line
+        if c and (e.get("MESSAGE_ID") or time.time() - last_c > 30):
+            tmp = CURSOR + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(c)
+            os.replace(tmp, CURSOR)
+            last_c = time.time()
+    sys.exit(p.wait() or 1)
+
+
+if __name__ == "__main__":
+    main()

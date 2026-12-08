@@ -1,0 +1,272 @@
+From: wifi lane <wifi@ovaltine>
+Subject: [PATCH] wifi: ath11k: recover from a PCIe link down
+
+ath11k has no PCI error handlers. When the link to the device goes down
+the PCI core logs "can't recover (no error_detected callback)", ends in
+"device recovery failed", and the interface stays up with every WMI
+command timing out until a reboot. On a OnePlus 10T (WCN6855 hw2.1) that
+followed every Link Down seen so far (two in 65 boots, both with ASPM L1.2
+enabled).
+
+Add error_detected, slot_reset and resume:
+- error_detected stops all BAR access (a new ATH11K_FLAG_PCI_LINK_DOWN,
+  tested in ath11k_pcic_read32/write32/read and the MHI register ops) and
+  waits for accesses already in flight with synchronize_rcu(). On Qualcomm
+  hosts the Root Port reset that follows turns the controller off, and an
+  access to the BAR in that window can stall the bus.
+- slot_reset restores config space (the device was reset) and the
+  register window, then clears the flag.
+- resume queues the reset work that recovers a firmware crash: power the
+  device down and up again, reload the firmware, replay the configuration.
+ath11k_core_reset() ignores requests while the link is down (a WMI
+timeout can queue one in that window); resume queues it again.
+
+Draft (wifi lane, 2026-10-18, issue #409). Needs 0004 for the Root Port
+reset to run at all on WCN6855. Not compiled, not tested.
+---
+diff --git a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/wireless/ath/ath11k/core.c
+index 9a3eb9e..f9f0170 100644
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -2578,6 +2578,14 @@ static void ath11k_core_reset(struct work_struct *work)
+ 		return;
+ 	}
+ 
++	/* The PCI link is down and register access is stopped; the PCI error
++	 * handlers queue this work again once the link is back.
++	 */
++	if (test_bit(ATH11K_FLAG_PCI_LINK_DOWN, &ab->dev_flags)) {
++		ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset deferred, pci link down\n");
++		return;
++	}
++
+ 	/* Sometimes the recovery will fail and then the next all recovery fail,
+ 	 * this is to avoid infinite recovery since it can not recovery success.
+ 	 */
+diff --git a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/ath11k/core.h
+index 2e86833..6a56d2b 100644
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -288,6 +288,7 @@ enum ath11k_dev_flags {
+ 	ATH11K_FLAG_DEVICE_INIT_DONE,
+ 	ATH11K_FLAG_MULTI_MSI_VECTORS,
+ 	ATH11K_FLAG_FTM_SEGMENTED,
++	ATH11K_FLAG_PCI_LINK_DOWN,
+ };
+ 
+ enum ath11k_monitor_flags {
+diff --git a/drivers/net/wireless/ath/ath11k/mhi.c b/drivers/net/wireless/ath/ath11k/mhi.c
+index a6c9ff1..6b10a81 100644
+--- a/drivers/net/wireless/ath/ath11k/mhi.c
++++ b/drivers/net/wireless/ath/ath11k/mhi.c
+@@ -295,20 +295,36 @@ static void ath11k_mhi_op_status_cb(struct mhi_controller *mhi_cntrl,
+ 	ab_pci->mhi_pre_cb = cb;
+ }
+ 
++/* Same rule as ath11k_pcic_read32/write32: no access while the link is down */
+ static int ath11k_mhi_op_read_reg(struct mhi_controller *mhi_cntrl,
+ 				  void __iomem *addr,
+ 				  u32 *out)
+ {
+-	*out = readl(addr);
++	struct ath11k_base *ab = dev_get_drvdata(mhi_cntrl->cntrl_dev);
++	int ret = 0;
+ 
+-	return 0;
++	rcu_read_lock();
++	if (unlikely(test_bit(ATH11K_FLAG_PCI_LINK_DOWN, &ab->dev_flags))) {
++		*out = U32_MAX;
++		ret = -EIO;
++	} else {
++		*out = readl(addr);
++	}
++	rcu_read_unlock();
++
++	return ret;
+ }
+ 
+ static void ath11k_mhi_op_write_reg(struct mhi_controller *mhi_cntrl,
+ 				    void __iomem *addr,
+ 				    u32 val)
+ {
+-	writel(val, addr);
++	struct ath11k_base *ab = dev_get_drvdata(mhi_cntrl->cntrl_dev);
++
++	rcu_read_lock();
++	if (likely(!test_bit(ATH11K_FLAG_PCI_LINK_DOWN, &ab->dev_flags)))
++		writel(val, addr);
++	rcu_read_unlock();
+ }
+ 
+ static int ath11k_mhi_read_addr_from_dt(struct mhi_controller *mhi_ctrl)
+diff --git a/drivers/net/wireless/ath/ath11k/pci.c b/drivers/net/wireless/ath/ath11k/pci.c
+index a163168..eb7030d 100644
+--- a/drivers/net/wireless/ath/ath11k/pci.c
++++ b/drivers/net/wireless/ath/ath11k/pci.c
+@@ -1286,6 +1286,77 @@ static __maybe_unused int ath11k_pci_pm_resume_early(struct device *dev)
+ 	return ret;
+ }
+ 
++/*
++ * PCI error recovery. On a Link Down the PCI core calls error_detected with a
++ * frozen channel, resets the Root Port (on Qualcomm hosts a full controller
++ * re-init with PERST#, which also power cycles the device), then calls
++ * slot_reset and resume. The device comes back at its power-on state, so the
++ * firmware has to be loaded again: resume queues the same reset work that
++ * recovers a firmware crash. Without these handlers the core gives up ("no
++ * error_detected callback") and Wi-Fi stays dead until a reboot.
++ */
++static pci_ers_result_t ath11k_pci_error_detected(struct pci_dev *pdev,
++						  pci_channel_state_t state)
++{
++	struct ath11k_base *ab = pci_get_drvdata(pdev);
++
++	if (state == pci_channel_io_normal)
++		return PCI_ERS_RESULT_CAN_RECOVER;
++
++	ath11k_warn(ab, "pci link lost (channel state %d), stopping device access\n",
++		    state);
++
++	/* No BAR access from here on (ath11k_pcic_read32/write32 and the MHI
++	 * register ops test the flag under RCU); wait for any access that
++	 * started before the flag was set.
++	 */
++	set_bit(ATH11K_FLAG_PCI_LINK_DOWN, &ab->dev_flags);
++	synchronize_rcu();
++
++	if (state == pci_channel_io_perm_failure)
++		return PCI_ERS_RESULT_DISCONNECT;
++
++	return PCI_ERS_RESULT_NEED_RESET;
++}
++
++static pci_ers_result_t ath11k_pci_slot_reset(struct pci_dev *pdev)
++{
++	struct ath11k_base *ab = pci_get_drvdata(pdev);
++	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
++
++	/* Config space is at its reset values: BAR, MSI and command register */
++	pci_restore_state(pdev);
++	pci_save_state(pdev);
++
++	clear_bit(ATH11K_FLAG_PCI_LINK_DOWN, &ab->dev_flags);
++
++	/* The window register reset too; make it match the cached window */
++	if (ab->hw_params.static_window_map)
++		ath11k_pci_select_static_window(ab_pci);
++	else
++		ath11k_pci_restore_window(ab);
++
++	return PCI_ERS_RESULT_RECOVERED;
++}
++
++static void ath11k_pci_error_resume(struct pci_dev *pdev)
++{
++	struct ath11k_base *ab = pci_get_drvdata(pdev);
++
++	ath11k_warn(ab, "pci link back, restarting the device\n");
++
++	spin_lock_bh(&ab->base_lock);
++	if (!test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags))
++		queue_work(ab->workqueue_aux, &ab->reset_work);
++	spin_unlock_bh(&ab->base_lock);
++}
++
++static const struct pci_error_handlers ath11k_pci_err_handler = {
++	.error_detected = ath11k_pci_error_detected,
++	.slot_reset = ath11k_pci_slot_reset,
++	.resume = ath11k_pci_error_resume,
++};
++
+ static const struct dev_pm_ops __maybe_unused ath11k_pci_pm_ops = {
+ 	SET_SYSTEM_SLEEP_PM_OPS(ath11k_pci_pm_suspend,
+ 				ath11k_pci_pm_resume)
+@@ -1299,6 +1370,7 @@ static struct pci_driver ath11k_pci_driver = {
+ 	.probe = ath11k_pci_probe,
+ 	.remove = ath11k_pci_remove,
+ 	.shutdown = ath11k_pci_shutdown,
++	.err_handler = &ath11k_pci_err_handler,
+ #ifdef CONFIG_PM
+ 	.driver.pm = &ath11k_pci_pm_ops,
+ #endif
+diff --git a/drivers/net/wireless/ath/ath11k/pcic.c b/drivers/net/wireless/ath/ath11k/pcic.c
+index 2259adc..6d91ab3 100644
+--- a/drivers/net/wireless/ath/ath11k/pcic.c
++++ b/drivers/net/wireless/ath/ath11k/pcic.c
+@@ -163,12 +163,26 @@ int ath11k_pcic_init_msi_config(struct ath11k_base *ab)
+ }
+ EXPORT_SYMBOL(ath11k_pcic_init_msi_config);
+ 
++/*
++ * While the PCI link is down (ATH11K_FLAG_PCI_LINK_DOWN, set by the PCI error
++ * handlers) the host may turn the controller off to reset the Root Port, and
++ * an access to the BAR then can stall the bus. The flag is tested inside an
++ * RCU read-side section next to the access, and the error handler waits with
++ * synchronize_rcu() after setting it, so no access is in flight once the
++ * handler returns.
++ */
+ static void __ath11k_pcic_write32(struct ath11k_base *ab, u32 offset, u32 value)
+ {
++	rcu_read_lock();
++	if (unlikely(test_bit(ATH11K_FLAG_PCI_LINK_DOWN, &ab->dev_flags)))
++		goto out;
++
+ 	if (offset < ATH11K_PCI_WINDOW_START)
+ 		iowrite32(value, ab->mem  + offset);
+ 	else
+ 		ab->pci.ops->window_write32(ab, offset, value);
++out:
++	rcu_read_unlock();
+ }
+ 
+ void ath11k_pcic_write32(struct ath11k_base *ab, u32 offset, u32 value)
+@@ -176,6 +190,9 @@ void ath11k_pcic_write32(struct ath11k_base *ab, u32 offset, u32 value)
+ 	int ret = 0;
+ 	bool wakeup_required;
+ 
++	if (unlikely(test_bit(ATH11K_FLAG_PCI_LINK_DOWN, &ab->dev_flags)))
++		return;
++
+ 	/* for offset beyond BAR + 4K - 32, may
+ 	 * need to wakeup the device to access.
+ 	 */
+@@ -193,12 +210,18 @@ EXPORT_SYMBOL(ath11k_pcic_write32);
+ 
+ static u32 __ath11k_pcic_read32(struct ath11k_base *ab, u32 offset)
+ {
+-	u32 val;
++	u32 val = U32_MAX;
++
++	rcu_read_lock();
++	if (unlikely(test_bit(ATH11K_FLAG_PCI_LINK_DOWN, &ab->dev_flags)))
++		goto out;
+ 
+ 	if (offset < ATH11K_PCI_WINDOW_START)
+ 		val = ioread32(ab->mem + offset);
+ 	else
+ 		val = ab->pci.ops->window_read32(ab, offset);
++out:
++	rcu_read_unlock();
+ 
+ 	return val;
+ }
+@@ -209,6 +232,9 @@ u32 ath11k_pcic_read32(struct ath11k_base *ab, u32 offset)
+ 	u32 val;
+ 	bool wakeup_required;
+ 
++	if (unlikely(test_bit(ATH11K_FLAG_PCI_LINK_DOWN, &ab->dev_flags)))
++		return U32_MAX;
++
+ 	/* for offset beyond BAR + 4K - 32, may
+ 	 * need to wakeup the device to access.
+ 	 */
+@@ -233,6 +259,9 @@ int ath11k_pcic_read(struct ath11k_base *ab, void *buf, u32 start, u32 end)
+ 	u32 *data = buf;
+ 	u32 i;
+ 
++	if (unlikely(test_bit(ATH11K_FLAG_PCI_LINK_DOWN, &ab->dev_flags)))
++		return -EIO;
++
+ 	/* for offset beyond BAR + 4K - 32, may
+ 	 * need to wakeup the device to access.
+ 	 */

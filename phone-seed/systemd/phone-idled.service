@@ -1,0 +1,20 @@
+[Unit]
+StartLimitIntervalSec=0
+Description=Screen timeout, doze (suspend after screen off) and automatic battery saver
+PartOf=graphical-session.target
+After=phone-server.service
+
+[Service]
+ExecStart=/usr/bin/python3 %h/phone/shell/idled.py
+Restart=always
+RestartSec=5
+# Never give up after a crash loop (no start limit: the default 5 starts in 10 s would leave it dead until
+# reboot, #80), but back off to 30 s between tries while it keeps failing.
+RestartSteps=5
+RestartMaxDelaySec=30
+# Small and mostly asleep: keep it out of the way of the foreground
+Nice=5
+MemoryMax=64M
+
+[Install]
+WantedBy=graphical-session.target

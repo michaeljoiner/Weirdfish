@@ -1,0 +1,253 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 22:00:00 -0700
+Subject: [PATCH] thermal: qcom: add a PMIC5 battery current limit level
+ monitor
+
+The PM8350B and PM8350C BCL blocks (stock DT: qcom,bcl-v5 at 0x4700 on
+SID 3 and SID 2, peripheral 0x47 interrupts 0-2) raise one interrupt per
+supply voltage level. Stock pauses cpu5, then cpu6-7, and caps the GPU on
+these levels; mainline has no driver for the block (7.3-rc7 tree).
+
+Expose each level as a thermal sensor that reads 1 while the level is
+asserted (status register 0x08, bit n = level n) or was asserted since the
+last read, so a passive trip at 1 in the DT drives cooling maps. Interrupt
+driven, no polling while idle (the zone polls only while its trip is
+crossed). Programs no threshold; logs the firmware's thresholds at probe
+(0x46 monitor enable bit 7, 0x48 ADC low, 0x49/0x4a comparators) and turns
+the monitor on only with enable=1. Register meanings decoded from the
+phone's own stock module for hardware facts; the code is new.
+
+Draft (issue #429), module-only W=1 compile clean against the #141
+tree. Not booted.
+---
+ drivers/thermal/qcom/Kconfig         |  11 ++
+ drivers/thermal/qcom/Makefile        |   1 +
+ drivers/thermal/qcom/qcom-pmic-bcl.c | 197 +++++++++++++++++++++++++++
+ 3 files changed
+diff -ruN a/drivers/thermal/qcom/Kconfig b/drivers/thermal/qcom/Kconfig
+--- a/drivers/thermal/qcom/Kconfig	2026-10-18 21:39:50
++++ b/drivers/thermal/qcom/Kconfig	2026-10-18 21:40:03
+@@ -65,3 +65,14 @@
+ 	  input from temperature and current sensors.  On many newer Qualcomm SoCs
+ 	  LMh is configured in the firmware and this feature need not be enabled.
+ 	  However, on certain SoCs like sdm845 LMh has to be configured from kernel.
++
++config QCOM_PMIC_BCL
++	tristate "Qualcomm PMIC5 battery current limit level monitor"
++	depends on OF && SPMI && THERMAL_OF
++	select REGMAP_SPMI
++	help
++	  This enables the battery current limit (BCL) level monitor of
++	  Qualcomm PMIC5 PMICs such as PM8350B and PM8350C. Each of the three
++	  supply voltage levels shows up as a thermal sensor that reads 1 while
++	  the level is asserted, so thermal zones can cap the CPUs and the GPU
++	  during a supply droop.
+diff -ruN a/drivers/thermal/qcom/Makefile b/drivers/thermal/qcom/Makefile
+--- a/drivers/thermal/qcom/Makefile	2026-10-18 21:39:50
++++ b/drivers/thermal/qcom/Makefile	2026-10-18 21:40:03
+@@ -8,3 +8,4 @@
+ obj-$(CONFIG_QCOM_SPMI_MBG_TM) += qcom-spmi-mbg-tm.o
+ obj-$(CONFIG_QCOM_SPMI_TEMP_ALARM)	+= qcom-spmi-temp-alarm.o
+ obj-$(CONFIG_QCOM_LMH)		+= lmh.o
++obj-$(CONFIG_QCOM_PMIC_BCL)	+= qcom-pmic-bcl.o
+diff -ruN a/drivers/thermal/qcom/qcom-pmic-bcl.c b/drivers/thermal/qcom/qcom-pmic-bcl.c
+--- a/drivers/thermal/qcom/qcom-pmic-bcl.c	1969-12-31 16:00:00
++++ b/drivers/thermal/qcom/qcom-pmic-bcl.c	2026-10-18 21:40:03
+@@ -0,0 +1,197 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm PMIC5 battery current limit (BCL) level monitor.
++ *
++ * On SM8450/SM8475 phones the PM8350B block watches the battery voltage and
++ * the PM8350C block watches VPH_PWR. Each compares its supply against three
++ * thresholds that the boot firmware programs and raises one interrupt per
++ * level. Every level is a thermal sensor here: it reads 1 while the level is
++ * asserted (or when it was asserted since the previous read) and 0 otherwise,
++ * so a device tree thermal zone with a passive trip at 1 can cap the CPUs and
++ * the GPU while the supply droops.
++ *
++ * The driver programs no threshold. It logs the thresholds it finds at probe
++ * and turns the monitor on only when asked (enable=1), because the boot
++ * firmware may already have done so.
++ */
++
++#include <linux/atomic.h>
++#include <linux/bitops.h>
++#include <linux/interrupt.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/thermal.h>
++
++#define BCL_STATUS		0x08	/* real-time status, bit n = level n */
++#define BCL_MONITOR_EN		0x46
++#define  BCL_MONITOR_EN_BIT	BIT(7)
++#define BCL_VBAT_ADC_LOW	0x48	/* 49.827 mV per step */
++#define BCL_VBAT_COMP_LOW	0x49	/* 2250 mV + 25 mV per step */
++#define BCL_VBAT_COMP_TLOW	0x4a	/* 2250 mV + 25 mV per step */
++
++#define BCL_LEVELS		3
++
++static bool enable;
++module_param(enable, bool, 0444);
++MODULE_PARM_DESC(enable, "Turn the BCL monitor on at probe if it is off");
++
++struct bcl;
++
++struct bcl_level {
++	struct bcl *bcl;
++	struct thermal_zone_device *tz;
++	unsigned int idx;
++	atomic_t seen;
++};
++
++struct bcl {
++	struct device *dev;
++	struct regmap *map;
++	u32 base;
++	struct bcl_level lvl[BCL_LEVELS];
++};
++
++static const char * const bcl_irq_names[BCL_LEVELS] = {
++	"bcl-lvl0", "bcl-lvl1", "bcl-lvl2",
++};
++
++static int bcl_get_temp(struct thermal_zone_device *tz, int *temp)
++{
++	struct bcl_level *l = thermal_zone_device_priv(tz);
++	unsigned int val;
++	int seen, ret;
++
++	ret = regmap_read(l->bcl->map, l->bcl->base + BCL_STATUS, &val);
++	if (ret)
++		return ret;
++
++	/* A droop shorter than the interrupt latency still counts once. */
++	seen = atomic_xchg(&l->seen, 0);
++	*temp = ((val & BIT(l->idx)) || seen) ? 1 : 0;
++
++	return 0;
++}
++
++static const struct thermal_zone_device_ops bcl_tz_ops = {
++	.get_temp = bcl_get_temp,
++};
++
++static irqreturn_t bcl_irq(int irq, void *data)
++{
++	struct bcl_level *l = data;
++
++	atomic_set(&l->seen, 1);
++	thermal_zone_device_update(l->tz, THERMAL_EVENT_UNSPECIFIED);
++
++	return IRQ_HANDLED;
++}
++
++static unsigned int bcl_comp_mv(unsigned int raw)
++{
++	return min(2250 + 25 * raw, 3600U);
++}
++
++static void bcl_log_state(struct bcl *bcl)
++{
++	unsigned int en, adc, low, tlow, st;
++
++	if (regmap_read(bcl->map, bcl->base + BCL_MONITOR_EN, &en) ||
++	    regmap_read(bcl->map, bcl->base + BCL_VBAT_ADC_LOW, &adc) ||
++	    regmap_read(bcl->map, bcl->base + BCL_VBAT_COMP_LOW, &low) ||
++	    regmap_read(bcl->map, bcl->base + BCL_VBAT_COMP_TLOW, &tlow) ||
++	    regmap_read(bcl->map, bcl->base + BCL_STATUS, &st)) {
++		dev_warn(bcl->dev, "cannot read the BCL registers\n");
++		return;
++	}
++
++	dev_info(bcl->dev,
++		 "monitor %s (0x%02x), adc low %u mV (0x%02x), comp low %u mV (0x%02x), comp too low %u mV (0x%02x), status 0x%02x\n",
++		 en & BCL_MONITOR_EN_BIT ? "on" : "off", en,
++		 adc * 49827 / 1000, adc, bcl_comp_mv(low), low,
++		 bcl_comp_mv(tlow), tlow, st);
++}
++
++static int bcl_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct bcl *bcl;
++	unsigned int i, zones = 0;
++	int irq, ret;
++
++	bcl = devm_kzalloc(dev, sizeof(*bcl), GFP_KERNEL);
++	if (!bcl)
++		return -ENOMEM;
++
++	bcl->dev = dev;
++	bcl->map = dev_get_regmap(dev->parent, NULL);
++	if (!bcl->map)
++		return -ENODEV;
++
++	ret = device_property_read_u32(dev, "reg", &bcl->base);
++	if (ret)
++		return dev_err_probe(dev, ret, "no reg\n");
++
++	bcl_log_state(bcl);
++
++	if (enable) {
++		ret = regmap_update_bits(bcl->map, bcl->base + BCL_MONITOR_EN,
++					 BCL_MONITOR_EN_BIT, BCL_MONITOR_EN_BIT);
++		if (ret)
++			return dev_err_probe(dev, ret, "cannot turn the monitor on\n");
++	}
++
++	for (i = 0; i < BCL_LEVELS; i++) {
++		struct bcl_level *l = &bcl->lvl[i];
++
++		l->bcl = bcl;
++		l->idx = i;
++		atomic_set(&l->seen, 0);
++
++		l->tz = devm_thermal_of_zone_register(dev, i, l, &bcl_tz_ops);
++		if (IS_ERR(l->tz)) {
++			ret = PTR_ERR(l->tz);
++			l->tz = NULL;
++			if (ret == -ENODEV)
++				continue;
++			return dev_err_probe(dev, ret, "level %u zone\n", i);
++		}
++
++		irq = platform_get_irq_byname(pdev, bcl_irq_names[i]);
++		if (irq < 0)
++			return irq;
++
++		ret = devm_request_threaded_irq(dev, irq, NULL, bcl_irq,
++						IRQF_ONESHOT, bcl_irq_names[i], l);
++		if (ret)
++			return dev_err_probe(dev, ret, "level %u irq\n", i);
++
++		zones++;
++	}
++
++	dev_info(dev, "%u level zones\n", zones);
++
++	return 0;
++}
++
++static const struct of_device_id bcl_of_match[] = {
++	{ .compatible = "qcom,pm8350b-bcl" },
++	{ .compatible = "qcom,pm8350c-bcl" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bcl_of_match);
++
++static struct platform_driver bcl_driver = {
++	.probe = bcl_probe,
++	.driver = {
++		.name = "qcom-pmic-bcl",
++		.of_match_table = bcl_of_match,
++	},
++};
++module_platform_driver(bcl_driver);
++
++MODULE_DESCRIPTION("Qualcomm PMIC5 battery current limit level monitor");
++MODULE_LICENSE("GPL");

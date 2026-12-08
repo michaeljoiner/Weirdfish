@@ -1,0 +1,8 @@
+# The file picker for every app that asks the FileChooser portal (Chromium uploads, Firefox,
+# Flatpak apps): Nautilus 51's own portal implementation (org.freedesktop.impl.portal.FileChooser
+# at /org/freedesktop/portal/desktop on org.gnome.Nautilus, D-Bus activated). It is adaptive and
+# fits the 360 px screen; xdg-desktop-portal-gtk's GTK 3 dialog is 554 px wide. Selected in
+# /etc/xdg-desktop-portal/hyprland-portals.conf. docs/BROWSER.md "Uploads".
+[portal]
+DBusName=org.gnome.Nautilus
+Interfaces=org.freedesktop.impl.portal.FileChooser;

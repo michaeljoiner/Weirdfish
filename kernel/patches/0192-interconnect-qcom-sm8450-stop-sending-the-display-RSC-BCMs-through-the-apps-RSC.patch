@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Mon, 23 Nov 2026 16:00:00 -0800
+Subject: [PATCH] interconnect: qcom: sm8450: stop sending the display RSC's BCMs through the apps RSC
+
+The *_disp nodes (MASTER_MDP_DISP, SLAVE_EBI1_DISP and the rest) model the
+votes of the display RSC. sm8450 has no display RSC voter here, so
+bcm_{mm0,mm1,sh0,sh1,mc0,acv}_disp were registered with the apps voter and
+written to the same RPMh addresses as bcm_{mm0,mm1,sh0,sh1,mc0,acv}. The
+voter does not aggregate two BCM objects that share an address, the last
+write wins. Seen on the OnePlus 10T (board #245), with sm8450.dtsi routing
+mdss through the *_disp nodes:
+
+- The display's vote has wake == sleep, so no wake/sleep entry is written
+  for it. bcm_mm0 (keepalive, no users) writes sleep = 0 and wake = 1 to the
+  same address. Every CPU cluster power collapse with the screen on turns
+  the multimedia NoC off and wakes it at the minimum, with the display's
+  active vote gone. A frame in flight then times out in the DPU or hangs
+  the bus: a silent freeze and a watchdog reset 10 to 35 s after the first
+  session starts (2 of 3 boots; 0 of 6 with cpuidle states above WFI off).
+- With mdss moved to the normal nodes, the idle *_disp BCMs were committed
+  at sync_state with a zero vote and switched MM0, MM1 and SH1 off under
+  the running display (rpmh trace: 0x50030 <- 0x60a542a8, then 0x40000000
+  83 us later; DPU frame done timeouts from then on, 8 of 8 boots).
+
+Drop the *_disp BCMs. The nodes stay for device tree compatibility but
+carry no BCM, so a vote on them does nothing; the board's device tree
+routes mdss through MASTER_MDP / SLAVE_EBI1. sm8550 and later already
+dropped the per-RSC BCMs upstream for the same reason.
+---
+diff --git a/drivers/interconnect/qcom/sm8450.c b/drivers/interconnect/qcom/sm8450.c
+--- a/drivers/interconnect/qcom/sm8450.c
++++ b/drivers/interconnect/qcom/sm8450.c
+@@ -1432,48 +1432,18 @@
+ 	.name = "SN7",
+ 	.num_nodes = 1,
+ 	.nodes = { &qns_pcie_mem_noc },
+-};
+-
+-static struct qcom_icc_bcm bcm_acv_disp = {
+-	.name = "ACV",
+-	.enable_mask = 0x1,
+-	.num_nodes = 1,
+-	.nodes = { &ebi_disp },
+-};
+-
+-static struct qcom_icc_bcm bcm_mc0_disp = {
+-	.name = "MC0",
+-	.num_nodes = 1,
+-	.nodes = { &ebi_disp },
+-};
+-
+-static struct qcom_icc_bcm bcm_mm0_disp = {
+-	.name = "MM0",
+-	.num_nodes = 1,
+-	.nodes = { &qns_mem_noc_hf_disp },
+-};
+-
+-static struct qcom_icc_bcm bcm_mm1_disp = {
+-	.name = "MM1",
+-	.enable_mask = 0x1,
+-	.num_nodes = 3,
+-	.nodes = { &qnm_mdp_disp, &qnm_rot_disp,
+-		   &qns_mem_noc_sf_disp },
+-};
+-
+-static struct qcom_icc_bcm bcm_sh0_disp = {
+-	.name = "SH0",
+-	.num_nodes = 1,
+-	.nodes = { &qns_llcc_disp },
+ };
+ 
+-static struct qcom_icc_bcm bcm_sh1_disp = {
+-	.name = "SH1",
+-	.enable_mask = 0x1,
+-	.num_nodes = 1,
+-	.nodes = { &qnm_pcie_disp },
+-};
+-
++/*
++ * The *_disp nodes stand for the display RSC's own votes on MM0, MM1, SH0, SH1, MC0 and ACV. This
++ * driver has no display RSC voter, so their BCMs used to be sent through the apps RSC, to the same
++ * RPMh addresses as the normal BCMs. Two BCM objects for one address do not aggregate: whichever
++ * is written last wins, in the active set and in the wake and sleep sets. A display vote was
++ * wiped by the normal BCM's keepalive sleep/wake pair on every CPU cluster power collapse, and an
++ * idle *_disp BCM switched off a bus that the normal BCM had voted on. The *_disp nodes are
++ * therefore kept (device tree ABI) but have no BCM: votes on them do nothing, and display paths
++ * must use the normal nodes (MASTER_MDP, SLAVE_EBI1).
++ */
+ static struct qcom_icc_bcm * const aggre1_noc_bcms[] = {
+ };
+ 
+@@ -1616,8 +1586,6 @@
+ static struct qcom_icc_bcm * const gem_noc_bcms[] = {
+ 	&bcm_sh0,
+ 	&bcm_sh1,
+-	&bcm_sh0_disp,
+-	&bcm_sh1_disp,
+ };
+ 
+ static struct qcom_icc_node * const gem_noc_nodes[] = {
+@@ -1673,8 +1641,6 @@
+ static struct qcom_icc_bcm * const mc_virt_bcms[] = {
+ 	&bcm_acv,
+ 	&bcm_mc0,
+-	&bcm_acv_disp,
+-	&bcm_mc0_disp,
+ };
+ 
+ static struct qcom_icc_node * const mc_virt_nodes[] = {
+@@ -1694,8 +1660,6 @@
+ static struct qcom_icc_bcm * const mmss_noc_bcms[] = {
+ 	&bcm_mm0,
+ 	&bcm_mm1,
+-	&bcm_mm0_disp,
+-	&bcm_mm1_disp,
+ };
+ 
+ static struct qcom_icc_node * const mmss_noc_nodes[] = {
+-- 
+2.43.0

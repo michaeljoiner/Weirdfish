@@ -1,0 +1,66 @@
+From: camera <camera@localhost>
+Date: Fri, 16 Oct 2026 07:00:00 -0700
+Subject: [PATCH] ipa: libipa: camera_sensor_helper: Add OV02B10 helper and
+ sensor properties
+
+Add the OmniVision OV02B10 (OnePlus 10T macro camera) to the camera
+sensor helpers and the sensor properties database: linear analogue gain
+with 16 = 1x as exposed by our ov02b10 kernel driver, black level 64 at
+10 bits, 1.75 um unit cells, no test pattern modes and 2-frame control
+delays.
+---
+ src/ipa/libipa/camera_sensor_helper.cpp           | 16 ++++++++++++++++
+ src/libcamera/sensor/camera_sensor_properties.cpp | 11 +++++++++++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index e476279..44948a1 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -694,6 +694,22 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("ov01a10", CameraSensorHelperOv01a10)
+ 
++class CameraSensorHelperOv02b10 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperOv02b10()
++	{
++		/*
++		 * The ov02b10 driver exposes V4L2_CID_ANALOGUE_GAIN as the raw
++		 * page 1 0x22 code, 16..240 with 16 = 1x (15x max, as stock).
++		 * Black level is 64 at 10 bits (the stock module settings).
++		 */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 16 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("ov02b10", CameraSensorHelperOv02b10)
++
+ class CameraSensorHelperOv08x40 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index 059ff56..31ac78b 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -351,6 +351,17 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 				.hblankDelay = 2
+ 			},
+ 		} },
++		{ "ov02b10", {
++			.unitCellSize = { 1750, 1750 },
++			/* The driver has no test pattern control yet. */
++			.testPatternModes = {},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "ov2685", {
+ 			.unitCellSize = { 1750, 1750 },
+ 			.testPatternModes = {
+-- 
+2.50.1

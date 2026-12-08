@@ -1,0 +1,289 @@
+From 7f7d47d59e9ebc85a0398af6b2ab9457de98bb2d Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 8 Nov 2026 16:37:53 -0800
+Subject: [PATCH] media: qcom: camss: vfe-680: lens shading in the parameters
+ (bring-up)
+
+Add a QCOM_IFE_PARAM_LSC block: R, Gr, Gb, B gains at the 17 x 13 mesh
+nodes in unsigned Q10, for the IFE's lens shading module (LSC 4.1.1 at
+0x4300, ahead of white balance). The tables are loaded through the
+module's DMI into the bank it is not reading and then the module is
+switched to that bank, as for the gamma curves.
+
+The module runs only when the new ife_lsc module parameter is set: its
+geometry has not been confirmed on the hardware yet. With it set, a
+stream starts with unity gains and the mesh geometry derived from the
+input size: 16 x 12 cells over the Bayer plane, each cut into 8 x 8
+subgrids (interpolation factor 3 in MODULE_CFG bits 13:12), subgrid
+sizes and their Q20 reciprocals in LSC_2/LSC_3_CFG, block sizes in
+LSC_1_CFG, and the output clamps at their maximum in LSC_9/LSC_10_CFG.
+
+Sources: the DMI and register offsets are the ones Linaro's Titan 680
+register header lists (DMI_CFG 0x4308, DMI_LUT_CFG 0x430c, DMI_DATA
+0x4310, the two bank registers, MODULE_CFG 0x4360, LSC_0..12_CFG
+0x4368..0x4398), and the DMI sequence is the one the gamma module uses
+on this phone. The field layout of MODULE_CFG and LSC_0..12_CFG comes
+from a description of the stock camera stack's register values and is
+unverified; so is the packing of two gains per DMI word (shift 14,
+ife_lsc_pack = 13 tries 13 bit fields). On 2026-10-18 enabling the
+module with all CFG registers at zero changed nothing in the image,
+which fits a module that bypasses itself without geometry.
+
+Bring-up order (on the front camera's test pattern, harness rounds):
+unity table (image unchanged), 2.0 table (twice as bright), a left to
+right ramp (orientation and DMI order). Wrong geometry may stall the
+pixel path; the parameter keeps every other stream as it was.
+
+Not built or run: draft. Applies after kernel/patches 0124, 0134, 0147.
+---
+ .../platform/qcom/camss/camss-vfe-680-isp.c   | 130 +++++++++++++++++-
+ .../uapi/linux/media/qcom/camss-ife-config.h  |  21 ++-
+ 2 files changed, 149 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe-680-isp.c b/drivers/media/platform/qcom/camss/camss-vfe-680-isp.c
+index 01e9711..e89d1f4 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe-680-isp.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-680-isp.c
+@@ -13,7 +13,9 @@
+  * Module enables never change while streaming (toggling a module mid-stream
+  * can stall the pipeline): white balance, black level, colour correction and gamma
+  * run from stream start with neutral values, and a disabled block puts the
+- * neutral values back.
++ * neutral values back. Lens shading does the same when the ife_lsc module
++ * parameter is set; it is off by default until its geometry is confirmed on the
++ * hardware.
+  */
+ 
+ #include <linux/dma-mapping.h>
+@@ -51,6 +53,26 @@
+ #define		PP_GLUT_DMI_DATA		0x10
+ #define		PP_GLUT_DMI_LUT_BANK		0x58	/* bank the DMI writes */
+ #define		PP_GLUT_MODULE_LUT_BANK		0x5c	/* bank the module reads */
++/*
++ * Lens shading (LSC 4.1.1). The DMI registers are the GLUT's (Linaro's register
++ * header names them at the same offsets in this module). The field layout of
++ * MODULE_CFG and LSC_0..12_CFG is not in any public source: it is taken from a
++ * description of the stock camera stack's register values (interpolation factor
++ * 3, i.e. 8 x 8 subgrids per mesh cell; subgrid size and its Q20 reciprocal;
++ * output clamps) and is unverified on the hardware.
++ */
++#define PP_LSC					0x4300
++#define		PP_LSC_DMI_CFG			0x08
++#define		PP_LSC_DMI_LUT_CFG		0x0c	/* 1 R/Gr, 2 B/Gb, 3 ALSC */
++#define		PP_LSC_DMI_DATA			0x10
++#define		PP_LSC_DMI_LUT_BANK		0x58
++#define		PP_LSC_MODULE_LUT_BANK		0x5c
++#define		PP_LSC_CFG_INTERP_SHIFT		12	/* in PP_MODULE_CFG */
++#define		PP_LSC_CFG(n)			(0x68 + (n) * 4)
++#define		PP_LSC_CLAMP_MAX		0x3fff3fff
++#define LSC_INTERP				3	/* 2^3 subgrids per cell and axis */
++#define LSC_CELLS_H				(QCOM_IFE_LSC_GRID_W - 1)
++#define LSC_CELLS_V				(QCOM_IFE_LSC_GRID_H - 1)
+ #define PP_STATS_AEC_BHIST			0xb200
+ #define		PP_BHIST_CHAN_SHIFT		16
+ #define		PP_BHIST_RGN_OFFSET		0x68
+@@ -66,6 +88,15 @@
+ /* one half of the ping-pong buffer: BG grid, then the histogram */
+ #define VFE_ISP_STATS_HALF			ALIGN(VFE_ISP_BG_BYTES + VFE_ISP_BHIST_BYTES, SZ_4K)
+ 
++static bool ife_lsc;
++module_param(ife_lsc, bool, 0644);
++MODULE_PARM_DESC(ife_lsc, "Run the IFE lens shading module (bring-up, default off)");
++
++/* the shift of the second gain in a DMI word: 14 per the stock layout, 13 if the fields are 13 bit */
++static uint ife_lsc_pack = 14;
++module_param(ife_lsc_pack, uint, 0644);
++MODULE_PARM_DESC(ife_lsc_pack, "IFE lens shading DMI packing: shift of the second gain (13 or 14)");
++
+ #define VFE_ISP_PARAMS_SIZE			v4l2_isp_buffer_size(QCOM_IFE_PARAMS_MAX_SIZE)
+ #define VFE_ISP_STATS_SIZE			v4l2_isp_buffer_size(QCOM_IFE_STATS_MAX_SIZE)
+ 
+@@ -98,6 +129,8 @@ struct vfe_isp {
+ 	u16 bg_h, bg_v;
+ 	u8 bhist_chan;
+ 	u8 glut_bank;		/* the bank the module reads */
++	u8 lsc_bank;
++	bool lsc_on;		/* lens shading runs in this stream */
+ };
+ 
+ static inline void isp_w(struct vfe_isp *isp, u32 module, u32 reg, u32 val)
+@@ -180,6 +213,67 @@ static void isp_glut_set(struct vfe_isp *isp, const u16 (*lut)[QCOM_IFE_GAMMA_LU
+ 	isp->glut_bank = bank;
+ }
+ 
++/*
++ * Load the gains (R, Gr, Gb, B; NULL = unity) into the bank the module does not
++ * read and switch to it. Words: table 1 = Gr << pack | R, table 2 = Gb << pack | B,
++ * table 3 (adaptive LSC) zero.
++ */
++static void isp_lsc_set(struct vfe_isp *isp, const u16 (*gain)[QCOM_IFE_LSC_NODES])
++{
++	u32 pack = ife_lsc_pack == 13 ? 13 : 14, mask = BIT(pack) - 1;
++	u8 bank = !isp->lsc_bank;
++	unsigned int t, i;
++
++	for (t = 0; t < 3; t++) {
++		isp_w(isp, PP_LSC, PP_LSC_DMI_LUT_BANK, bank);
++		isp_w(isp, PP_LSC, PP_LSC_DMI_LUT_CFG, t + 1);
++		isp_w(isp, PP_LSC, PP_LSC_DMI_CFG, PP_GLUT_DMI_CFG_AUTO_LOAD);
++		for (i = 0; i < QCOM_IFE_LSC_NODES; i++) {
++			u32 lo = 1024, hi = 1024;
++
++			if (t == 2) {
++				lo = hi = 0;
++			} else if (gain) {
++				lo = gain[t ? 3 : 0][i];	/* B or R */
++				hi = gain[t ? 2 : 1][i];	/* Gb or Gr */
++			}
++			isp_w(isp, PP_LSC, PP_LSC_DMI_DATA, ((hi & mask) << pack) | (lo & mask));
++		}
++	}
++	isp_w(isp, PP_LSC, PP_LSC_DMI_LUT_CFG, 0);
++	isp_w(isp, PP_LSC, PP_LSC_MODULE_LUT_BANK, bank);
++	isp->lsc_bank = bank;
++}
++
++/*
++ * Mesh geometry from the frame size: 16 x 12 cells over the Bayer plane (half
++ * the frame in each direction), each cut into 8 x 8 subgrids; the mesh may
++ * reach past the right and bottom edges by less than one subgrid.
++ */
++static void isp_lsc_geometry(struct vfe_isp *isp)
++{
++	u32 n = 1 << LSC_INTERP;
++	u32 sw = DIV_ROUND_UP(isp->width / 2, LSC_CELLS_H * n);
++	u32 sh = DIV_ROUND_UP(isp->height / 2, LSC_CELLS_V * n);
++	u32 bw = sw * n - 1, bh = sh * n - 1;
++
++	isp_w(isp, PP_LSC, PP_LSC_CFG(0), (LSC_CELLS_V - 1) << 4 | (LSC_CELLS_H - 1));
++	isp_w(isp, PP_LSC, PP_LSC_CFG(1), (bh & 0x3ff) << 16 | (bw & 0x7ff));
++	isp_w(isp, PP_LSC, PP_LSC_CFG(2), ((BIT(20) / sw) & 0x1ffff) << 12 | ((sw - 1) & 0x7ff));
++	isp_w(isp, PP_LSC, PP_LSC_CFG(3), ((BIT(20) / sh) & 0x1ffff) << 12 | ((sh - 1) & 0x3ff));
++	isp_w(isp, PP_LSC, PP_LSC_CFG(4), 0);			/* start in subgrid 0, 0 */
++	isp_w(isp, PP_LSC, PP_LSC_CFG(5), 0);			/* adaptive LSC off */
++	isp_w(isp, PP_LSC, PP_LSC_CFG(6), 0);
++	isp_w(isp, PP_LSC, PP_LSC_CFG(7), 0);
++	isp_w(isp, PP_LSC, PP_LSC_CFG(8), 0);
++	isp_w(isp, PP_LSC, PP_LSC_CFG(9), PP_LSC_CLAMP_MAX);	/* channels 0, 1 */
++	isp_w(isp, PP_LSC, PP_LSC_CFG(10), PP_LSC_CLAMP_MAX);	/* channels 2, 3 */
++	isp_w(isp, PP_LSC, PP_LSC_CFG(11), 0);
++	isp_w(isp, PP_LSC, PP_LSC_CFG(12), 0);
++	dev_dbg(isp->vfe->camss->dev, "vfe%u lsc: %ux%u, subgrid %ux%u, block %ux%u\n",
++		isp->vfe->id, isp->width, isp->height, sw, sh, bw + 1, bh + 1);
++}
++
+ static void isp_neutral(struct vfe_isp *isp)
+ {
+ 	static const u16 unity[3] = { 0x800, 0x800, 0x800 };
+@@ -251,6 +345,13 @@ static void isp_apply(struct vfe_isp *isp, const struct v4l2_isp_params_buffer *
+ 			isp_glut_set(isp, off_flag ? NULL : b->lut);
+ 			break;
+ 		}
++		case QCOM_IFE_PARAM_LSC: {
++			const struct qcom_ife_params_lsc *b = (const void *)h;
++
++			if (isp->lsc_on)
++				isp_lsc_set(isp, off_flag ? NULL : b->gain);
++			break;
++		}
+ 		case QCOM_IFE_PARAM_BG_CONFIG: {
+ 			const struct qcom_ife_params_bg_config *b = (const void *)h;
+ 
+@@ -320,6 +421,20 @@ static int isp_validate_ccm(struct device *dev, const struct v4l2_isp_block_head
+ 	return 0;
+ }
+ 
++static int isp_validate_lsc(struct device *dev, const struct v4l2_isp_block_header *h)
++{
++	const struct qcom_ife_params_lsc *b = (const void *)h;
++	unsigned int c, i;
++
++	if (h->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE)
++		return 0;
++	for (c = 0; c < 4; c++)
++		for (i = 0; i < QCOM_IFE_LSC_NODES; i++)
++			if (b->gain[c][i] < 1024 || b->gain[c][i] > QCOM_IFE_LSC_GAIN_MAX)
++				return -EINVAL;
++	return 0;
++}
++
+ static const struct v4l2_isp_params_block_type_info isp_param_types[] = {
+ 	[QCOM_IFE_PARAM_WB_GAIN] = { sizeof(struct qcom_ife_params_wb_gain), NULL },
+ 	[QCOM_IFE_PARAM_BLACK_LEVEL] = { sizeof(struct qcom_ife_params_black_level), isp_validate_bls },
+@@ -327,6 +442,7 @@ static const struct v4l2_isp_params_block_type_info isp_param_types[] = {
+ 	[QCOM_IFE_PARAM_BG_CONFIG] = { sizeof(struct qcom_ife_params_bg_config), isp_validate_bg },
+ 	[QCOM_IFE_PARAM_BHIST_CONFIG] = { sizeof(struct qcom_ife_params_bhist_config), isp_validate_bhist },
+ 	[QCOM_IFE_PARAM_GAMMA] = { sizeof(struct qcom_ife_params_gamma), NULL },
++	[QCOM_IFE_PARAM_LSC] = { sizeof(struct qcom_ife_params_lsc), isp_validate_lsc },
+ };
+ 
+ static const struct v4l2_isp_stats_block_type_info isp_stats_types[] = {
+@@ -356,6 +472,15 @@ bool vfe_isp_start(struct vfe_device *vfe, u32 width, u32 height)
+ 	isp_w(isp, PP_CCM, PP_MODULE_CFG, PP_MODULE_CFG_EN);
+ 	isp_w(isp, PP_GLUT, PP_MODULE_CFG, PP_MODULE_CFG_EN);
+ 
++	/* the parameter is read once per stream: the enable cannot change mid-stream */
++	isp->lsc_on = ife_lsc;
++	if (isp->lsc_on) {
++		isp_lsc_set(isp, NULL);
++		isp_lsc_geometry(isp);
++		isp_w(isp, PP_LSC, PP_MODULE_CFG,
++		      LSC_INTERP << PP_LSC_CFG_INTERP_SHIFT | PP_MODULE_CFG_EN);
++	}
++
+ 	isp_bg_layout(isp);
+ 	isp_w(isp, PP_STATS_AWB_BG, PP_MODULE_CFG, PP_BG_MODULE_CFG_KEEP | PP_MODULE_CFG_EN);
+ 	/* histogram over the whole frame, in 2x2 units */
+@@ -485,6 +610,9 @@ void vfe_isp_stop(struct vfe_device *vfe)
+ 	isp_w(isp, PP_BLS, PP_MODULE_CFG, 0);
+ 	isp_w(isp, PP_CCM, PP_MODULE_CFG, 0);
+ 	isp_w(isp, PP_GLUT, PP_MODULE_CFG, 0);
++	if (isp->lsc_on)
++		isp_w(isp, PP_LSC, PP_MODULE_CFG, 0);
++	isp->lsc_on = false;
+ 	wmb();
+ }
+ 
+diff --git a/include/uapi/linux/media/qcom/camss-ife-config.h b/include/uapi/linux/media/qcom/camss-ife-config.h
+index 1e31316..7fdcc59 100644
+--- a/include/uapi/linux/media/qcom/camss-ife-config.h
++++ b/include/uapi/linux/media/qcom/camss-ife-config.h
+@@ -21,6 +21,7 @@ enum qcom_ife_param_block_type {
+ 	QCOM_IFE_PARAM_BG_CONFIG,
+ 	QCOM_IFE_PARAM_BHIST_CONFIG,
+ 	QCOM_IFE_PARAM_GAMMA,
++	QCOM_IFE_PARAM_LSC,
+ };
+ 
+ /**
+@@ -114,8 +115,26 @@ struct qcom_ife_params_gamma {
+ 	__u16 lut[3][QCOM_IFE_GAMMA_LUT_SIZE];
+ } __attribute__((aligned(8)));
+ 
++#define QCOM_IFE_LSC_GRID_W		17
++#define QCOM_IFE_LSC_GRID_H		13
++#define QCOM_IFE_LSC_NODES		(QCOM_IFE_LSC_GRID_W * QCOM_IFE_LSC_GRID_H)
++#define QCOM_IFE_LSC_GAIN_MAX		8191	/* 13uQ10: just under 8.0 */
++
++/**
++ * struct qcom_ife_params_lsc - lens shading gains, on the Bayer data before white balance
++ * @header: type QCOM_IFE_PARAM_LSC
++ * @gain: R, Gr, Gb, B gains at the 17 x 13 mesh nodes, row major, the nodes spread
++ *	  evenly from the first to the last pixel of the frame; unsigned Q10
++ *	  (1024 = 1.0, 1024 to QCOM_IFE_LSC_GAIN_MAX)
++ */
++struct qcom_ife_params_lsc {
++	struct v4l2_isp_block_header header;
++	__u16 gain[4][QCOM_IFE_LSC_NODES];
++} __attribute__((aligned(8)));
++
+ #define QCOM_IFE_PARAMS_MAX_SIZE					\
+-	(sizeof(struct qcom_ife_params_gamma) +				\
++	(sizeof(struct qcom_ife_params_lsc) +				\
++	 sizeof(struct qcom_ife_params_gamma) +				\
+ 	 sizeof(struct qcom_ife_params_wb_gain) +			\
+ 	 sizeof(struct qcom_ife_params_black_level) +			\
+ 	 sizeof(struct qcom_ife_params_ccm) +				\
+-- 
+2.54.0 (Apple Git-157)
+

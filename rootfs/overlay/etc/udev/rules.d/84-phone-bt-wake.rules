@@ -1,0 +1,7 @@
+# Bluetooth wake from suspend (BT2, kernel batch A #155+). The kernel side is the UART20 RX wakeup
+# interrupt in the DT (gpio79). hci_qca only keeps Bluetooth able to wake the phone (page scan and
+# event filters for paired devices that may wake it) when its serdev controller (serial0) may wake
+# the system; that is off by default. Without this rule the Bluetooth core drops every link at
+# suspend and turns scanning off, so nothing could wake the phone. To stop Bluetooth wakes:
+# echo disabled > /sys/bus/serial/devices/serial0/power/wakeup
+SUBSYSTEM=="serial", KERNEL=="serial0", ACTION=="add", TEST=="power/wakeup", ATTR{power/wakeup}="enabled"

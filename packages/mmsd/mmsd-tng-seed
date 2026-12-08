@@ -1,0 +1,8 @@
+#!/bin/sh
+# First start only: tell mmsd-tng not to take MMS notifications off the modem by itself. The Messages server owns the
+# modem's SMS list and hands each notification over (shell/messages.mjs receive()); two readers would race. Every
+# other setting keeps mmsd-tng's default (the carrier's MMS address comes from the provider database).
+d="$HOME/.mms/modemmanager"
+[ -e "$d/mms" ] && exit 0
+umask 077
+mkdir -p "$d" && printf '[Modem Manager]\nAutoProcessSMSWAP=false\n' > "$d/mms"

@@ -1,0 +1,46 @@
+/home/phoneuser/.local/share/phone
+/home/phoneuser/.claude
+/home/phoneuser/.codex
+/home/phoneuser/.local/share/opencode
+/home/phoneuser/.gemini
+/home/phoneuser/.cache
+/home/phoneuser/.mozilla
+/var/log
+/var/cache
+/var/lib/systemd/timesync
+/var/lib/NetworkManager
+/var/lib/bluetooth
+/var/lib/phone-snap
+/var/lib/phone-boot
+/tmp
+/var/tmp
+
+# Same paths for the "home" config: snapper matches filters relative to
+# the config's subvolume (/home), so /home/phoneuser/x is /phoneuser/x there.
+/phoneuser/.local/share/phone
+/phoneuser/.claude
+/phoneuser/.codex
+/phoneuser/.local/share/opencode
+/phoneuser/.gemini
+/phoneuser/.cache
+/phoneuser/.mozilla
+
+# ~/phone's git internals: every commit rewrites the index, refs and logs, so with them in the
+# snapshots any later commit made an undo conflict (issue #555), and reverting them would rewind
+# the branch past later commits. An undo restores the turn's files and phone-server then records the
+# undo as a new commit (shell/snap.mjs).
+/home/phoneuser/phone/.git
+/phoneuser/phone/.git
+
+# Agent accounts, keyring and shell state must survive an undo (an undo
+# should never sign the owner out of an agent).
+/home/phoneuser/.claude.json
+/home/phoneuser/.local/share/keyrings
+/home/phoneuser/.local/state
+/home/phoneuser/.npm
+/home/phoneuser/.bash_history
+/phoneuser/.claude.json
+/phoneuser/.local/share/keyrings
+/phoneuser/.local/state
+/phoneuser/.npm
+/phoneuser/.bash_history

@@ -1,0 +1,88 @@
+name: Install report
+description: You tried installing Weirdfish (docs/INSTALL.md). Tell us how far it got, whether it worked or not.
+title: "Install: <model>, <worked / stopped at section N>"
+labels: ["install report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. Every install on a phone other than the one development CPH2417 teaches us something,
+        especially on a CPH2413 or CPH2415. Reports where everything worked are just as useful.
+
+        **Keep your phone's data out.** No IMEI, serial numbers, Wi-Fi or Bluetooth addresses, partition images
+        or firmware files. Read logs before you paste them.
+  - type: dropdown
+    id: model
+    attributes:
+      label: Model
+      description: "`adb shell getprop ro.product.model` on Android, or Settings > About on Weirdfish."
+      options: [CPH2417 (North America), CPH2415 (EU, UK, rest of world), CPH2413 (India), PGP110 (China), Other]
+    validations: {required: true}
+  - type: input
+    id: memory
+    attributes:
+      label: RAM and storage
+      placeholder: "e.g. 8 GB / 128 GB"
+  - type: input
+    id: oxygenos
+    attributes:
+      label: OxygenOS build
+      description: The build you started from, and the one you rolled back to in section 3.
+      placeholder: "e.g. started on OxygenOS 14, rolled back to 12 A.09"
+    validations: {required: true}
+  - type: dropdown
+    id: host
+    attributes:
+      label: Computer you installed from
+      options: [Apple silicon Mac, Intel Mac, Linux (x86_64), Linux (arm64), Windows, Other]
+    validations: {required: true}
+  - type: dropdown
+    id: image
+    attributes:
+      label: Image
+      options: [A published release, Built from this repository]
+    validations: {required: true}
+  - type: input
+    id: release
+    attributes:
+      label: Release version or commit
+    validations: {required: true}
+  - type: dropdown
+    id: firmware
+    attributes:
+      label: How the firmware got onto the phone (INSTALL section 6)
+      options: [A. First-boot copy by the phone, B. Pulled over adb, C. From a folder or repository, Not reached]
+    validations: {required: true}
+  - type: checkboxes
+    id: steps
+    attributes:
+      label: Steps that worked
+      description: Tick each section of docs/INSTALL.md that went as written.
+      options:
+        - label: "3. Rollback to OxygenOS 12"
+        - label: "4. Bootloader unlock"
+        - label: "5. Partition backup"
+        - label: "6. Firmware (if done before flashing)"
+        - label: "7. Slot preparation (slot B sync, vbmeta, dtbo)"
+        - label: "8. Image downloaded and checked, or built"
+        - label: "9. Flash"
+        - label: "10. First boot: firmware copy and the one reboot"
+        - label: "10. Setup screens to the home screen"
+        - label: "13. Going back to Android (if you tried it)"
+  - type: textarea
+    id: stopped
+    attributes:
+      label: Where it stopped, or what was different
+      description: The section and step, the exact command, and what it printed. Anything the guide got wrong.
+    validations: {required: true}
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware after install
+      description: Optional. Compare with docs/HARDWARE.md, above all calibration-sensitive parts (fingerprint, cameras, battery percentage, sensors).
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: "`journalctl -b`, `systemctl --failed`, `journalctl -u ovaltine-firmware` for firmware problems. Read them first."
+      render: text

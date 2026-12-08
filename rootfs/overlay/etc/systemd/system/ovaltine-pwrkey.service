@@ -1,0 +1,9 @@
+[Unit]
+Description=Power key toggles the panel in console mode
+
+[Service]
+ExecStart=/usr/local/bin/ovaltine-pwrkey
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

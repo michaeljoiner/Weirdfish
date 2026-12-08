@@ -1,0 +1,77 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Subject: [PATCH] clk: qcom: camcc-sm8450: park the RCGs on XO when they are disabled
+
+After a camera stream on SM8475 the next power up of TITAN_TOP (or IFE_0 when
+TITAN_TOP is held) fails with "status stuck at 'off'". The CSID, IFE, CPHY and
+PHY timer RCGs still select CAM_CC_PLL0 / PLL3, which Linux turned off with
+their last consumer. A GDSC turns on the RCGs of its branches in hardware while
+it powers up (downstream clk-rcg2.c comment on enable_safe_config); with a dead
+source the root never acks and the GDSC never reports on. The same edge, with
+cam_cc_core_ahb_clk left on by the bootloader on cam_cc_slow_ahb_clk_src,
+explains the earlier SoC hang when PLL0 lost its last user.
+
+camcc-sm8550 and camcc-x1e80100 already use clk_rcg2_shared_ops, and the
+downstream camcc-waipio driver (also used for cape) sets enable_safe_config on
+every RCG but the sleep source. Switch every RCG but XO and sleep to
+clk_rcg2_shared_ops at probe. camcc_sm8450.shared_rcg=0 keeps the old ops.
+---
+diff --git a/drivers/clk/qcom/camcc-sm8450.c b/drivers/clk/qcom/camcc-sm8450.c
+index 4025db2..77936d6 100644
+--- a/drivers/clk/qcom/camcc-sm8450.c
++++ b/drivers/clk/qcom/camcc-sm8450.c
+@@ -3055,8 +3055,55 @@ static const struct of_device_id cam_cc_sm8450_match_table[] = {
+ };
+ MODULE_DEVICE_TABLE(of, cam_cc_sm8450_match_table);
+ 
++/*
++ * Park the camera RCGs on XO whenever Linux turns them off (clk_rcg2_shared_ops),
++ * as camcc-sm8550 and camcc-x1e80100 do and as the downstream camcc-waipio
++ * driver does with enable_safe_config on 34 of its 35 RCGs. An RCG that feeds
++ * a branch inside a GDSC is turned on by hardware when that GDSC powers up; if
++ * its configured source is a PLL that Linux has turned off, the root never
++ * comes up and the GDSC is stuck at 'off' (or, with the branch still enabled,
++ * the camera AHB wedges). With plain clk_rcg2_ops the IFE and CSID sources keep
++ * pointing at CAM_CC_PLL3 and PLL0 after a stream, so the next power up of
++ * TITAN_TOP or IFE_0 fails. shared_rcg=0 restores the old ops for comparison.
++ */
++static bool shared_rcg = true;
++module_param(shared_rcg, bool, 0444);
++MODULE_PARM_DESC(shared_rcg, "Park camera RCGs on XO when disabled (clk_rcg2_shared_ops), default 1");
++
++static int cam_cc_sm8450_use_shared_rcgs(struct device *dev)
++{
++	struct clk_init_data *init;
++	struct clk_regmap *clkr;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(cam_cc_sm8450_clocks); i++) {
++		clkr = cam_cc_sm8450_clocks[i];
++		if (!clkr || !clkr->hw.init || clkr->hw.init->ops != &clk_rcg2_ops)
++			continue;
++		/* XO and sleep sources have nothing safer to park on */
++		if (clkr == &cam_cc_xo_clk_src.clkr || clkr == &cam_cc_sleep_clk_src.clkr)
++			continue;
++
++		init = devm_kmemdup(dev, clkr->hw.init, sizeof(*init), GFP_KERNEL);
++		if (!init)
++			return -ENOMEM;
++		init->ops = &clk_rcg2_shared_ops;
++		clkr->hw.init = init;
++	}
++
++	return 0;
++}
++
+ static int cam_cc_sm8450_probe(struct platform_device *pdev)
+ {
++	int ret;
++
++	if (shared_rcg) {
++		ret = cam_cc_sm8450_use_shared_rcgs(&pdev->dev);
++		if (ret)
++			return ret;
++	}
++
+ 	if (of_device_is_compatible(pdev->dev.of_node, "qcom,sm8475-camcc")) {
+ 		/* Update CAMCC PLL0 */
+ 		cam_cc_pll0.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_LUCID_OLE];

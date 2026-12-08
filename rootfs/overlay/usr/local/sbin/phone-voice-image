@@ -1,0 +1,51 @@
+#!/bin/bash
+# phone-voice-image [--if-missing | --check]: the ADSP voice graph image for mobile call sound (docs/MODEM.md "Call
+# audio"), made on this phone from its own ACDB, the stock audio calibration that install-firmware copied from the odm
+# partition. The image holds that vendor calibration, so it is made here and never shipped in an image or the public
+# tree (the same rule as the fingerprint TA). Root: it writes into the firmware path.
+#
+#   phone-voice-image             make it (again)
+#   phone-voice-image --if-missing   only when it is missing or the ACDB changed (phone-cellular daemon, at boot)
+#   phone-voice-image --check        say whether it is there and current; changes nothing
+#
+# The generator is port/kernel/drafts/calls/gen_stage2b_image.py with research/calls-acdb/{parse_acdb.py,
+# gen_voice_image.py,ids.json}, kept under /usr/local/lib/phone-voice in the same layout. It is the graph proven in the
+# loopback self-test on 2026-11-20 (#217, #255: earpiece and speaker echo, 0 DSP errors). Whether a real call
+# works with it is the first SIM test's question. shell/callaudio.mjs switches it on during a mobile call.
+set -u
+LIB=/usr/local/lib/phone-voice
+GEN=$LIB/kernel/drafts/calls/gen_stage2b_image.py
+IDS=$LIB/research/calls-acdb/ids.json
+ACDB=/usr/share/qcom/sm8475/OnePlus/ovaltine/acdb/acdb_cal.acdb
+DIR=/usr/lib/firmware/qcom/sm8450
+OUT=$DIR/SM8475-ovaltine-voice4.bin
+SRC=/var/lib/phone/voice-image.src          # sha256 of the ACDB and the generator the image was made from
+say() { echo "phone-voice-image: $*"; }
+
+[ -r "$ACDB" ] || { say "no ACDB at $ACDB (install-firmware puts it there from the odm partition)"; exit 2; }
+[ -r "$GEN" ] && [ -r "$IDS" ] || { say "generator missing in $LIB"; exit 2; }
+want=$(cat "$ACDB" "$GEN" "$LIB/research/calls-acdb/parse_acdb.py" "$LIB/research/calls-acdb/gen_voice_image.py" "$IDS" | sha256sum | cut -d' ' -f1)
+have=$(cat "$SRC" 2>/dev/null)
+current=no
+[ -s "$OUT" ] && [ "$want" = "$have" ] && current=yes
+
+case "${1:-}" in
+  --check) say "image $([ -s "$OUT" ] && echo present || echo missing), current $current"; [ "$current" = yes ]; exit ;;
+  --if-missing) [ "$current" = yes ] && exit 0 ;;
+  "") ;;
+  *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
+[ "$(id -u)" = 0 ] || { say "run as root"; exit 77; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+if ! python3 -I "$GEN" --acdb "$ACDB" --ids "$IDS" --out "$tmp/voice.bin" > "$tmp/log" 2>&1; then
+  say "the generator failed:"; tail -5 "$tmp/log"; exit 1
+fi
+# A graph image starts with "QVGI"; a few kB is normal (about 6 to 12 kB).
+if [ "$(head -c 4 "$tmp/voice.bin")" != QVGI ] || [ "$(stat -c %s "$tmp/voice.bin")" -lt 1024 ]; then
+  say "the generator made no valid image"; exit 1
+fi
+install -D -m 0600 -o root -g root "$tmp/voice.bin" "$OUT.new" && mv -f "$OUT.new" "$OUT"
+mkdir -p "$(dirname "$SRC")" && echo "$want" > "$SRC"
+say "made $OUT ($(stat -c %s "$OUT") bytes, $(grep -c . "$tmp/log") log lines)"

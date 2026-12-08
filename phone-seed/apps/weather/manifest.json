@@ -1,0 +1,1 @@
+{"api": ["location", "weather"], "storage": ["reduceMotion"], "name": "Weather", "icon": "stock:weather", "color": "#3b8be0", "description": "Forecast with animated skies, hourly and 10-day views, and saved places."}

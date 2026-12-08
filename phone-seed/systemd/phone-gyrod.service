@@ -1,0 +1,6 @@
+[Unit]
+Description=Gyroscope for apps: BMI260 through the sensor hub, only while a client listens
+Requires=phone-gyrod.socket
+
+[Service]
+ExecStart=/usr/bin/python3 %h/phone/bin/phone-gyrod

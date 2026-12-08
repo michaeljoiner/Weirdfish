@@ -1,0 +1,148 @@
+From: gpu2 lane <draft>
+Subject: [PATCH] drm/msm/a6xx: expose the IFPC entry count in debugfs
+
+Expose the number of IFPC entries in debugfs (dri/N/ifpc_count), so that
+inter-frame power collapse can be seen working and measured without a
+power meter.
+
+The GMU firmware counts IFPC entries in XOCLK counter 4. hw_init() already
+selects that countable ("Turn on the IFPC counter") but nothing reads it. The
+counter restarts with every GMU boot, so the value of the finished boot is
+added to a running total when the GMU is stopped; the file adds the live
+counter if the GMU is up and reads only the total if it is not.
+
+The file exists only for GPUs with the IFPC quirk.
+---
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -1575,6 +1575,13 @@
+ 	return true;
+ }
+ 
++/* The GMU counts its IFPC entries in XOCLK counter 4 (selected in hw_init) */
++u64 a6xx_gmu_ifpc_counter(struct a6xx_gmu *gmu)
++{
++	return gmu_read64(gmu, REG_A6XX_GMU_CX_GMU_POWER_COUNTER_XOCLK_4_L,
++			  REG_A6XX_GMU_CX_GMU_POWER_COUNTER_XOCLK_4_H);
++}
++
+ /* Gracefully try to shut down the GMU and by extension the GPU */
+ static void a6xx_gmu_shutdown(struct a6xx_gmu *gmu)
+ {
+@@ -1660,10 +1667,14 @@
+ 	 * Force the GMU off if we detected a hang, otherwise try to shut it
+ 	 * down gracefully
+ 	 */
+-	if (gmu->hung)
++	if (gmu->hung) {
+ 		a6xx_gmu_force_off(gmu);
+-	else
++	} else {
++		if (adreno_is_a7xx(&a6xx_gpu->base))
++			gmu->ifpc_count += a6xx_gmu_ifpc_counter(gmu);
++
+ 		a6xx_gmu_shutdown(gmu);
++	}
+ 
+ 	/* Remove the bus vote */
+ 	dev_pm_opp_set_opp(&gpu->pdev->dev, NULL);
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+@@ -115,6 +115,9 @@
+ 
+ 	bool initialized;
+ 	bool hung;
++
++	/* IFPC entries counted by earlier GMU boots (the counter restarts with each boot) */
++	u64 ifpc_count;
+ 	bool legacy; /* a618 or a630 */
+ 
+ 	/* For power domain callback */
+@@ -234,6 +237,7 @@
+ int a6xx_hfi_send_prep_slumber(struct a6xx_gmu *gmu);
+ int a6xx_hfi_set_freq(struct a6xx_gmu *gmu, u32 perf_index, u32 bw_index);
+ 
++u64 a6xx_gmu_ifpc_counter(struct a6xx_gmu *gmu);
+ bool a6xx_gmu_gx_is_on(struct adreno_gpu *adreno_gpu);
+ void a6xx_gmu_dump_debug(struct a6xx_gmu *gmu, const char *why);
+ bool a7xx_gmu_gx_is_on(struct adreno_gpu *adreno_gpu);
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -10,10 +10,14 @@
+ #include "a6xx_gmu.xml.h"
+ 
+ #include <linux/bitfield.h>
++#include <linux/debugfs.h>
+ #include <linux/devfreq.h>
+ #include <linux/pm_domain.h>
+ #include <linux/soc/qcom/llcc-qcom.h>
+ 
++#include <drm/drm_debugfs.h>
++#include <drm/drm_file.h>
++
+ #define GPU_PAS_ID 13
+ 
+ static u64 a6xx_gmu_get_timestamp(struct msm_gpu *gpu)
+@@ -2330,6 +2334,52 @@
+ 	kfree(a6xx_gpu);
+ }
+ 
++#ifdef CONFIG_DEBUG_FS
++/*
++ * Number of times the GMU collapsed the GX rail between jobs (IFPC entries)
++ * since boot. Stays at zero when IFPC is not enabled or is held off, for
++ * instance by a client with MSM_PARAM_SYSPROF set to 1.
++ */
++static int a7xx_ifpc_count_show(struct seq_file *m, void *unused)
++{
++	struct drm_info_node *node = m->private;
++	struct msm_drm_private *priv = node->minor->dev->dev_private;
++	struct msm_gpu *gpu = priv->gpu;
++	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(to_adreno_gpu(gpu));
++	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
++	u64 count;
++
++	mutex_lock(&gmu->lock);
++	count = gmu->ifpc_count;
++
++	/* The counter is only readable while the GMU is up */
++	if (pm_runtime_get_if_active(&gpu->pdev->dev) > 0) {
++		count += a6xx_gmu_ifpc_counter(gmu);
++		pm_runtime_put_autosuspend(&gpu->pdev->dev);
++	}
++	mutex_unlock(&gmu->lock);
++
++	seq_printf(m, "%llu\n", count);
++
++	return 0;
++}
++
++static struct drm_info_list a7xx_debugfs_list[] = {
++	{ "ifpc_count", a7xx_ifpc_count_show },
++};
++
++static void a7xx_debugfs_init(struct msm_gpu *gpu, struct drm_minor *minor)
++{
++	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
++
++	if (!(adreno_gpu->info->quirks & ADRENO_QUIRK_IFPC))
++		return;
++
++	drm_debugfs_create_files(a7xx_debugfs_list, ARRAY_SIZE(a7xx_debugfs_list),
++				 minor->debugfs_root, minor);
++}
++#endif
++
+ static u64 a6xx_gpu_busy(struct msm_gpu *gpu, unsigned long *out_sample_rate)
+ {
+ 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+@@ -2892,6 +2942,9 @@
+ 		.progress = a6xx_progress,
+ 		.sysprof_setup = a6xx_gmu_sysprof_setup,
+ 		.perfcntr_configure = a6xx_perfcntr_configure,
++#ifdef CONFIG_DEBUG_FS
++		.debugfs_init = a7xx_debugfs_init,
++#endif
+ 	},
+ 	.init = a6xx_gpu_init,
+ 	.get_timestamp = a6xx_gmu_get_timestamp,

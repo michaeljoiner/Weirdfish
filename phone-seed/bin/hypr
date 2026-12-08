@@ -1,0 +1,93 @@
+#!/bin/sh
+# hypr VERB [ARG]: Hyprland actions for scripts and agents.
+# With the Lua config (Hyprland 0.56), `hyprctl dispatch` takes a Lua
+# expression; the classic `hyprctl dispatch workspace 1` no longer works.
+#   hypr exec [--id NAME] CMD...   start CMD on a new empty workspace (a new "app"), in its own
+#                           systemd scope app-NAME-PID under app.slice (bin/app-run), so phone-memd
+#                           can measure, freeze and kill it. PHONE_NO_SCOPE=1 skips the scope.
+#   hypr workspace N|e+1|e-1
+#   hypr home               workspace 1, the home screen (saves a switcher thumbnail of the app first, bin/thumb-grab)
+#   hypr dpms on|off|toggle  on and off also write $XDG_RUNTIME_DIR/phone-screen, so phone-idled's
+#                           screen timeout runs whenever the panel is lit (a test that lit it and
+#                           never turned it off left the panel on at full brightness, 2026-10-16).
+#                           Hold an idle inhibitor to keep it lit (systemd-inhibit --what=idle).
+#                           `dpms on` during the always-on view runs `power-key wake` (issue #1037).
+#   hypr focuswindow ADDR   (address from `hyprctl -j clients`, 0x...)
+#   hypr closewindow ADDR   (0x... from `hyprctl -j clients` filtered on the app's class). An empty or other ADDR is
+#                           refused (exit 2): it used to close the active window, and a script whose app had already
+#                           quit closed the home screen that way (2026-11-07). `hypr closewindow --active` closes the
+#                           window in front on purpose, never the home screen (class phone.shell).
+#   hypr sendshortcut MODS KEY   key press to the focused window (hypr sendshortcut alt Left,
+#                           hypr sendshortcut "" Escape). Uses wtype when installed (known to work
+#                           on this phone), else Hyprland's send_shortcut dispatcher.
+# Any other argument list is passed to `hyprctl dispatch` as Lua.
+if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+  run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+  HYPRLAND_INSTANCE_SIGNATURE=$(ls -t "$run/hypr" 2>/dev/null | head -1)
+  export XDG_RUNTIME_DIR="$run" HYPRLAND_INSTANCE_SIGNATURE
+fi
+
+# Quote a shell string as a Lua string literal.
+lua_str() { printf '"%s"' "$(printf %s "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
+
+# Quote a string for sh.
+sq() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
+
+verb=$1; [ $# -gt 0 ] && shift
+case "$verb" in
+  exec)
+    appid=
+    if [ "$1" = --id ]; then appid=$2; shift 2; fi
+    cmd=$*
+    here=$(cd "$(dirname "$0")" && pwd)
+    [ -x "$here/app-run" ] && cmd="$here/app-run${appid:+ --id $(sq "$appid")} -c $(sq "$cmd")"
+    lua="hl.dsp.exec_cmd($(lua_str "$cmd"), { workspace = \"empty\" })" ;;
+  home)
+    # grab a switcher picture of the app being left (a finger on the pill already does this)
+    [ -x "$(dirname "$0")/thumb-grab" ] && "$(dirname "$0")/thumb-grab"
+    lua='hl.dsp.focus({ workspace = 1 })' ;;
+  workspace)
+    case "$1" in
+      ''|*[!0-9]*) lua="hl.dsp.focus({ workspace = $(lua_str "$1") })" ;;
+      *)           lua="hl.dsp.focus({ workspace = $1 })" ;;
+    esac ;;
+  dpms)
+    lua="hl.dsp.dpms({ action = $(lua_str "${1:-toggle}") })"
+    # `dpms on` during the always-on view (issue #1037): the panel is lit already, so the dispatch changed nothing
+    # and the phone stayed in AOD (dim, the page's AOD view, phone-screen "aod"); an agent's wake for a screenshot or
+    # a test's wake left Home black until a power-key press. It goes through `power-key wake` now, the power key's
+    # own wake (lock view first, then aod off). power-key's own calls carry PHONE_POWER_KEY and are not redirected.
+    if [ "${1:-}" = on ] && [ -z "${PHONE_POWER_KEY:-}" ] && [ -e "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-aod" ]; then
+      exec "$(cd "$(dirname "$0")" && pwd)/power-key" wake
+    fi
+    case "${1:-}" in
+      on|off)
+        hyprctl dispatch "$lua"; rc=$?
+        [ -e "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-aod" ] || echo "$1" > "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-screen" 2>/dev/null
+        exit $rc ;;
+    esac ;;
+  focuswindow) lua="hl.dsp.focus({ window = $(lua_str "address:$1") })" ;;
+  closewindow)
+    case "$1" in
+      --active)
+        a=$(hyprctl -j activewindow 2>/dev/null | jq -r '"\(.class // "") \(.address // "")"')
+        case "$a" in
+          "phone.shell "*) echo "hypr closewindow: the active window is the home screen, not closing it" >&2; exit 2 ;;
+          *" 0x"*) set -- "${a##* }" ;;
+          *) echo "hypr closewindow: no active window" >&2; exit 2 ;;
+        esac ;;
+      0x[0-9a-fA-F]*) ;;
+      *) echo "hypr closewindow: needs a window address (0x... from hyprctl -j clients) or --active, got '$1'; not closing anything" >&2; exit 2 ;;
+    esac
+    # phone-memd may have frozen a background app; a frozen app never answers the close request
+    timeout 3 python3 "$(cd "$(dirname "$0")/.." && pwd)/shell/memd.py" ctl thaw "$1" >/dev/null 2>&1
+    lua="hl.dsp.window.close({ window = $(lua_str "address:$1") })" ;;
+  sendshortcut)
+    mods=$1; key=$2
+    if command -v wtype >/dev/null 2>&1; then
+      if [ -n "$mods" ]; then exec wtype -M "$mods" -k "$key" -m "$mods"; else exec wtype -k "$key"; fi
+    fi
+    lua="hl.dsp.send_shortcut({ mods = $(lua_str "$(printf %s "$mods" | tr a-z A-Z)"), key = $(lua_str "$key"), window = \"activewindow\" })" ;;
+  *)           lua="$verb $*" ;;
+esac
+exec hyprctl dispatch "$lua"

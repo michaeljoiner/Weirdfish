@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+# Native messaging host "phone.open_url" for the phone browser extension (bg.js). Chromium starts
+# it per message; the manifest that points here is written into each profile by shell/webapps.mjs
+# (<profile>/NativeMessagingHosts/phone.open_url.json).
+#
+#   {"url": "https://...", "from": "browser"}   shared profile (CHROME_DESKTOP=phone-browser.desktop):
+#       a link to an installed web app's site opens in that app ({"action": "close"}); any other
+#       link is left to the browser ({"action": "tab"}: the extension opens it as a tab).
+#   {"url": "https://...", "from": "app"}   per-app profile: phone-open-url (the default browser,
+#       or the web app for that site), {"action": "close"}.
+#   {"notify": {"title", "body", "file"?}}   a notification (downloads), from the browser; with a
+#       file it carries x-phone-open, so a tap on the banner opens the file.
+#   {"open": "/home/.../Downloads/x"}   xdg-open of a downloaded file (downloads.html).
+#   {"home": true}   Back at a page with nothing behind it (cs.js): POST /api/navigate {view: "home"}, with the token.
+#   {"android": {"pkg", "install"?}}   the "This app is for Android" sheet (cs.js): Waydroid and its store, or install.
+import json, os, re, shutil, struct, subprocess, sys, urllib.request
+
+API = os.environ.get("PHONE_API", "http://127.0.0.1:7777")
+
+
+class _PhoneToken(urllib.request.BaseHandler):
+    # phone-server's per-boot token (docs/API.md "Token") on every request to the local API, read at each request
+    # (a server restart keeps the file, a reboot makes a new one).
+    def http_request(self, req):
+        if req.host in ("127.0.0.1:7777", "localhost:7777"):
+            try:
+                with open(os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid(), "phone-api-token")) as f:
+                    req.add_unredirected_header("X-Phone-Token", f.read().strip())
+            except OSError:
+                pass
+        return req
+
+
+urllib.request.install_opener(urllib.request.build_opener(_PhoneToken()))
+SHARED = os.environ.get("CHROME_DESKTOP", "") == "phone-browser.desktop"
+
+
+def api(path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(API + path, data=data, method="POST" if data else "GET",
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def open_url(url):
+    return subprocess.run(["/usr/local/bin/phone-open-url", url], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20).returncode == 0
+
+
+def download_path(f):
+    """A file under ~/Downloads, resolved (no .. or links out), else None."""
+    if not isinstance(f, str) or not f:
+        return None
+    base = os.path.realpath(os.path.expanduser("~/Downloads"))
+    p = os.path.realpath(f)
+    return p if p.startswith(base + os.sep) and os.path.isfile(p) else None
+
+
+PKG = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$")
+APPS = os.path.expanduser("~/.local/share/applications")
+# Android app stores Waydroid may hold (docs/ANDROID-APPS.md: the owner's rule is no Google account, so F-Droid)
+STORES = (("org.fdroid.fdroid", "F-Droid"), ("com.aurora.store", "Aurora Store"), ("com.android.vending", "Play Store"))
+WAYDROID_BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "bin", "phone-waydroid")
+
+
+def android(a):
+    # cs.js's "This app is for Android" sheet (docs/BROWSER.md "App store links"). check: is Waydroid set up, which
+    # store it has, is the app installed (Waydroid writes waydroid.<package>.desktop for every launcher app). install:
+    # open the app if it is installed, else its page in the store (market://details, which F-Droid and Play take);
+    # phone-waydroid start brings Android up first (1 to 3 min cold). Never waits for Android.
+    pkg = a.get("pkg") if isinstance(a.get("pkg"), str) and PKG.match(a.get("pkg") or "") else ""
+    has = shutil.which("waydroid") is not None and os.path.exists("/var/lib/waydroid/waydroid.cfg")
+    store = next((name for p, name in STORES if os.path.exists(os.path.join(APPS, "waydroid.%s.desktop" % p))), None)
+    installed = bool(pkg) and os.path.exists(os.path.join(APPS, "waydroid.%s.desktop" % pkg))
+    if not a.get("install"):
+        return {"ok": True, "waydroid": has, "store": store, "installed": installed}
+    if not (has and pkg and (installed or store)):
+        return {"ok": False}
+    cmd = ["waydroid", "app", "launch", pkg] if installed else \
+        ["waydroid", "app", "intent", "android.intent.action.VIEW", "market://details?id=" + pkg]
+    subprocess.Popen(["sh", "-c", '"$0" start >/dev/null 2>&1 && exec "$@"', WAYDROID_BIN, *cmd], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return {"ok": True}
+
+
+def handle(msg):
+    if msg.get("home") is True:
+        # cs.js: the shell's Back on a page with nothing behind it closes the app, like Android: home. Here, not in
+        # bg.js, because this process can read phone-server's token (issue eddb63be).
+        try:
+            return {"ok": bool(api("/api/navigate", {"view": "home"}).get("ok"))}
+        except (OSError, ValueError):
+            return {"ok": False}
+    if isinstance(msg.get("open"), str):
+        p = download_path(msg["open"])
+        if p:
+            subprocess.Popen(["xdg-open", p], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        return {"ok": bool(p)}
+    url = msg.get("url")
+    if isinstance(url, str):
+        if not re.match(r"^https?://", url) or len(url) > 8192:
+            return {"ok": False}
+        if not SHARED:
+            return {"ok": open_url(url), "action": "close"}
+        try:
+            app = api("/api/webapps/route", {"url": url}).get("app")
+        except (OSError, ValueError):
+            app = None
+        if app:
+            return {"ok": open_url(url), "action": "close"}
+        return {"ok": True, "action": "tab"}
+    a = msg.get("android")
+    if isinstance(a, dict):
+        return android(a)
+    sh = msg.get("share")
+    if isinstance(sh, dict):
+        payload = {"from": "webapp"}
+        if isinstance(sh.get("url"), str) and re.match(r"^https?://", sh["url"]):
+            payload["url"] = sh["url"][:8192]
+        if isinstance(sh.get("title"), str) and sh["title"]:
+            payload["title"] = sh["title"][:200]
+        if isinstance(sh.get("text"), str) and sh["text"]:
+            payload["text"] = sh["text"][:2000]
+        if "url" in payload or "text" in payload:
+            try:
+                return {"ok": bool(api("/api/share/sheet", payload).get("ok"))}
+            except (OSError, ValueError):
+                return {"ok": False}
+        return {"ok": False}
+    n = msg.get("notify")
+    if isinstance(n, dict):
+        title = str(n.get("title") or "Browser")[:120]
+        body = str(n.get("body") or "")[:300]
+        f = download_path(n.get("file"))
+        hint = ["-h", "string:x-phone-open:" + f] if f else []
+        subprocess.run(["notify-send", "-a", "Browser", "-h", "string:desktop-entry:phone-browser", *hint,
+                        "-i", "folder-download", title, body],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        return {"ok": True}
+    return {"ok": False}
+
+
+def main():
+    raw = sys.stdin.buffer.read(4)
+    if len(raw) < 4:
+        return
+    n = struct.unpack("=I", raw)[0]
+    if n > 65536:
+        return
+    try:
+        msg = json.loads(sys.stdin.buffer.read(n))
+    except ValueError:
+        msg = {}
+    try:
+        out = handle(msg if isinstance(msg, dict) else {})
+    except Exception as e:      # never leave the extension waiting
+        out = {"ok": False, "error": str(e)[:200]}
+    data = json.dumps(out).encode()
+    sys.stdout.buffer.write(struct.pack("=I", len(data)) + data)
+    sys.stdout.buffer.flush()
+
+
+main()

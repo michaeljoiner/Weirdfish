@@ -1,0 +1,127 @@
+#!/usr/bin/python3 -I
+# phone-open-scheme URL: the handler for the non-web links a page hands to the system (board #357, docs/BROWSER.md
+# "Links to other apps"): Chromium runs xdg-open for them, and xdg-open finds this through /etc/xdg/mimeapps.list
+# (phone-open-scheme.desktop). Without it xdg-open found no app, and the GTK portal's "Open With" window (no apps
+# available, 554 px wide) came up and stayed after the browser closed.
+#   intent:  (Android app links) -> S.browser_fallback_url or the https page it stands for; one for the Google Maps
+#            app opens nothing (Google Maps fires them from its own page)
+#   geo:, maps:, comgooglemaps:  -> Google Maps search (the Maps web app takes it, /api/webapps/route)
+#   mailto:  -> Gmail's compose page;  tel:, sms: -> the Phone app's keypad with the number (never dials)
+#   market:, itms-apps: (App Store) and anything else -> one quiet notification, nothing opens
+# Web pages go through POST /api/open {url}, so the web app for the site takes them, as a tapped link does.
+# Pages fire these links by themselves, again and again (Google Maps sends an app link at every load and a market:
+# link at each retry of "Continue"; the policy launches them with no question), and each one opened a tab: 40 tabs
+# in a minute in the emulator. So an app link to Google Maps opens nothing (the page is Google Maps already, in the
+# Browser), market: opens nothing, and the same page is opened at most once a minute, any page once in 3 seconds.
+import json, os, re, sys, time, urllib.parse, urllib.request
+
+API = os.environ.get("PHONE_API", "http://127.0.0.1:7777")
+MAPS = "https://www.google.com/maps/search/?api=1&query="
+q = urllib.parse.quote
+
+
+def headers():
+    h = {"Content-Type": "application/json"}
+    try:
+        with open(os.path.join(RUN, "phone-api-header")) as f:
+            k, _, v = f.read().strip().partition(":")
+            if k and v: h[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return h
+
+
+def post(path, body):
+    try:
+        r = urllib.request.urlopen(urllib.request.Request(API + path, json.dumps(body).encode(), headers()), timeout=5)
+        return r.status < 400
+    except Exception as e:
+        print("phone-open-scheme: %s %s" % (path, e), file=sys.stderr)
+        return False
+
+
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+SEEN = os.path.join(RUN, "phone-open-scheme.json")
+
+
+def repeat(url):
+    # True when this page was opened in the last minute or any page in the last 3 s (the loop guard above)
+    now = time.time()
+    try:
+        with open(SEEN) as f: seen = {k: v for k, v in json.load(f).items() if now - v < 60}
+    except (OSError, ValueError, AttributeError):
+        seen = {}
+    if url in seen or any(now - v < 3 for v in seen.values()): return True
+    seen[url] = now
+    try:
+        with open(SEEN + ".tmp", "w") as f: json.dump(seen, f)
+        os.replace(SEEN + ".tmp", SEEN)
+    except OSError:
+        pass
+    return False
+
+
+def web(url):
+    # maps.google.<tld>/... is www.google.com/maps/..., the Google Maps web app's scope (apps/google-maps, #356)
+    s = urllib.parse.urlsplit(url)
+    if s.hostname and s.hostname.startswith("maps.google."):
+        path = s.path if s.path.startswith("/maps") else "/maps" + (s.path if s.path != "/" else "")
+        url = urllib.parse.urlunsplit(("https", "www.google.com", path, s.query, s.fragment))
+    if repeat(url): return True
+    return post("/api/open", {"url": url})
+
+
+def nothing(scheme):
+    body = ("It is for an Android app." if scheme in ("intent", "market") else "It is for an iPhone app." if scheme.startswith("itms")
+            else "No app on this phone opens %s: links." % scheme)
+    post("/api/notifications/send", {"title": "Can't open this link", "body": body,
+                                     "app": "phone-browser", "urgency": "low", "transient": True, "nodup": True})
+    return False
+
+
+def intent(u):
+    # intent://HOST/PATH?Q#Intent;scheme=https;package=P;S.browser_fallback_url=ENC;end
+    body, _, frag = u.partition("#Intent;")
+    extras = {}
+    for part in frag.split(";"):
+        k, eq, v = part.partition("=")
+        if eq: extras[k] = urllib.parse.unquote(v)
+    rest = body[len("intent:"):]
+    scheme = extras.get("scheme", "").lower()
+    if scheme == "geo": return geo("geo:" + rest)
+    # Google Maps asking for its Android app (its fallback is Google Maps again): the page sending it is Google Maps,
+    # here, so nothing to open. Before, each one opened another Google Maps tab, which sent another.
+    if "maps" in extras.get("package", "") or re.match(r"//(maps\.google\.|www\.google\.[^/]+/maps)", rest): return True
+    fb = extras.get("S.browser_fallback_url", "")
+    if re.match(r"https?://", fb, re.I): return web(fb)
+    if scheme in ("http", "https") and rest.startswith("//"): return web(scheme + ":" + rest)
+    if scheme: return dispatch(scheme + ":" + rest)
+    return nothing("intent")
+
+
+def geo(u):
+    rest = u.split(":", 1)[1].lstrip("/")
+    point, _, query = rest.partition("?")
+    qs = urllib.parse.parse_qs(query)
+    term = (qs.get("q") or qs.get("query") or qs.get("daddr") or [""])[0] or point.split(";")[0]
+    if not term or term in ("0,0",): return web("https://www.google.com/maps")
+    return web(MAPS + q(term))
+
+
+def dispatch(u):
+    scheme = u.split(":", 1)[0].lower()
+    if scheme == "intent": return intent(u)
+    if scheme in ("http", "https"): return web(u)
+    if scheme in ("geo", "maps", "comgooglemaps", "comgooglemaps-x-callback"): return geo(u)
+    if scheme == "mailto": return web("https://mail.google.com/mail/?extsrc=mailto&url=" + q(u, safe=""))
+    if scheme in ("tel", "sms", "smsto", "callto"):
+        num = re.sub(r"[^0-9+*#]", "", urllib.parse.unquote(u.split(":", 1)[1].split("?")[0].split(";")[0]))
+        if repeat("dial:" + num): return True
+        return post("/api/navigate", {"view": "app", "app": "phone", "link": "dial=" + q(num, safe="+")})
+    return nothing(scheme)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or ":" not in sys.argv[1]:
+        print("usage: phone-open-scheme URL", file=sys.stderr); sys.exit(2)
+    sys.exit(0 if dispatch(sys.argv[1].strip()) else 1)

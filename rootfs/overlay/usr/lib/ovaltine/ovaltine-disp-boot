@@ -1,0 +1,30 @@
+#!/bin/sh
+# ovaltine-disp-boot: record the display's boot state once per boot (#178, resets lane, 2026-11-15).
+# Why: every hard_reset boot comes up with DPU kickoff timeouts from the first commit, every usb_charger boot is
+# clean. Patch 0122 keeps the display PLL as ABL left it when ABL left it running, so the PLL rates here tell
+# whether ABL handed over a different display clock setup on the two kinds of boot.
+# Read only: debugfs clk files (the clock framework's cached values, no register reads), the genpd summary,
+# regulator sysfs, /proc/cmdline. Two snapshots: "early" before Hyprland's first commit (about 13 s on a starved
+# boot), "late" 60 s later. Appends to /var/log/phone/disp-boot.log and prints to the journal.
+LOG=/var/log/phone/disp-boot.log
+mkdir -p /var/log/phone
+D=/sys/kernel/debug
+snap() {
+  echo "== $1 boot=$(cat /proc/sys/kernel/random/boot_id) uptime=$(cut -d' ' -f1 /proc/uptime) $(date -Is)"
+  echo "abl: $(tr ' ' '\n' < /proc/cmdline | grep -E '^oplusboot\.(startupmode|mode)=' | tr '\n' ' ')"
+  for c in disp_cc_pll0 disp_cc_pll1 disp_cc_mdss_mdp_clk_src disp_cc_mdss_byte0_clk_src disp_cc_mdss_pclk0_clk_src \
+           disp_cc_mdss_esc0_clk_src $(ls $D/clk 2>/dev/null | grep -E '^dsi0_' ); do
+    f=$D/clk/$c; [ -d "$f" ] || continue
+    echo "clk $c en=$(cat $f/clk_enable_count) prep=$(cat $f/clk_prepare_count) rate=$(cat $f/clk_rate) parent=$(cat $f/clk_parent 2>/dev/null)"
+  done
+  grep -E '^(mdss|disp|mmcx|mxc)' $D/pm_genpd/pm_genpd_summary 2>/dev/null | awk '{print "genpd", $1, $2}'
+  for r in /sys/class/regulator/regulator.*; do
+    case $(cat $r/name 2>/dev/null) in vreg_l12c_1p8|vreg_l13c_3p1|vreg_l10c_1p2)
+      echo "reg $(cat $r/name) state=$(cat $r/state) users=$(cat $r/num_users)";; esac
+  done
+  dmesg | grep -v 'Kernel command line' | grep -E 'rm692e5|power cycle at first|panel init|dpu error|kickoff timeout|ctl .* reset failure' | head -8 | sed 's/^/dmesg /'
+}
+[ -d $D/clk ] || mount -t debugfs none $D 2>/dev/null
+snap early | tee -a $LOG
+sleep 60
+snap late | tee -a $LOG

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+# Board task #174 (UNTESTED): on a release image the sensor registry folder ships empty. Fill it once from this
+# phone's own persist partition, read-only, before the sensor DSP's file server starts. Pulled in by
+# hexagonrpcd-sdsp.service.d/05-registry.conf, so it needs no enable step. Skipped when the folder has files
+# (every development image, and every boot after the first on a release image).
+[Unit]
+Description=Sensor registry from this phone's persist partition (first boot)
+ConditionDirectoryNotEmpty=!/usr/share/qcom/sm8475/OnePlus/ovaltine/sensors/registry
+After=local-fs.target systemd-udev-settle.service
+Before=hexagonrpcd-sdsp.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ovaltine-sensor-registry
+TimeoutStartSec=30

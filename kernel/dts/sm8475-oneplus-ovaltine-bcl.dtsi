@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * OnePlus 10T (ovaltine): PMIC battery current limit (BCL) levels (thermal2/cputhermal lane, issue #429).
+ * Goes to kernel/dts/sm8475-oneplus-ovaltine-bcl.dtsi, included from the board dts after the usb-therm
+ * include (T10-board-include.patch). Needs the driver T10-0001 (CONFIG_QCOM_PMIC_BCL=m).
+ *
+ * Hardware facts from reference/stock-a09/live.dts (nothing copied): both blocks sit at 0x4700, interrupts on
+ * peripheral 0x47, irq 0/1/2 = bcl-lvl0/1/2; pm8350c (SID 2) watches VPH_PWR ("vph" maps), pm8350b (SID 3)
+ * watches the battery ("vbat" maps). The voltage thresholds are not in the DT: the boot firmware programs
+ * them and the driver logs them at probe. Stock's zones (pm8350{b,c}-bcl-lvl0..2, trip 1, step_wise,
+ * passive polling 100 ms, no idle polling) drive the same maps on both PMICs:
+ *   lvl0: pause cpu5 (one of three A710s), GPU state 2, cdsp 2, LTE 8, NR 6, NR SCG 3
+ *   lvl1: pause cpu6 and cpu7 (one A710 and the X2), GPU state 4, cdsp 4, LTE 10, NR 9, NR SCG 10
+ *   lvl2: GPU state 9, cdsp 5 and up
+ * Stock also has ibat lvl0/1 zones at 9000/10000 mA with no maps (monitoring only): left out.
+ *
+ * Mainline has no CPU pause, cdsp or modem cooling devices. CPU pause becomes a cpufreq cap on the A710
+ * cluster (the X2's real clock follows the A710 level, thermal2-1019.md 20:53, so capping cpu4 also caps
+ * the X2) and, for lvl1, the X2's lowest state, the nearest thing to pausing it. GPU states are stock's
+ * (the board dts carries stock's 13 levels: state 2 = third level from the top, 4 = fifth, 9 = tenth).
+ *   lvl0: cpu4 state 7 = 1996.8 MHz (of 2745.6), GPU 2
+ *   lvl1: cpu4 state 10 = 1651.2 MHz, cpu7 state 20 = 787.2 MHz, GPU 4
+ *   lvl2: GPU 9
+ * Trips use hysteresis 0: the sensor reads 0 or 1, and on mainline's step_wise a crossed trip clears when the
+ * reading drops below (temperature - hysteresis), so stock's hysteresis 1 would never clear.
+ */
+
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/thermal/thermal.h>
+
+&pm8350b {
+	pm8350b_bcl: bcl@4700 {
+		compatible = "qcom,pm8350b-bcl";
+		reg = <0x4700>;
+		interrupts = <0x3 0x47 0x0 IRQ_TYPE_EDGE_RISING>,
+			     <0x3 0x47 0x1 IRQ_TYPE_EDGE_RISING>,
+			     <0x3 0x47 0x2 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "bcl-lvl0", "bcl-lvl1", "bcl-lvl2";
+		#thermal-sensor-cells = <1>;
+	};
+};
+
+&pm8350c {
+	pm8350c_bcl: bcl@4700 {
+		compatible = "qcom,pm8350c-bcl";
+		reg = <0x4700>;
+		interrupts = <0x2 0x47 0x0 IRQ_TYPE_EDGE_RISING>,
+			     <0x2 0x47 0x1 IRQ_TYPE_EDGE_RISING>,
+			     <0x2 0x47 0x2 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "bcl-lvl0", "bcl-lvl1", "bcl-lvl2";
+		#thermal-sensor-cells = <1>;
+	};
+};
+
+/ {
+	thermal-zones {
+		vbat-lvl0-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <0>;
+			thermal-sensors = <&pm8350b_bcl 0>;
+
+			trips {
+				vbat_lvl0: trip0 {
+					temperature = <1>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&vbat_lvl0>;
+					cooling-device = <&cpu4 7 7>,
+							 <&gpu 2 2>;
+				};
+			};
+		};
+
+		vbat-lvl1-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <0>;
+			thermal-sensors = <&pm8350b_bcl 1>;
+
+			trips {
+				vbat_lvl1: trip0 {
+					temperature = <1>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&vbat_lvl1>;
+					cooling-device = <&cpu4 10 10>,
+							 <&cpu7 20 20>,
+							 <&gpu 4 4>;
+				};
+			};
+		};
+
+		vbat-lvl2-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <0>;
+			thermal-sensors = <&pm8350b_bcl 2>;
+
+			trips {
+				vbat_lvl2: trip0 {
+					temperature = <1>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&vbat_lvl2>;
+					cooling-device = <&gpu 9 9>;
+				};
+			};
+		};
+
+		vph-lvl0-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <0>;
+			thermal-sensors = <&pm8350c_bcl 0>;
+
+			trips {
+				vph_lvl0: trip0 {
+					temperature = <1>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&vph_lvl0>;
+					cooling-device = <&cpu4 7 7>,
+							 <&gpu 2 2>;
+				};
+			};
+		};
+
+		vph-lvl1-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <0>;
+			thermal-sensors = <&pm8350c_bcl 1>;
+
+			trips {
+				vph_lvl1: trip0 {
+					temperature = <1>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&vph_lvl1>;
+					cooling-device = <&cpu4 10 10>,
+							 <&cpu7 20 20>,
+							 <&gpu 4 4>;
+				};
+			};
+		};
+
+		vph-lvl2-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <0>;
+			thermal-sensors = <&pm8350c_bcl 2>;
+
+			trips {
+				vph_lvl2: trip0 {
+					temperature = <1>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&vph_lvl2>;
+					cooling-device = <&gpu 9 9>;
+				};
+			};
+		};
+	};
+};

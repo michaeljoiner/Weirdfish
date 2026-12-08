@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<!-- Calendar's home widget (#205): the next event (small), the next three (medium) or the next seven (large, docs/WIDGETS.md).
+     The shell reads the next 14 days from the server (source "calendar.next", #206) and posts them with the card's colours and
+     size; this page has no storage and no network. -->
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; font-family: var(--font); color: var(--ink); }
+  body { display: flex; gap: 14px; padding: 8px 16px; box-sizing: border-box; -webkit-user-select: none; user-select: none; }
+  .main { flex: 1.3; min-width: 0; display: flex; flex-direction: column; justify-content: center; }
+  .day { flex: none; line-height: 1.2; font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--accent, var(--ink)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .title { flex: none; margin-top: 3px; font-size: 17px; font-weight: 600; line-height: 1.2; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  .when { flex: none; line-height: 1.3; margin-top: 3px; font-size: 13px; color: var(--ink-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .more { flex: 1; min-width: 0; display: none; flex-direction: column; justify-content: center; gap: 8px; }
+  .row { display: flex; align-items: baseline; gap: 6px; min-width: 0; font-size: 13px; }
+  .row .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: currentColor; align-self: center; }
+  .row .t { flex: none; color: var(--ink-dim); font-variant-numeric: tabular-nums; }
+  .row .n { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  body:not([data-size="small"]) .more.has { display: flex; }
+  body[data-size="large"] { flex-direction: column; justify-content: flex-start; gap: 14px; padding: 16px; }
+  body[data-size="large"] .main, body[data-size="large"] .more { flex: none; justify-content: flex-start; }
+  body[data-size="large"] .more { gap: 11px; }
+  body[data-size="large"] .row { font-size: 15px; }
+</style></head><body data-size="small">
+<div class="main"><div class="day" id="day"></div><div class="title" id="title"></div><div class="when" id="when"></div></div>
+<div class="more" id="more"></div>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const DAY = 864e5;
+  const midnight = (ms) => { const d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime(); };
+  const ymd = (s) => { const p = String(s).split("-").map(Number); return new Date(p[0], p[1] - 1, p[2]).getTime(); };
+  const startOf = (e) => e.allDay ? ymd(e.start) : e.start, endOf = (e) => e.allDay ? ymd(e.end) : e.end;
+  function dayLabel(ms, now) {
+    const n = Math.round((midnight(ms) - midnight(now)) / DAY);
+    if (n <= 0) return "Today";
+    if (n === 1) return "Tomorrow";
+    return new Date(ms).toLocaleDateString([], n < 7 ? { weekday: "long" } : { weekday: "short", month: "short", day: "numeric" });
+  }
+  function show(day, title, when) { $("day").textContent = day; $("title").textContent = title; $("when").textContent = when; }
+  function paint(d) {
+    const more = $("more");
+    more.textContent = ""; more.classList.remove("has");
+    const now = Date.now();
+    if (!d || !Array.isArray(d.events)) { show("Calendar", "", ""); return; }
+    const horizon = midnight(d.at || 0) + (d.days || 14) * DAY;
+    const left = d.events.filter((e) => e && endOf(e) > now).sort((a, b) => startOf(a) - startOf(b));
+    if (!left.length) {
+      show("Calendar", "No events", "until " + new Date(horizon - DAY).toLocaleDateString([], { month: "short", day: "numeric" }));
+      return;
+    }
+    // a timed event later today comes before an all-day one (which "starts" at midnight and would always win)
+    const today = midnight(now) + DAY;
+    const first = left.find((e) => !e.allDay && e.start < today) || left[0];
+    const rest = left.filter((e) => e !== first).slice(0, document.body.dataset.size === "large" ? 6 : 2);
+    const going = !first.allDay && first.start <= now;
+    show(dayLabel(Math.max(startOf(first), now), now), first.title || "Event",
+      first.allDay ? "All day" : (going ? "Now, until " + first.t2 : first.t + " to " + first.t2) + (first.location ? " · " + first.location : ""));
+    for (const e of rest) {
+      const r = document.createElement("div"); r.className = "row";
+      const dot = document.createElement("span"); dot.className = "dot"; if (e.color) dot.style.color = e.color;
+      const t = document.createElement("span"); t.className = "t";
+      const lab = dayLabel(Math.max(startOf(e), now), now);
+      t.textContent = e.allDay ? (lab === "Today" ? "All day" : lab) : (lab === "Today" ? e.t : lab.slice(0, 3) + " " + e.t);
+      const n = document.createElement("span"); n.className = "n"; n.textContent = e.title || "Event";
+      r.append(dot, t, n); more.append(r);
+    }
+    if (rest.length) more.classList.add("has");
+  }
+  addEventListener("message", (e) => {
+    const m = e.data;
+    if (!m || m.type !== "widget-data") return;
+    window.__last = m;
+    const s = document.documentElement.style, k = m.ink || {};
+    if (k.text) s.setProperty("--ink", k.text);
+    if (k.dim) s.setProperty("--ink-dim", k.dim);
+    if (k.accent) s.setProperty("--accent", k.accent);
+    if (k.font) s.setProperty("--font", k.font);
+    document.body.dataset.size = m.size || (innerWidth > 240 ? "medium" : "small");
+    paint(m.data && m.data.next);
+  });
+  paint(null);
+  parent.postMessage({ type: "widget-ready" }, "*");
+</script>
+</body></html>

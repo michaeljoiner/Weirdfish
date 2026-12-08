@@ -1,0 +1,9 @@
+[Unit]
+Description=Gyroscope for apps (socket; phone-gyrod starts on the first client)
+
+[Socket]
+ListenStream=%t/phone-gyro.sock
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target

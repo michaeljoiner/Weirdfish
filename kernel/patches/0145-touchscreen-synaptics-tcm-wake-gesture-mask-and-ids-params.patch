@@ -1,0 +1,46 @@
+--- a/drivers/input/touchscreen/synaptics_tcm_spi.c
++++ b/drivers/input/touchscreen/synaptics_tcm_spi.c
+@@ -85,6 +85,22 @@
+ /* Gesture opcodes & IDs. */
+ #define SYNA_GESTURE_DTAP		0x01
+ 
++/*
++ * Experiment for single tap to wake (issue #471/#758). The firmware gesture
++ * mask has one bit per gesture; bit 0 is the double tap. The gesture id each
++ * other bit reports is not documented for this panel, so both are parameters:
++ * wake_mask is written to dynamic config 0xfe at suspend, wake_ids is the set
++ * of reported gesture ids (bit N = id N) that count as a wake. Every id seen
++ * while suspended is logged at info level, so one run with wake_mask=0xfe and a
++ * single tap shows which id the firmware uses for it.
++ */
++static unsigned int wake_mask = BIT(0);
++module_param(wake_mask, uint, 0644);
++MODULE_PARM_DESC(wake_mask, "Firmware wake gesture mask, read at suspend (bit 0 double tap)");
++static unsigned int wake_ids = BIT(SYNA_GESTURE_DTAP);
++module_param(wake_ids, uint, 0644);
++MODULE_PARM_DESC(wake_ids, "Reported gesture ids that wake the phone (bit N = id N)");
++
+ /* Opcodes of the touch report config. */
+ enum syna_touch_report_code {
+ 	SYNA_TOUCH_END				= 0,
+@@ -607,7 +623,10 @@
+ 
+ 	if (syna_parse_touch_report(ts) == 0) {
+ 		if (ts->suspended) {
+-			if (ts->gesture_type == SYNA_GESTURE_DTAP) {
++			if (ts->gesture_type)
++				dev_info(ts->dev, "gesture id %u while suspended\n",
++					 ts->gesture_type);
++			if (ts->gesture_type < 32 && (wake_ids & BIT(ts->gesture_type))) {
+ 				dev_dbg(ts->dev,
+ 					"wakeup gesture detected (type=0x%02x)\n",
+ 					ts->gesture_type);
+@@ -995,7 +1014,7 @@
+ 			dev_warn(dev, "failed to enable wakeup gesture mode: %d\n", ret);
+ 
+ 		/* Set gesture mask: bit 0 = DTAP (double-tap to wake) */
+-		ret = syna_set_dynamic_config(ts, SYNA_DC_GESTURE_MASK, BIT(0));
++		ret = syna_set_dynamic_config(ts, SYNA_DC_GESTURE_MASK, wake_mask & 0xffff);
+ 		if (ret)
+ 			dev_warn(dev, "failed to set gesture mask: %d\n", ret);
+ 

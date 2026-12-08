@@ -1,0 +1,47 @@
+--- a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c	2026-10-16 01:41:21.519451510 +0000
++++ b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c	2026-10-16 01:41:21.528451521 +0000
+@@ -3,6 +3,7 @@
+ 
+ #include <linux/completion.h>
+ #include <linux/circ_buf.h>
++#include <linux/iopoll.h>
+ #include <linux/delay.h>
+ #include <linux/list.h>
+ #include <linux/module.h>
+@@ -110,16 +111,33 @@
+ 	return 0;
+ }
+ 
++/*
++ * A response is ready when the GMU rings the MSGQ doorbell, or when the response
++ * queue holds data. On A730 (OnePlus 10T) the GMU was caught with its reply in the
++ * queue (write index ahead of read) while GMU2HOST_INTR_INFO stayed 0 for 10 s:
++ * the doorbell was lost, the host timed out on a live GMU, and the recovery that
++ * followed hung the GPU. Checking the queue too makes a lost doorbell harmless.
++ */
++static bool a6xx_hfi_msg_ready(struct a6xx_gmu *gmu)
++{
++	struct a6xx_hfi_queue *queue = &gmu->queues[HFI_RESPONSE_QUEUE];
++
++	if (gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO) & A6XX_GMU_GMU2HOST_INTR_INFO_MSGQ)
++		return true;
++
++	return READ_ONCE(queue->header->read_index) != READ_ONCE(queue->header->write_index);
++}
++
+ static int a6xx_hfi_wait_for_msg_interrupt(struct a6xx_gmu *gmu, u32 id, u32 seqnum)
+ {
+ 	int ret;
+-	u32 val;
++	bool ready;
+ 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
+ 
+ 	do {
+ 		/* Wait for a response */
+-		ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO, val,
+-			val & A6XX_GMU_GMU2HOST_INTR_INFO_MSGQ, 100, 1000000);
++		ret = read_poll_timeout(a6xx_hfi_msg_ready, ready, ready, 100, 1000000,
++			false, gmu);
+ 
+ 		if (!ret)
+ 			break;

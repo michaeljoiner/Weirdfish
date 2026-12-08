@@ -1,0 +1,37 @@
+# Local build of the AUR libssc-git PKGBUILD (Maintainer there: raihan2000), pinned to the commit the
+# phone runs and patched for the OnePlus 10T (port/rootfs/pkgs-patches/README.md):
+#   libssc-light-data-type.patch  SSC_LIGHT_DATA_TYPE picks the light sensor's data type ("lux_aod")
+#   libssc-sample-rate.patch      per-client rate: writable requested-sample-rate (at most the top
+#                                 advertised rate), min/max-sample-rate, ssccli --rate (2026-10-18,
+#                                 replaces the global SSC_MAX_SAMPLE_RATE cap)
+# Build on the phone: makepkg -f && sudo pacman -U libssc-git-*.pkg.tar.*
+pkgname=libssc-git
+pkgdesc="Library to expose Qualcomm Sensor Core sensors"
+pkgver=0.4.4.r8.g54dd13e
+pkgrel=4
+arch=(aarch64)
+license=(GPL-3.0-or-later)
+url=https://codeberg.org/DylanVanAssche/libssc
+provides=(libssc liblibssc.so)
+conflicts=(libssc)
+depends=("libqmi>=1.33.4" glib2 protobuf-c)
+makedepends=(meson git)
+source=("libssc::git+https://codeberg.org/DylanVanAssche/libssc.git#commit=54dd13e"
+        libssc-light-data-type.patch
+        libssc-sample-rate.patch)
+sha256sums=(SKIP SKIP SKIP)
+
+prepare() {
+    cd libssc
+    patch -p1 < ../libssc-light-data-type.patch
+    patch -p1 < ../libssc-sample-rate.patch
+}
+
+build() {
+    arch-meson libssc build
+    meson compile -C build
+}
+
+package() {
+    DESTDIR="$pkgdir" meson install --no-rebuild -C build
+}

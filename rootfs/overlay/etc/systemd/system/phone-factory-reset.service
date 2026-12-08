@@ -1,0 +1,19 @@
+[Unit]
+Description=Factory reset (armed by Settings > System > Reset through phone-setup)
+# Docs: ~/phone/docs/SECURITY.md
+# Only in the boot after the owner confirmed a reset (phone-setup arms it: a root-only flag, then a restart).
+ConditionPathExists=/var/lib/phone-setup/factory-reset
+DefaultDependencies=no
+Requires=local-fs.target
+After=local-fs.target
+Before=NetworkManager.service bluetooth.service greetd.service display-manager.service phone-firstboot.service sshd.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/phone-setup reset-boot
+TimeoutStartSec=30min
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target

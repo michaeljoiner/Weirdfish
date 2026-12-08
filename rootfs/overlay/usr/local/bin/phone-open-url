@@ -1,0 +1,15 @@
+#!/bin/sh
+# BROWSER for the agents and their login flows: hand the URL to the phone shell
+# (POST /api/open {url}), which opens it in the default browser (docs/BROWSER.md):
+# a tab in the running window, or the browser on its own workspace. If the shell
+# server does not answer, fall back to xdg-open (the same default browser, set by
+# POST /api/browser).
+[ -n "$1" ] || exit 2
+case "$1" in http://*|https://*) ;; *) echo "phone-open-url: not a web URL" >&2; exit 2 ;; esac
+api=${PHONE_API:-http://127.0.0.1:7777}
+ptok=@${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-api-header; [ -r "${ptok#@}" ] || ptok="X-Phone-Token:"   # phone-server's token (phone-seed docs/API.md "Token")
+body=$(jq -cn --arg u "$1" '{url: $u}')
+if curl -H "$ptok" -sf -m 5 -X POST -H 'Content-Type: application/json' -d "$body" "$api/api/open" >/dev/null; then
+  exit 0
+fi
+exec xdg-open "$1"

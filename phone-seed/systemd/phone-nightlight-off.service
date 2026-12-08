@@ -1,0 +1,6 @@
+[Unit]
+Description=Turn the night light off (scheduled)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl --user stop phone-nightlight.service

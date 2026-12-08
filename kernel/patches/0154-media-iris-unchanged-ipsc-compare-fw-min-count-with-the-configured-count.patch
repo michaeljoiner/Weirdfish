@@ -1,0 +1,65 @@
+From: media lane <draft>
+Subject: [PATCH] media: iris: unchanged IPSC: compare fw_min_count with the configured count, not the buffers
+
+Follow-up to 0148/0153. On #164 GStreamer seeks work on H.264 and HEVC (frames keep rising after every seek) but
+VP9 still stalls: the IPSC after the seek carries exactly the properties of the first one (packet log, 2026-11-01
+01:3x, resolution 0x7800438, FW_MIN_OUTPUT_COUNT 11), yet the no-op check failed and the driver took the client
+DRC path. The check also required fw_min_count <= the number of CAPTURE buffers; in split mode the driver itself
+asks for min(4, fw_min_count) CAPTURE buffers for VP9 and AV1 (output_min_count()), so with 11 from the firmware the
+check can never pass for VP9. Comparing with the previous fw_min_count is enough: the CAPTURE queue was set up for it.
+
+Also log the current and previous values when the check fails while streaming (dev_dbg), so a remaining
+difference shows up in the trace.
+
+Built W=1 clean as a module on the #164 tree.
+---
+ .../qcom/iris/iris_hfi_gen2_response.c        | 21 +++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+index 727b8e4..396c786 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+@@ -754,6 +754,7 @@ static bool iris_hfi_gen2_src_change_is_noop(struct iris_inst *inst)
+ 	struct hfi_subscription_params *cur = &inst_hfi_gen2->src_subcr_params;
+ 	struct hfi_subscription_params *prev = &inst_hfi_gen2->src_subcr_params_prev;
+ 	struct vb2_queue *dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
++	bool same;
+ 
+ 	if (inst->domain != DECODER || inst->state != IRIS_INST_STREAMING)
+ 		return false;
+@@ -765,16 +766,32 @@ static bool iris_hfi_gen2_src_change_is_noop(struct iris_inst *inst)
+ 			       IRIS_INST_SUB_DRAIN | IRIS_INST_SUB_INPUT_PAUSE))
+ 		return false;
+ 
+-	return cur->bitstream_resolution == prev->bitstream_resolution &&
++	/*
++	 * fw_min_count is compared with the count the CAPTURE queue was set up
++	 * for, not with the number of CAPTURE buffers: in split mode the driver
++	 * asks for fewer (output_min_count(), 4 for VP9 against 11 from the
++	 * firmware).
++	 */
++	same = cur->bitstream_resolution == prev->bitstream_resolution &&
+ 	       cur->crop_offsets[0] == prev->crop_offsets[0] &&
+ 	       cur->crop_offsets[1] == prev->crop_offsets[1] &&
+ 	       cur->bit_depth == prev->bit_depth &&
+ 	       cur->coded_frames == prev->coded_frames &&
+ 	       cur->fw_min_count <= prev->fw_min_count &&
+-	       cur->fw_min_count <= vb2_get_num_buffers(dst_q) &&
+ 	       cur->color_info == prev->color_info &&
+ 	       cur->profile == prev->profile &&
+ 	       cur->level == prev->level;
++	if (!same)
++		dev_dbg(inst->core->dev,
++			"settings changed: res %#x/%#x crop %#x,%#x/%#x,%#x depth %#x/%#x coded %#x/%#x min %u/%u color %#x/%#x profile %u/%u level %u/%u\n",
++			cur->bitstream_resolution, prev->bitstream_resolution,
++			cur->crop_offsets[0], cur->crop_offsets[1],
++			prev->crop_offsets[0], prev->crop_offsets[1],
++			cur->bit_depth, prev->bit_depth, cur->coded_frames, prev->coded_frames,
++			cur->fw_min_count, prev->fw_min_count, cur->color_info, prev->color_info,
++			cur->profile, prev->profile, cur->level, prev->level);
++
++	return same;
+ }
+ 
+ static int iris_hfi_gen2_handle_src_change(struct iris_inst *inst,

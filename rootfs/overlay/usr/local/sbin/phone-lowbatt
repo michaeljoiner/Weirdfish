@@ -1,0 +1,112 @@
+#!/bin/sh
+# phone-lowbatt: power off cleanly at stock's cut-off instead of letting the pack brown out.
+# Stock (oplus_chg) powers off at qcom,vbatt_power_off 3300 mV per cell; voltage_now here is per cell.
+#
+# What it looks at (all sysfs, read only):
+#  - the weaker cell: min(voltage_now, oem_gauge vol_min). voltage_now follows cell 1 only; the two cells differ
+#    by 10 to 25 mV on this pack. Without oem_gauge it uses voltage_now alone.
+#  - discharging means status Discharging OR current_now above 100 mA (positive = out of the battery on this
+#    firmware). On a weak USB port the status can read Charging while the pack still drains.
+#  - load sag: the cell voltage reads low under load. A compensation of RCOMP milliohm x discharge current (capped
+#    at COMP_MAX) is added before comparing with the limit, so a burst at 20% does not cut the phone. The cap makes
+#    the absolute floor limit minus COMP_MAX (3.18 V per cell by default), reached at any load.
+#  - two samples WAIT seconds apart, both low, so a spike does not count. A garbage read (empty, under 1.5 V) never
+#    counts as low.
+#
+# Triggers: the udev rule (86-phone-lowbatt.rules) starts the service on battery change events under 3.5 V per cell
+# or 15 percent. While discharging in that zone and not yet at the limit, a run arms a one-shot transient timer
+# (WakeSystem=yes) so a phone sleeping in s2idle is still looked at: every WATCH_SECS (120 s) near the limit, every
+# WATCH_FAR_SECS (600 s) while the cell still reads WATCH_FAR_UV (3.40 V) or more with the sag compensation (#142: the
+# gauge reads ~20 points low, so 15% is common and a 2 minute timer kept the phone awake a quarter of the time).
+# Above the zone nothing runs. The two-sample check that can end in a power off holds a sleep inhibitor, so idled's
+# quick re-suspend after a timed wake cannot freeze it between the samples.
+#
+# Modes: no argument = act. --check = print the numbers and the verdict, no action, no wait.
+# Test without powering off: PHONE_LOWBATT_DRYRUN=1 phone-lowbatt, or the fake sysfs unit tests in
+# port/tools/test-phone-lowbatt.sh (PHONE_LOWBATT_SYSFS, PHONE_LOWBATT_WAIT, PHONE_LOWBATT_SYSTEMCTL, ..._SYSTEMD_RUN).
+SYS=${PHONE_LOWBATT_SYSFS:-/sys}
+B=$SYS/class/power_supply/qcom-battmgr-bat
+G=$SYS/bus/auxiliary/devices/pmic_glink.power-supply.0/oem_gauge
+LIMIT=${PHONE_LOWBATT_UV:-3300000}
+WAIT=${PHONE_LOWBATT_WAIT:-10}
+RCOMP=${PHONE_LOWBATT_RCOMP_MOHM:-30}
+COMP_MAX=${PHONE_LOWBATT_COMP_MAX_UV:-120000}
+WATCH_UV=${PHONE_LOWBATT_WATCH_UV:-3500000}
+WATCH_CAP=${PHONE_LOWBATT_WATCH_CAP:-15}
+WATCH_SECS=${PHONE_LOWBATT_WATCH_SECS:-120}
+WATCH_FAR_UV=${PHONE_LOWBATT_WATCH_FAR_UV:-3400000}
+WATCH_FAR_SECS=${PHONE_LOWBATT_WATCH_FAR_SECS:-600}
+SYSTEMCTL=${PHONE_LOWBATT_SYSTEMCTL:-systemctl}
+SYSTEMD_RUN=${PHONE_LOWBATT_SYSTEMD_RUN:-systemd-run}
+SELF=${PHONE_LOWBATT_SELF:-/usr/local/sbin/phone-lowbatt}
+
+num() { case "$1" in ''|*[!0-9-]*|-) echo 0 ;; *) echo "$1" ;; esac; }
+rd() { n=$(cat "$1" 2>/dev/null); num "$n"; }
+
+# sample: sets S_STATUS S_CAP S_CUR S_CELL S_COMP S_EFF S_DIS (1 if discharging)
+sample() {
+	S_STATUS=$(cat "$B/status" 2>/dev/null)
+	S_CAP=$(rd "$B/capacity")
+	S_CUR=$(rd "$B/current_now")
+	v=$(rd "$B/voltage_now")
+	m=$(sed -n 's/^vol_min=//p' "$G" 2>/dev/null | head -n 1)
+	m=$(num "$m"); m=$((m * 1000))
+	S_CELL=$v
+	# the weaker cell, when the gauge package gives a sane value
+	if [ "$m" -ge 1500000 ] && { [ "$v" -lt 1500000 ] || [ "$m" -lt "$v" ]; }; then S_CELL=$m; fi
+	S_DIS=0
+	if [ "$S_STATUS" = Discharging ] || [ "$S_CUR" -gt 100000 ]; then S_DIS=1; fi
+	S_COMP=0
+	if [ "$S_CUR" -gt 0 ] && [ "$S_DIS" = 1 ]; then
+		S_COMP=$((S_CUR * RCOMP / 1000))
+		[ "$S_COMP" -gt "$COMP_MAX" ] && S_COMP=$COMP_MAX
+	fi
+	S_EFF=$((S_CELL + S_COMP))
+}
+is_low() { [ "$S_DIS" = 1 ] && [ "$S_CELL" -ge 1500000 ] && [ "$S_EFF" -le "$LIMIT" ]; }
+in_zone() { [ "$S_DIS" = 1 ] && { { [ "$S_CELL" -ge 1500000 ] && [ "$S_CELL" -lt "$WATCH_UV" ]; } || [ "$S_CAP" -le "$WATCH_CAP" ]; }; }
+period() { if [ "$S_EFF" -ge "$WATCH_FAR_UV" ]; then echo "$WATCH_FAR_SECS"; else echo "$WATCH_SECS"; fi; }
+desc() { echo "status $S_STATUS, cell $S_CELL uV, load $S_CUR uA (+$S_COMP uV sag comp = $S_EFF uV), $S_CAP%, limit $LIMIT uV"; }
+
+if [ "$1" = --check ]; then
+	sample
+	if is_low; then v="LOW (would power off after a second read)"; elif in_zone; then v="watch zone (would arm a $(period) s wake timer)"; else v="ok"; fi
+	echo "phone-lowbatt: $(desc): $v"
+	exit 0
+fi
+
+# not low: keep an eye on it while discharging in the zone (one pending timer at most)
+arm_watch() {
+	if in_zone; then
+		if [ -n "$PHONE_LOWBATT_DRYRUN" ]; then
+			echo "phone-lowbatt: DRY RUN, would arm a $(period) s wake timer: $(desc)"
+		elif ! $SYSTEMCTL list-units --plain --no-legend 'phone-lowbatt-watch-*.timer' 2>/dev/null | grep -q waiting; then
+			$SYSTEMD_RUN --quiet --unit="phone-lowbatt-watch-$(date +%s)" --on-active="$(period)" \
+				--timer-property=WakeSystem=yes --timer-property=AccuracySec=10s \
+				--property=Type=oneshot "$SELF" >/dev/null 2>&1
+		fi
+	fi
+}
+
+sample
+is_low || { arm_watch; exit 0; }
+# Low on the first read: hold off suspend for the second read and the power off (only on the phone, not in the tests).
+if [ -z "$PHONE_LOWBATT_INHIBITED" ] && [ -z "$PHONE_LOWBATT_DRYRUN" ] && [ "$SYSTEMCTL" = systemctl ] && command -v systemd-inhibit >/dev/null 2>&1; then
+	PHONE_LOWBATT_INHIBITED=1 exec systemd-inhibit --what=sleep --mode=block --who=phone-lowbatt \
+		--why="low battery check before a power off" "$SELF" "$@"
+fi
+sleep "$WAIT"
+sample
+# the first read was a spike: still watch the zone, or a sleeping phone is never looked at again
+is_low || { arm_watch; exit 0; }
+msg="battery $(desc): powering off"
+if [ -n "$PHONE_LOWBATT_DRYRUN" ]; then
+	echo "phone-lowbatt: DRY RUN, would power off: $msg"
+	exit 0
+fi
+echo "phone-lowbatt: $msg"
+# Ignore inhibitors (an app's shutdown lock must not keep the pack draining); if the clean shutdown stalls, force it.
+$SYSTEMCTL --ignore-inhibitors poweroff
+sleep "${PHONE_LOWBATT_FORCE_AFTER:-75}"
+echo "phone-lowbatt: still running after the poweroff request, forcing"
+$SYSTEMCTL --force poweroff

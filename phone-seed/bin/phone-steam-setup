@@ -1,0 +1,124 @@
+#!/bin/bash
+# phone-steam-setup: install Valve's native arm64 Steam client and the "Steam" Apps tile.
+# Run as root (sudo). Idempotent.
+#   sudo phone-steam-setup status          what is installed, kernel and GPU checks (changes nothing)
+#   sudo phone-steam-setup native          build and install `gtk2` and `steam` (aarch64) from omarchy-pkgs
+#   sudo phone-steam-setup desktop         install the Steam tile and the memd exemption
+#   sudo phone-steam-setup fex             install the x86 guest rootfs Valve's FEX tool needs (x86 games)
+#   sudo phone-steam-setup all             native + desktop + fex
+#   [--user NAME]
+#
+# [DOWNLOAD] steps:
+#   native: git sparse clone of github.com/omacom/omarchy-pkgs (a few MB); makepkg fetches
+#           Valve's steam launcher tarball (about 3 MB) and the arm64 client bootstrap (about 10 MB);
+#           gtk2 sources (about 10 MB) and build deps; the client then downloads itself on first
+#           start (about 660 MB), and Steam Linux Runtime / Proton are separate downloads from inside Steam
+#           (runtime 300 to 600 MB, Proton 11 ARM64 about 1 GB if offered). Games are on top of that.
+# The PKGBUILDs are from https://github.com/omacom/omarchy-pkgs (pkgbuilds/steam, pkgbuilds/gtk2),
+# merged 2026-10-07 and tested there on an aarch64 NVIDIA machine only. Not tested on this phone.
+set -u
+PUSER=${PHONE_USER:-${SUDO_USER:-}}; VERB=${1:-status}; [ $# -gt 0 ] && shift
+while [ $# -gt 0 ]; do case "$1" in --user) PUSER=$2; shift ;; esac; shift; done
+[ -n "$PUSER" ] || PUSER=$(getent passwd 1000 | cut -d: -f1)
+PHOME=$(getent passwd "$PUSER" | cut -d: -f6)
+[ "$(id -u)" = 0 ] || { echo "run as root: sudo $0 $VERB" >&2; exit 1; }
+say() { printf '\n== %s\n' "$*"; }
+as_user() { sudo -u "$PUSER" env XDG_RUNTIME_DIR=/run/user/$(id -u "$PUSER") HOME="$PHOME" "$@"; }
+
+status() {
+  say "Status"
+  echo "  arch:         $(uname -m), kernel $(uname -r), page size $(getconf PAGESIZE)"
+  echo "  RAM / swap:   $(free -m | awk '/Mem:/ {printf "%d MB total, %d MB available", $2, $7} /Swap:/ {printf " / swap %d MB", $2}')"
+  echo "  free space:   $(df -h "$PHOME" | tail -1 | awk '{print $4}') on /home"
+  for p in steam gtk2 steam-devices gamescope vulkan-icd-loader; do
+    printf '  %-18s %s\n' "$p" "$(pacman -Q "$p" 2>/dev/null || echo 'not installed')"
+  done
+  command -v vulkaninfo >/dev/null && vulkaninfo --summary 2>/dev/null | grep -E "deviceName|driverName|apiVersion" | head -3 | sed 's/^/  vulkan: /'
+  [ -e /dev/ntsync ] && echo "  /dev/ntsync:  present" || echo "  /dev/ntsync:  absent (CONFIG_NTSYNC not enabled; Proton falls back to esync/fsync)"
+  echo "  vm.max_map_count: $(sysctl -n vm.max_map_count)"
+  [ -x "$PHOME/.local/share/Steam/steamrtarm64/steam" ] && echo "  client:       unpacked in ~/.local/share/Steam" || echo "  client:       not started yet"
+  [ -f /usr/share/guestos/fex-mesa/graphics_provider.json ] && echo "  x86 root:     /usr/share/guestos/fex-mesa" || echo "  x86 root:     missing (x86 games will not start; run: phone-steam-setup fex)"
+  pgrep -a FEX >/dev/null 2>&1 && echo "  FEX running" ; command -v FEXBash >/dev/null && echo "  FEXBash:      $(command -v FEXBash)"
+}
+
+native() {
+  say "Build dependencies"
+  pacman -S --needed --noconfirm base-devel git libarchive lsof || exit 1
+  b=$(as_user mktemp -d /var/tmp/steam-build.XXXXXX)
+  say "Fetching PKGBUILDs [DOWNLOAD small]"
+  as_user git clone --depth 1 --filter=blob:none --sparse https://github.com/omacom/omarchy-pkgs "$b/r" || exit 1
+  (cd "$b/r" && as_user git sparse-checkout set pkgbuilds/gtk2 pkgbuilds/steam) || exit 1
+  # gtk2 first: the client's steamui.so loads GTK 2 from the host and Arch Linux ARM no longer ships it.
+  # One heavy job at a time; -j4 keeps the phone usable (a gtk2 build peaks near 1.5 GB).
+  for pkg in gtk2 steam; do
+    if pacman -Q "$pkg" >/dev/null 2>&1 && [ "$pkg" = gtk2 ]; then echo "  $pkg already installed"; continue; fi
+    say "makepkg $pkg [DOWNLOAD]"
+    (cd "$b/r/pkgbuilds/$pkg" && as_user env MAKEFLAGS=-j4 makepkg -s --noconfirm --needed) || { echo "makepkg $pkg failed (kept in $b)" >&2; exit 1; }
+    pacman -U --noconfirm --needed "$b"/r/pkgbuilds/$pkg/*.pkg.tar.* || exit 1
+  done
+  rm -rf "$b"
+  udevadm control --reload 2>/dev/null; udevadm trigger 2>/dev/null
+}
+
+desktop() {
+  say "Steam tile"
+  d="$PHOME/.local/share/applications"
+  as_user mkdir -p "$d"
+  cat > "$d/steam-bigpicture.desktop" <<EOT
+[Desktop Entry]
+Type=Application
+Name=Steam
+Comment=Steam Big Picture
+Exec=$PHOME/phone/bin/phone-steam
+Icon=phone-steam
+Terminal=false
+Categories=Game;
+StartupWMClass=steam
+MimeType=x-scheme-handler/steam;x-scheme-handler/steamlink;
+EOT
+  chown "$PUSER": "$d/steam-bigpicture.desktop"
+  # Icon: our own phone-steam icon (ui lane). Valve's "steam" icon is not on a release image, which ships no
+  # Valve files (packages/steam downloads the client from Valve on first run).
+  # The stock steam.desktop is hidden in the grid by shell/webapps.mjs (id "steam").
+  # No phone-memd exemption (until 2026-10-17 this put class "steam" on the allow list): off screen
+  # Steam is frozen like any app, so it costs no battery in the background (docs/STEAM.md, Battery).
+  # To keep a download going with Steam off screen: Settings > Memory > Allow in background.
+}
+
+# Valve's FEX tool (Steam app 3127680, steamapps/common/FEX-Emu/fex-compat-tool) runs every x86 game
+# and every x86 runtime. It expects an x86 Arch root with Mesa (freedreno and Turnip built for x86 and
+# i386, plus graphics_provider.json) at /usr/share/guestos/fex-mesa, which SteamOS ships and Arch Linux
+# ARM does not. Without it x86 games exit after a second with no message. FEX's own ArchLinux image is
+# that root: https://github.com/FEX-Emu/RootFS (Scripts/Arch/build_install_mesa.sh, graphics_provider.json).
+# [DOWNLOAD] about 2.2 GB (EroFS image), about 6 GB unpacked. /usr/share/guestos is its own btrfs
+# subvolume so the per-turn snapshots of / do not carry it.
+FEX_IMG_URL=${FEX_IMG_URL:-https://rootfs.fex-emu.gg/ArchLinux/2026-08-11/ArchLinux.ero}
+fex() {
+  dst=/usr/share/guestos/fex-mesa
+  if [ -f "$dst/graphics_provider.json" ] && [ -x "$dst/usr/bin/bash" ]; then echo "  $dst already installed"; return 0; fi
+  pacman -S --needed --noconfirm erofs-utils || exit 1
+  cache=/var/cache/phone-steam
+  [ -d "$cache" ] || btrfs subvolume create "$cache" 2>/dev/null || mkdir -p "$cache"
+  img=$cache/$(basename "$FEX_IMG_URL")
+  if [ ! -f "$img" ]; then
+    say "Downloading the FEX ArchLinux root [DOWNLOAD 2.2 GB]"
+    nice -n 19 curl -fL --retry 3 -C - -o "$img.part" "$FEX_IMG_URL" && mv "$img.part" "$img" || exit 1
+  fi
+  [ -d /usr/share/guestos ] || btrfs subvolume create /usr/share/guestos 2>/dev/null || mkdir -p /usr/share/guestos
+  say "Unpacking to $dst"
+  rm -rf "$dst.new"
+  nice -n 19 ionice -c3 fsck.erofs --extract="$dst.new" --force --preserve "$img" || exit 1
+  [ -f "$dst.new/graphics_provider.json" ] || { echo "no graphics_provider.json in the image" >&2; exit 1; }
+  rm -rf "$dst" && mv "$dst.new" "$dst"
+  rm -f "$img"
+  echo "  x86 root ready: $(du -sh "$dst" | cut -f1)"
+}
+
+case "$VERB" in
+  status) status ;;
+  native) native; status ;;
+  desktop) desktop ;;
+  fex) fex ;;
+  all) native; desktop; fex; status ;;
+  *) sed -n 2,12p "$0"; exit 2 ;;
+esac

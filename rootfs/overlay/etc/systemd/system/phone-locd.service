@@ -1,0 +1,10 @@
+[Unit]
+Description=Phone location engine (modem GNSS, on demand)
+Requires=phone-locd.socket
+After=phone-locd.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/phone-locd
+Nice=5
+TimeoutStopSec=90

@@ -1,0 +1,146 @@
+From: gpu2 lane <draft>
+Subject: [PATCH] drm/msm/a6xx: enable IFPC on A730 behind msm.a730_ifpc (default off)
+
+Enable inter-frame power collapse on the A730, as the downstream driver does
+for gen7_0_x and gen7_4_0 (Adreno 730v3, SM8475), behind a run time knob that
+is off by default (msm.a730_ifpc).
+
+Core support (the IFPC quirk, the HFI feature message, the restore list
+handling and the OOB keepalive paths) was added for the A750 and X1-85
+together with 365075b7d0 ("drm/msm: Add support for IFPC"). The A730 needs the
+quirk and its own IFPC restore list.
+
+The list is gen7_0_0_ifpc_pwrup_reglist from the downstream kgsl driver
+(adreno_gen7.c): TPL1_NC_MODE_CNTL, CP_DBG_ECO_CNTL, CP_PROTECT_CNTL and the
+48 CP_PROTECT registers, plus SP_NC_MODE_CNTL, which kgsl keeps in its shared
+IFPC and preemption list, and RBBM_PERFCTR_CNTL, which hw_init() here writes
+unconditionally (kgsl writes it only with perfcounters in use).
+
+First test on an OnePlus 10T (SM8475) with the list alone: IFPC entered and
+left (the GMU entry counter rose), but the CP then faulted repeatedly with
+"CP | opcode error" and hangcheck recoveries. The restore lists are therefore
+not the whole story yet; see the bring-up knobs patch. Until it is understood
+the A730 keeps IFPC off unless msm.a730_ifpc=1 is set. The knob is read at each
+GMU boot, so it can be toggled at run time (effective at the next GPU
+power-up) for an A/B without a reflash.
+---
+--- a/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+@@ -1446,6 +1446,69 @@
+ 
+ DECLARE_ADRENO_REGLIST_LIST(a750_ifpc_reglist);
+ 
++/*
++ * Applicable for A730: what stock kgsl restores on IFPC exit (gen7_0_0_ifpc_pwrup_reglist), plus
++ * SP_NC_MODE_CNTL, which kgsl keeps in its shared IFPC and preemption list, and RBBM_PERFCTR_CNTL,
++ * which hw_init() writes unconditionally here.
++ */
++static const u32 a730_ifpc_reglist_regs[] = {
++	REG_A6XX_TPL1_NC_MODE_CNTL,
++	REG_A6XX_SP_NC_MODE_CNTL,
++	REG_A6XX_CP_DBG_ECO_CNTL,
++	REG_A6XX_RBBM_PERFCTR_CNTL,
++	REG_A6XX_CP_PROTECT_CNTL,
++	REG_A6XX_CP_PROTECT(0),
++	REG_A6XX_CP_PROTECT(1),
++	REG_A6XX_CP_PROTECT(2),
++	REG_A6XX_CP_PROTECT(3),
++	REG_A6XX_CP_PROTECT(4),
++	REG_A6XX_CP_PROTECT(5),
++	REG_A6XX_CP_PROTECT(6),
++	REG_A6XX_CP_PROTECT(7),
++	REG_A6XX_CP_PROTECT(8),
++	REG_A6XX_CP_PROTECT(9),
++	REG_A6XX_CP_PROTECT(10),
++	REG_A6XX_CP_PROTECT(11),
++	REG_A6XX_CP_PROTECT(12),
++	REG_A6XX_CP_PROTECT(13),
++	REG_A6XX_CP_PROTECT(14),
++	REG_A6XX_CP_PROTECT(15),
++	REG_A6XX_CP_PROTECT(16),
++	REG_A6XX_CP_PROTECT(17),
++	REG_A6XX_CP_PROTECT(18),
++	REG_A6XX_CP_PROTECT(19),
++	REG_A6XX_CP_PROTECT(20),
++	REG_A6XX_CP_PROTECT(21),
++	REG_A6XX_CP_PROTECT(22),
++	REG_A6XX_CP_PROTECT(23),
++	REG_A6XX_CP_PROTECT(24),
++	REG_A6XX_CP_PROTECT(25),
++	REG_A6XX_CP_PROTECT(26),
++	REG_A6XX_CP_PROTECT(27),
++	REG_A6XX_CP_PROTECT(28),
++	REG_A6XX_CP_PROTECT(29),
++	REG_A6XX_CP_PROTECT(30),
++	REG_A6XX_CP_PROTECT(31),
++	REG_A6XX_CP_PROTECT(32),
++	REG_A6XX_CP_PROTECT(33),
++	REG_A6XX_CP_PROTECT(34),
++	REG_A6XX_CP_PROTECT(35),
++	REG_A6XX_CP_PROTECT(36),
++	REG_A6XX_CP_PROTECT(37),
++	REG_A6XX_CP_PROTECT(38),
++	REG_A6XX_CP_PROTECT(39),
++	REG_A6XX_CP_PROTECT(40),
++	REG_A6XX_CP_PROTECT(41),
++	REG_A6XX_CP_PROTECT(42),
++	REG_A6XX_CP_PROTECT(43),
++	REG_A6XX_CP_PROTECT(44),
++	REG_A6XX_CP_PROTECT(45),
++	REG_A6XX_CP_PROTECT(46),
++	REG_A6XX_CP_PROTECT(47),
++};
++
++DECLARE_ADRENO_REGLIST_LIST(a730_ifpc_reglist);
++
+ static const struct adreno_reglist_pipe a7xx_dyn_pwrup_reglist_regs[] = {
+ 	{ REG_A7XX_GRAS_NC_MODE_CNTL, 0, BIT(PIPE_BV) | BIT(PIPE_BR) },
+ };
+@@ -1488,7 +1551,8 @@
+ 		.inactive_period = DRM_MSM_INACTIVE_PERIOD,
+ 		.quirks = ADRENO_QUIRK_HAS_CACHED_COHERENT |
+ 			  ADRENO_QUIRK_HAS_HW_APRIV |
+-			  ADRENO_QUIRK_PREEMPTION,
++			  ADRENO_QUIRK_PREEMPTION |
++			  ADRENO_QUIRK_IFPC,
+ 		.funcs = &a7xx_gpu_funcs,
+ 		.zapfw = "a730_zap.mdt",
+ 		.a6xx = &(const struct a6xx_info) {
+@@ -1496,6 +1560,7 @@
+ 			.protect = &a730_protect,
+ 			.pwrup_reglist = &a7xx_pwrup_reglist,
+ 			.dyn_pwrup_reglist = &a7xx_dyn_pwrup_reglist,
++			.ifpc_reglist = &a730_ifpc_reglist,
+ 			.gbif_cx = a640_gbif,
+ 			.gmu_cgc_mode = 0x00020000,
+ 		},
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -171,6 +171,15 @@
+ module_param_named(a730_bw_mode, a730_bw_mode, uint, 0644);
+ MODULE_PARM_DESC(a730_bw_mode, "A730 GX_BW_PERF_VOTE bw word: 0 mainline, 1 no change, 2 level 1, 3 index 0xff only");
+ 
++/*
++ * IFPC on the A730 is off until it is proven on this board: with it the CP faulted ("opcode error",
++ * hangcheck recover) after waking from a collapse. The knob is read at every GPU power-up, so it
++ * can be flipped at run time and takes effect when the GPU next powers up.
++ */
++static bool a730_ifpc;
++module_param_named(a730_ifpc, a730_ifpc, bool, 0644);
++MODULE_PARM_DESC(a730_ifpc, "Let the GMU collapse GX between frames (IFPC) on A730");
++
+ static u32 a730_hfi_bw_word(void)
+ {
+ 	switch (READ_ONCE(a730_bw_mode)) {
+@@ -1482,6 +1491,11 @@
+ 		return -EINVAL;
+ 
+ 	gmu->hung = false;
++
++	/* IFPC is a catalog capability, the A730 additionally needs the knob above */
++	if (adreno_gpu->info->quirks & ADRENO_QUIRK_IFPC)
++		gmu->idle_level = (adreno_is_a730(adreno_gpu) && !READ_ONCE(a730_ifpc)) ?
++			GMU_IDLE_STATE_ACTIVE : GMU_IDLE_STATE_IFPC;
+ 
+ 	/* Turn on the resources */
+ 	pm_runtime_get_sync(gmu->dev);

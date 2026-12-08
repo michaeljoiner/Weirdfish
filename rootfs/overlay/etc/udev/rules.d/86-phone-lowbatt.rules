@@ -1,0 +1,7 @@
+# Low-battery power-off (phone-lowbatt.service): stock's AP shuts the phone down at 3300 mV per cell
+# (qcom,vbatt_power_off in the oplus charger node). Keyed on the cell voltage, not the percent (the gauge's
+# percent can read far below the real charge). Change events with voltage_now under 3.5 V per cell, or the
+# percent at 15 or less, start the check; it decides (discharging, load sag, weaker cell, two reads) and costs
+# nothing above that. The status is not matched here: on a weak USB port it can read Charging while the pack drains.
+SUBSYSTEM=="power_supply", KERNEL=="qcom-battmgr-bat", ACTION=="change", ATTR{voltage_now}=="[2-3][0-9][0-9][0-9][0-9][0-9][0-9]", ATTR{voltage_now}!="3[5-9]*", RUN+="/usr/bin/systemctl --no-block start phone-lowbatt.service"
+SUBSYSTEM=="power_supply", KERNEL=="qcom-battmgr-bat", ACTION=="change", ATTR{capacity}=="[0-9]|1[0-5]", RUN+="/usr/bin/systemctl --no-block start phone-lowbatt.service"

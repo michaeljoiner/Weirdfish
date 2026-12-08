@@ -1,0 +1,23 @@
+From: hygiene lane <draft>
+Subject: [PATCH] arm64: dts: qcom: sm8475: feed the eUSB2 PHY from its clkref gate
+
+The eUSB2 PHY reference on SM8475 passes through GCC_EUSB3_0_CLKREF_EN
+(vendor DT: hsphy@88e3000 clocks = CXO "ref_clk_src", gcc 31 "ref_clk").
+Describing only RPMH_CXO_CLK leaves the gate without a consumer, so either
+clk_ignore_unused or the unused-clock sweep decides whether USB keeps its
+reference. Point "ref" at the gate, as sm8550.dtsi does with
+TCSR_USB2_CLKREF_EN. Needs 0009 (the gate's bi_tcxo parent).
+
+Target: arch/arm64/boot/dts/qcom/sm8475.dtsi (upstream file, not in port/kernel/dts; ship as a patch).
+---
+--- a/arch/arm64/boot/dts/qcom/sm8475.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8475.dtsi
+@@ -20,7 +20,7 @@
+ 		reg = <0 0x088e3000 0 0x154>;
+ 		#phy-cells = <0>;
+ 
+-		clocks = <&rpmhcc RPMH_CXO_CLK>;
++		clocks = <&gcc GCC_EUSB3_0_CLKREF_EN>;
+ 		clock-names = "ref";
+ 
+ 		resets = <&gcc GCC_QUSB2PHY_PRIM_BCR>;

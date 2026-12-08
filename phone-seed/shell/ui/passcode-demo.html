@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en" class="locker">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Passcode demo</title>
+  <!-- Mac-side look check only (port/tmp/passcode/render.mjs); the phone never loads it. -->
+  <link rel="stylesheet" href="/theme/fonts.css">
+  <link rel="stylesheet" href="/theme/theme.css">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="lock.css">
+  <link rel="stylesheet" href="passcode.css">
+  <style>html.locker body { background: linear-gradient(160deg, #2b4c7e, #6a3f8f 55%, #c2577a); }</style>
+</head>
+<body>
+  <section id="lock" class="show"><div id="lock-pin" class="pc-pane"></div></section>
+  <script type="module">
+    import { passcodeEntry } from "./passcode.js";
+    const q = new URLSearchParams(location.search);
+    const kind = q.get("kind") || "digits";
+    const pane = document.getElementById("lock-pin");
+    if (q.get("look") === "settings") { document.documentElement.className = ""; pane.className = ""; pane.style.cssText = "padding:24px 12px"; }
+    else pane.className = "pc-pane in " + kind;
+    const t = document.createElement("div"); t.className = "pc-time"; t.textContent = "10:09";
+    const e = passcodeEntry({ kind, len: Number(q.get("len") || 6), look: q.get("look") || "lock", title: "Enter Passcode",
+      left: q.get("look") === "settings" ? null : { label: "Emergency", fn() {} }, onCancel() {}, submitLabel: "Unlock",
+      onSubmit: async () => "Wrong passcode" });
+    if (q.get("look") !== "settings") pane.append(t);
+    pane.append(e.el);
+    window.__e = e;
+  </script>
+</body>
+</html>

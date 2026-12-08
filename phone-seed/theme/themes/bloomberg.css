@@ -1,0 +1,45 @@
+/* name: Bloomberg, mode: dark, accent: #FB8B1E */
+:root {
+  --bg: #000000;
+  --bg-outer: #000000;
+  --surface: #0D0D0D;
+  --surface-2: #1A1A1A;
+  --surface-3: #0D0D0D;
+  --card: #070707;
+  --border: #3A2608;
+  --border-2: #5A3A0C;
+  --track: #2B1D08;
+  --dot-off: #5A3A0C;
+  --text: #FB8B1E;
+  --text-dim: #BFBFBF;
+  --text-dim-2: #FFFFFF;
+  --text-dim-3: #B6732C;
+  --text-dim-4: #B27625;
+  --text-dim-5: #E6E6E6;
+  --text-label: #FFFFFF;
+  --accent: #FB8B1E;
+  --accent-text: #000000;
+  --danger: #FF433D;
+  --ok: #4AF626;
+  --tile-from: #1A1A1A;
+  --tile-to: #000000;
+  --tile-border: rgba(251, 139, 30, 0.5);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 2px;
+  --radius-sm: 0px;
+  --radius-md: 2px;
+  --radius-lg: 2px;
+  --radius-card: 2px;
+  --radius-round: 0px;
+  --radius-pill: 0px;
+  --font: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: uppercase;
+  --label-tracking: 0.08em;
+  --shadow-pop: 0 0 0 1px rgba(251, 139, 30, 0.35);
+  --shadow-card: 0 0 0 1px rgba(251, 139, 30, 0.25);
+  --scrim: rgba(0, 0, 0, 0.7);
+  --wallpaper: linear-gradient(var(--bg), var(--bg));
+}

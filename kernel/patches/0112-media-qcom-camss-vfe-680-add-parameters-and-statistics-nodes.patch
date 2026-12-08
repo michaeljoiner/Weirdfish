@@ -1,0 +1,911 @@
+From: isp lane <isp@ovaltine.local>
+Subject: [PATCH 5/5] media: qcom: camss: vfe-680: add parameters and statistics nodes
+
+Give each full IFE a parameters output node (msm_vfeN_params) and a
+statistics capture node (msm_vfeN_stats) for its pixel path, in the V4L2
+ISP extensible format.
+
+Parameters (white balance gains, black level, colour correction matrix,
+AWB grid layout, histogram channel) are applied where the next frame's
+write master addresses are programmed, ahead of the register update.
+White balance, black level and colour correction run from stream start
+with neutral values; a disabled block puts the neutral values back, so no
+module enable changes mid-stream (that can stall the pipeline).
+
+Statistics: the AWB Bayer grid (write master 14, up to 32x24 regions of
+R, Gr, Gb, B and Y sums and counts) and the AEC Bayer histogram (write
+master 12, 20 power of two bins) are written into a ping-pong buffer and
+copied into the next queued statistics buffer when the frame completes.
+
+The nodes are not linked in the media graph yet.
+
+Tested on the OnePlus 10T (SM8475), front camera colour bars, 30 fps:
+statistics on every frame match the bars, white balance, colour
+correction and black level take effect.
+
+---
+--- a/drivers/media/platform/qcom/camss/Kconfig
++++ b/drivers/media/platform/qcom/camss/Kconfig
+@@ -6,4 +6,6 @@
+ 	select MEDIA_CONTROLLER
+ 	select VIDEO_V4L2_SUBDEV_API
+ 	select VIDEOBUF2_DMA_SG
++	select VIDEOBUF2_VMALLOC
++	select V4L2_ISP
+ 	select V4L2_FWNODE
+--- a/drivers/media/platform/qcom/camss/Makefile
++++ b/drivers/media/platform/qcom/camss/Makefile
+@@ -25,6 +25,7 @@
+ 		camss-vfe-340.o \
+ 		camss-vfe-480.o \
+ 		camss-vfe-680.o \
++		camss-vfe-680-isp.o \
+ 		camss-vfe-gen1.o \
+ 		camss-vfe-gen3.o \
+ 		camss-vfe-vbif.o \
+--- a/drivers/media/platform/qcom/camss/camss-vfe.h
++++ b/drivers/media/platform/qcom/camss/camss-vfe.h
+@@ -120,6 +120,8 @@
+ 	void (*vfe_buf_done)(struct vfe_device *vfe, int port_id);
+ 	void (*vfe_wm_update)(struct vfe_device *vfe, u8 wm, u32 addr,
+ 			      struct vfe_line *line);
++	int (*register_isp)(struct vfe_device *vfe, struct v4l2_device *v4l2_dev);
++	void (*unregister_isp)(struct vfe_device *vfe);
+ };
+ 
+ struct vfe_isr_ops {
+@@ -173,9 +175,12 @@
+ 	/* Titan 680 pixel path: target of the outputs nobody reads */
+ 	void *pix_scratch;
+ 	dma_addr_t pix_scratch_dma;
++	/* Titan 680 pixel path: parameters and statistics nodes */
++	struct vfe_isp *isp;
+ };
+ 
+ struct camss_subdev_resources;
++struct vfe_isp;
+ 
+ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
+ 			const struct camss_subdev_resources *res, u8 id);
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -2249,6 +2249,13 @@
+ 				ret);
+ 			goto error_link;
+ 		}
++	}
++
++	if (vfe->res->hw_ops->register_isp) {
++		ret = vfe->res->hw_ops->register_isp(vfe, v4l2_dev);
++		if (ret < 0)
++			dev_warn(dev, "VFE%u: no parameters and statistics nodes: %d\n",
++				 vfe->id, ret);
+ 	}
+ 
+ 	return 0;
+@@ -2283,6 +2290,9 @@
+ {
+ 	int i;
+ 
++	if (vfe->res->hw_ops->unregister_isp)
++		vfe->res->hw_ops->unregister_isp(vfe);
++
+ 	mutex_destroy(&vfe->power_lock);
+ 	mutex_destroy(&vfe->stream_lock);
+ 
+--- a/drivers/media/platform/qcom/camss/camss-vfe-680.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-680.c
+@@ -15,6 +15,7 @@
+ 
+ #include "camss.h"
+ #include "camss-vfe.h"
++#include "camss-vfe-680-isp.h"
+ 
+ #define VFE_TOP_IRQn_STATUS(vfe, n)		((vfe_is_lite(vfe) ? 0x1c : 0x44) + (n) * 4)
+ #define VFE_TOP_IRQn_MASK(vfe, n)		((vfe_is_lite(vfe) ? 0x24 : 0x34) + (n) * 4)
+@@ -345,6 +346,13 @@
+ 			   VFE_PIX_SCRATCH_DS_SIZE);
+ 	}
+ 
++	/* statistics write masters, when the parameters and statistics nodes exist */
++	if (vfe_isp_start(vfe, in_w, in_h)) {
++		vfe_pix_wm(vfe, VFE_ISP_WM_BG, 0, 0, 1, VFE_BUS_PACKER_PLAIN_64, VFE_ISP_BG_BYTES);
++		vfe_pix_wm(vfe, VFE_ISP_WM_BHIST, 0, 0, 1, VFE_BUS_PACKER_PLAIN_64,
++			   VFE_ISP_BHIST_BYTES);
++	}
++
+ 	dev_dbg(vfe->camss->dev, "IFE%u pixel path %ux%u -> NV12 %ux%u stride %u\n",
+ 		vfe->id, in_w, in_h, w, h, stride);
+ }
+@@ -354,6 +362,7 @@
+ 	struct v4l2_pix_format_mplane *pix = &line->video_out.active_fmt.fmt.pix_mp;
+ 	const struct vfe_pix_output *out = &vfe_pix_outputs[VFE_PIX_OUT];
+ 	u32 scratch = vfe->pix_scratch_dma;
++	u32 bg, bhist;
+ 	unsigned int i, o;
+ 
+ 	writel_relaxed(addr, vfe->base + VFE_BUS_IMAGE_ADDR(vfe, out->wm_y));
+@@ -371,6 +380,10 @@
+ 	for (i = 0; i < ARRAY_SIZE(vfe_pix_ds_outputs); i++)
+ 		writel_relaxed(scratch + VFE_PIX_SCRATCH_DS(i),
+ 			       vfe->base + VFE_BUS_IMAGE_ADDR(vfe, vfe_pix_ds_outputs[i].wm));
++	if (vfe_isp_update(vfe, &bg, &bhist)) {
++		writel_relaxed(bg, vfe->base + VFE_BUS_IMAGE_ADDR(vfe, VFE_ISP_WM_BG));
++		writel_relaxed(bhist, vfe->base + VFE_BUS_IMAGE_ADDR(vfe, VFE_ISP_WM_BHIST));
++	}
+ 	wmb();
+ }
+ 
+@@ -385,6 +398,9 @@
+ 
+ 	for (i = 0; i < 10; i++)
+ 		writel_relaxed(0, vfe->base + VFE_BUS_WRITE_CLIENT_CFG(vfe, i));
++	writel_relaxed(0, vfe->base + VFE_BUS_WRITE_CLIENT_CFG(vfe, VFE_ISP_WM_BG));
++	writel_relaxed(0, vfe->base + VFE_BUS_WRITE_CLIENT_CFG(vfe, VFE_ISP_WM_BHIST));
++	vfe_isp_stop(vfe);
+ 	/* leave the pipeline as reset left it: every module disabled */
+ 	for (i = 0; i < ARRAY_SIZE(modules); i++)
+ 		vfe_pp_write(vfe, modules[i], PP_MODULE_CFG, 0);
+@@ -553,6 +569,23 @@
+ 	camss_reg_update(vfe->camss, vfe->id, port_id, true);
+ }
+ 
++static void vfe_buf_done_680(struct vfe_device *vfe, int port_id)
++{
++	bool pix = vfe->wm_output_map[port_id] == VFE_LINE_PIX;
++
++	vfe_buf_done(vfe, port_id);
++	if (pix)
++		vfe_isp_frame_done(vfe, vfe->line[VFE_LINE_PIX].output.sequence - 1,
++				   ktime_get_ns());
++}
++
++static int vfe_register_isp_680(struct vfe_device *vfe, struct v4l2_device *v4l2_dev)
++{
++	if (vfe_is_lite(vfe))
++		return 0;
++	return vfe_isp_register(vfe, v4l2_dev);
++}
++
+ static int vfe_enable_680(struct vfe_line *line)
+ {
+ 	struct vfe_device *vfe = to_vfe(line);
+@@ -579,8 +612,10 @@
+ 	.vfe_halt = vfe_halt,
+ 	.vfe_wm_start = vfe_wm_start,
+ 	.vfe_wm_stop = vfe_wm_stop,
+-	.vfe_buf_done = vfe_buf_done,
++	.vfe_buf_done = vfe_buf_done_680,
+ 	.vfe_wm_update = vfe_wm_update,
++	.register_isp = vfe_register_isp_680,
++	.unregister_isp = vfe_isp_unregister,
+ 	.reg_update = vfe_reg_update,
+ 	.reg_update_clear = vfe_reg_update_clear,
+ };
+--- /dev/null
++++ b/drivers/media/platform/qcom/camss/camss-vfe-680-isp.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Titan 680 IFE pixel path: parameters and statistics video nodes.
++ */
++#ifndef QC_MSM_CAMSS_VFE_680_ISP_H
++#define QC_MSM_CAMSS_VFE_680_ISP_H
++
++#include <linux/types.h>
++#include <linux/media/qcom/camss-ife-config.h>
++
++struct vfe_device;
++struct v4l2_device;
++
++/* statistics write masters and the bytes each writes per frame */
++#define VFE_ISP_WM_BHIST		12
++#define VFE_ISP_WM_BG			14
++#define VFE_ISP_BHIST_BYTES		(1044 * 4)
++#define VFE_ISP_BG_BYTES		(QCOM_IFE_BG_MAX_H * QCOM_IFE_BG_MAX_V * 80)
++
++int vfe_isp_register(struct vfe_device *vfe, struct v4l2_device *v4l2_dev);
++void vfe_isp_unregister(struct vfe_device *vfe);
++bool vfe_isp_start(struct vfe_device *vfe, u32 width, u32 height);
++bool vfe_isp_update(struct vfe_device *vfe, u32 *bg_addr, u32 *bhist_addr);
++void vfe_isp_frame_done(struct vfe_device *vfe, u32 sequence, u64 timestamp);
++void vfe_isp_stop(struct vfe_device *vfe);
++
++#endif
+--- /dev/null
++++ b/drivers/media/platform/qcom/camss/camss-vfe-680-isp.c
+@@ -0,0 +1,692 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Titan 680 IFE pixel path: parameters and statistics video nodes.
++ *
++ * Each full IFE gets a parameters output node (msm_vfeN_params) and a
++ * statistics capture node (msm_vfeN_stats), both in the V4L2 ISP extensible
++ * format. Parameters are applied in the window where the next frame's write
++ * master addresses are programmed, ahead of the register update, so they take
++ * effect with that frame. Statistics (the AWB Bayer grid and the Bayer
++ * histogram) are written by their write masters into a ping-pong buffer and
++ * copied into the next queued statistics buffer when the frame completes.
++ *
++ * Module enables never change while streaming (toggling a module mid-stream
++ * can stall the pipeline): white balance, black level and colour correction
++ * run from stream start with neutral values, and a disabled block puts the
++ * neutral values back.
++ */
++
++#include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/slab.h>
++#include <linux/media/qcom/camss-ife-config.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-isp.h>
++#include <media/videobuf2-vmalloc.h>
++
++#include "camss.h"
++#include "camss-vfe.h"
++#include "camss-vfe-680-isp.h"
++
++#define PP_MODULE_CFG				0x60
++#define		PP_MODULE_CFG_EN		BIT(0)
++
++#define PP_WB_GAIN				0x4500
++#define		PP_WB_CFG_G			0x68
++#define		PP_WB_CFG_B			0x6c
++#define		PP_WB_CFG_R			0x70
++#define		PP_WB_RECOV_THRESH		0x94
++#define		PP_WB_RECOV_THRESH_OFF		0x3ff
++#define PP_BLS					0x4b00
++#define		PP_BLS_CFG_0			0x68	/* level [31:16], 16 bit scale */
++#define		PP_BLS_CFG_1			0x6c	/* scale [15:0], Q11 */
++#define PP_CCM					0x5800
++#define		PP_CCM_COEFF(in, n)		(0x68 + (in) * 8 + (n) * 4)
++#define		PP_CCM_OFFSET(out)		(0x80 + (out) * 4)
++#define		PP_CCM_SHIFT			0x8c
++#define PP_STATS_AEC_BHIST			0xb200
++#define		PP_BHIST_CHAN_SHIFT		16
++#define		PP_BHIST_RGN_OFFSET		0x68
++#define		PP_BHIST_RGN_NUM		0x6c
++#define PP_STATS_AWB_BG				0xb800
++#define		PP_BG_MODULE_CFG_KEEP		0xffff0000
++#define		PP_BG_HORZ_RGN_CFG_0		0x6c
++#define		PP_BG_HORZ_RGN_CFG_1		0x70
++#define		PP_BG_VERT_RGN_CFG_0		0x74
++#define		PP_BG_VERT_RGN_CFG_1		0x78
++
++
++/* one half of the ping-pong buffer: BG grid, then the histogram */
++#define VFE_ISP_STATS_HALF			ALIGN(VFE_ISP_BG_BYTES + VFE_ISP_BHIST_BYTES, SZ_4K)
++
++#define VFE_ISP_PARAMS_SIZE			v4l2_isp_buffer_size(QCOM_IFE_PARAMS_MAX_SIZE)
++#define VFE_ISP_STATS_SIZE			v4l2_isp_buffer_size(QCOM_IFE_STATS_MAX_SIZE)
++
++/* the hardware's channel order is G, B, R for WB, CCM inputs and outputs */
++enum { HW_G, HW_B, HW_R };
++static const u8 rgb_to_hw[3] = { HW_R, HW_G, HW_B };
++
++struct vfe_isp_buffer {
++	struct vb2_v4l2_buffer vb;
++	struct list_head queue;
++	void *cfg;	/* params: validated kernel copy */
++};
++
++struct vfe_isp {
++	struct vfe_device *vfe;
++	struct mutex lock;		/* video node ioctls */
++	spinlock_t qlock;		/* buffer lists */
++	struct video_device params_vdev;
++	struct video_device stats_vdev;
++	struct vb2_queue params_q;
++	struct vb2_queue stats_q;
++	struct list_head params_bufs;
++	struct list_head stats_bufs;
++	void *stats_va;
++	dma_addr_t stats_dma;
++	unsigned int stats_next;	/* half the next programmed frame writes */
++	unsigned int stats_done;	/* half of the next frame to complete */
++	bool streaming;
++	u32 width, height;
++	u16 bg_h, bg_v;
++	u8 bhist_chan;
++};
++
++static inline void isp_w(struct vfe_isp *isp, u32 module, u32 reg, u32 val)
++{
++	writel_relaxed(val, isp->vfe->base + module + reg);
++}
++
++static struct vfe_isp_buffer *to_isp_buf(struct vb2_buffer *vb)
++{
++	return container_of(to_vb2_v4l2_buffer(vb), struct vfe_isp_buffer, vb);
++}
++
++/* ---------------------------------------------------------------- blocks */
++
++static void isp_wb_set(struct vfe_isp *isp, const u16 *gain_rgb)
++{
++	isp_w(isp, PP_WB_GAIN, PP_WB_CFG_G, (u32)gain_rgb[1] << 16);
++	isp_w(isp, PP_WB_GAIN, PP_WB_CFG_B, (u32)gain_rgb[2] << 16);
++	isp_w(isp, PP_WB_GAIN, PP_WB_CFG_R, (u32)gain_rgb[0] << 16);
++}
++
++static void isp_bls_set(struct vfe_isp *isp, u16 level, u16 scale)
++{
++	/* the level register works on a 16 bit scale */
++	isp_w(isp, PP_BLS, PP_BLS_CFG_0, (u32)(level << 6) << 16);
++	isp_w(isp, PP_BLS, PP_BLS_CFG_1, scale);
++}
++
++static void isp_ccm_set(struct vfe_isp *isp, const s16 (*coeff)[3], const s16 *offset)
++{
++	unsigned int in, out;
++	u32 reg[3][2] = { };
++
++	for (in = 0; in < 3; in++) {
++		u8 hin = rgb_to_hw[in];
++
++		for (out = 0; out < 3; out++) {
++			u32 c = (u16)coeff[out][in] & 0xfff;
++
++			switch (rgb_to_hw[out]) {
++			case HW_G:
++				reg[hin][0] |= c;
++				break;
++			case HW_B:
++				reg[hin][0] |= c << 16;
++				break;
++			case HW_R:
++				reg[hin][1] |= c;
++				break;
++			}
++		}
++	}
++	for (in = 0; in < 3; in++) {
++		isp_w(isp, PP_CCM, PP_CCM_COEFF(in, 0), reg[in][0]);
++		isp_w(isp, PP_CCM, PP_CCM_COEFF(in, 1), reg[in][1]);
++	}
++	/* offsets: 128 per 10 bit code, in [31:16] */
++	for (out = 0; out < 3; out++)
++		isp_w(isp, PP_CCM, PP_CCM_OFFSET(rgb_to_hw[out]),
++		      (u32)(u16)(offset[out] * 128) << 16);
++	isp_w(isp, PP_CCM, PP_CCM_SHIFT, 0);
++}
++
++static void isp_neutral(struct vfe_isp *isp)
++{
++	static const u16 unity[3] = { 0x800, 0x800, 0x800 };
++	static const s16 ident[3][3] = { { 128, 0, 0 }, { 0, 128, 0 }, { 0, 0, 128 } };
++	static const s16 zero[3];
++
++	isp_wb_set(isp, unity);
++	isp_bls_set(isp, 0, 0x800);
++	isp_ccm_set(isp, ident, zero);
++}
++
++static void isp_bg_layout(struct vfe_isp *isp)
++{
++	u32 rw = (isp->width / isp->bg_h) & ~1u;
++	u32 rh = min((isp->height / isp->bg_v) & ~1u, 512u);
++
++	isp_w(isp, PP_STATS_AWB_BG, PP_BG_HORZ_RGN_CFG_0, (u32)(isp->bg_h - 1) << 16);
++	isp_w(isp, PP_STATS_AWB_BG, PP_BG_HORZ_RGN_CFG_1, rw - 1);
++	isp_w(isp, PP_STATS_AWB_BG, PP_BG_VERT_RGN_CFG_0, (u32)(isp->bg_v - 1) << 16);
++	isp_w(isp, PP_STATS_AWB_BG, PP_BG_VERT_RGN_CFG_1, rh - 1);
++}
++
++static void isp_bhist_channel(struct vfe_isp *isp)
++{
++	isp_w(isp, PP_STATS_AEC_BHIST, PP_MODULE_CFG,
++	      PP_MODULE_CFG_EN | (u32)isp->bhist_chan << PP_BHIST_CHAN_SHIFT);
++}
++
++static void isp_apply(struct vfe_isp *isp, const struct v4l2_isp_params_buffer *buf)
++{
++	size_t off = 0;
++
++	while (off + sizeof(struct v4l2_isp_block_header) <= buf->data_size) {
++		const struct v4l2_isp_block_header *h = (const void *)&buf->data[off];
++		bool off_flag = h->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE;
++
++		switch (h->type) {
++		case QCOM_IFE_PARAM_WB_GAIN: {
++			static const u16 unity[3] = { 0x800, 0x800, 0x800 };
++			const struct qcom_ife_params_wb_gain *b = (const void *)h;
++
++			isp_wb_set(isp, off_flag ? unity : b->gain);
++			break;
++		}
++		case QCOM_IFE_PARAM_BLACK_LEVEL: {
++			const struct qcom_ife_params_black_level *b = (const void *)h;
++
++			if (off_flag)
++				isp_bls_set(isp, 0, 0x800);
++			else
++				isp_bls_set(isp, b->level, b->scale);
++			break;
++		}
++		case QCOM_IFE_PARAM_CCM: {
++			static const s16 ident[3][3] = { { 128, 0, 0 }, { 0, 128, 0 }, { 0, 0, 128 } };
++			static const s16 zero[3];
++			const struct qcom_ife_params_ccm *b = (const void *)h;
++
++			if (off_flag)
++				isp_ccm_set(isp, ident, zero);
++			else
++				isp_ccm_set(isp, b->coeff, b->offset);
++			break;
++		}
++		case QCOM_IFE_PARAM_BG_CONFIG: {
++			const struct qcom_ife_params_bg_config *b = (const void *)h;
++
++			if (!off_flag) {
++				isp->bg_h = b->h_regions;
++				isp->bg_v = b->v_regions;
++				isp_bg_layout(isp);
++			}
++			break;
++		}
++		case QCOM_IFE_PARAM_BHIST_CONFIG: {
++			const struct qcom_ife_params_bhist_config *b = (const void *)h;
++
++			if (!off_flag) {
++				isp->bhist_chan = b->channel;
++				isp_bhist_channel(isp);
++			}
++			break;
++		}
++		}
++		off += h->size;
++	}
++}
++
++static int isp_validate_bg(struct device *dev, const struct v4l2_isp_block_header *h)
++{
++	const struct qcom_ife_params_bg_config *b = (const void *)h;
++
++	if (h->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE)
++		return 0;
++	if (!b->h_regions || b->h_regions > QCOM_IFE_BG_MAX_H ||
++	    !b->v_regions || b->v_regions > QCOM_IFE_BG_MAX_V)
++		return -EINVAL;
++	return 0;
++}
++
++static int isp_validate_bhist(struct device *dev, const struct v4l2_isp_block_header *h)
++{
++	const struct qcom_ife_params_bhist_config *b = (const void *)h;
++
++	if (h->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE)
++		return 0;
++	return b->channel >= QCOM_IFE_BHIST_R && b->channel <= QCOM_IFE_BHIST_GB ? 0 : -EINVAL;
++}
++
++static int isp_validate_bls(struct device *dev, const struct v4l2_isp_block_header *h)
++{
++	const struct qcom_ife_params_black_level *b = (const void *)h;
++
++	return (h->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) || b->level < 1024 ? 0 : -EINVAL;
++}
++
++static int isp_validate_ccm(struct device *dev, const struct v4l2_isp_block_header *h)
++{
++	const struct qcom_ife_params_ccm *b = (const void *)h;
++	unsigned int i, j;
++
++	if (h->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE)
++		return 0;
++	for (i = 0; i < 3; i++) {
++		if (b->offset[i] < -512 || b->offset[i] > 511)
++			return -EINVAL;
++		for (j = 0; j < 3; j++)
++			if (b->coeff[i][j] < -2048 || b->coeff[i][j] > 2047)
++				return -EINVAL;
++	}
++	return 0;
++}
++
++static const struct v4l2_isp_params_block_type_info isp_param_types[] = {
++	[QCOM_IFE_PARAM_WB_GAIN] = { sizeof(struct qcom_ife_params_wb_gain), NULL },
++	[QCOM_IFE_PARAM_BLACK_LEVEL] = { sizeof(struct qcom_ife_params_black_level), isp_validate_bls },
++	[QCOM_IFE_PARAM_CCM] = { sizeof(struct qcom_ife_params_ccm), isp_validate_ccm },
++	[QCOM_IFE_PARAM_BG_CONFIG] = { sizeof(struct qcom_ife_params_bg_config), isp_validate_bg },
++	[QCOM_IFE_PARAM_BHIST_CONFIG] = { sizeof(struct qcom_ife_params_bhist_config), isp_validate_bhist },
++};
++
++static const struct v4l2_isp_stats_block_type_info isp_stats_types[] = {
++	[QCOM_IFE_STATS_BG] = { sizeof(struct qcom_ife_stats_bg) },
++	[QCOM_IFE_STATS_BHIST] = { sizeof(struct qcom_ife_stats_bhist) },
++};
++
++/* ------------------------------------------------------- stream hooks */
++
++/* returns true when the statistics write masters are to be programmed */
++bool vfe_isp_start(struct vfe_device *vfe, u32 width, u32 height)
++{
++	struct vfe_isp *isp = vfe->isp;
++
++	if (!isp)
++		return false;
++
++	isp->width = width;
++	isp->height = height;
++	isp->stats_next = 0;
++	isp->stats_done = 0;
++
++	isp_neutral(isp);
++	isp_w(isp, PP_WB_GAIN, PP_WB_RECOV_THRESH, PP_WB_RECOV_THRESH_OFF);
++	isp_w(isp, PP_WB_GAIN, PP_MODULE_CFG, PP_MODULE_CFG_EN);
++	isp_w(isp, PP_BLS, PP_MODULE_CFG, PP_MODULE_CFG_EN);
++	isp_w(isp, PP_CCM, PP_MODULE_CFG, PP_MODULE_CFG_EN);
++
++	isp_bg_layout(isp);
++	isp_w(isp, PP_STATS_AWB_BG, PP_MODULE_CFG, PP_BG_MODULE_CFG_KEEP | PP_MODULE_CFG_EN);
++	/* histogram over the whole frame, in 2x2 units */
++	isp_w(isp, PP_STATS_AEC_BHIST, PP_BHIST_RGN_OFFSET, 0);
++	isp_w(isp, PP_STATS_AEC_BHIST, PP_BHIST_RGN_NUM,
++	      ((height / 2 - 1) << 16) | (width / 2 - 1));
++	isp_bhist_channel(isp);
++
++	isp->streaming = true;
++	return true;
++}
++
++/*
++ * Called with the output lock held, where the next frame's addresses are
++ * written: applies the next parameters buffer and returns the statistics
++ * addresses for that frame (false when statistics are not running).
++ */
++bool vfe_isp_update(struct vfe_device *vfe, u32 *bg_addr, u32 *bhist_addr)
++{
++	struct vfe_isp *isp = vfe->isp;
++	struct vfe_isp_buffer *buf = NULL;
++	dma_addr_t half;
++
++	if (!isp || !isp->streaming)
++		return false;
++
++	spin_lock(&isp->qlock);
++	if (!list_empty(&isp->params_bufs)) {
++		buf = list_first_entry(&isp->params_bufs, struct vfe_isp_buffer, queue);
++		list_del(&buf->queue);
++	}
++	spin_unlock(&isp->qlock);
++
++	if (buf) {
++		isp_apply(isp, buf->cfg);
++		buf->vb.sequence = vfe->line[VFE_LINE_PIX].output.sequence;
++		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
++	}
++
++	half = isp->stats_dma + isp->stats_next * VFE_ISP_STATS_HALF;
++	*bg_addr = half;
++	*bhist_addr = half + VFE_ISP_BG_BYTES;
++	isp->stats_next ^= 1;
++	return true;
++}
++
++/* a pixel path frame completed: hand its statistics to userspace */
++void vfe_isp_frame_done(struct vfe_device *vfe, u32 sequence, u64 timestamp)
++{
++	struct vfe_isp *isp = vfe->isp;
++	struct vfe_isp_buffer *buf = NULL;
++	struct device *dev;
++	const u8 *half;
++	unsigned long flags;
++
++	if (!isp || !isp->streaming)
++		return;
++
++	dev = vfe->camss->dev;
++	half = isp->stats_va + isp->stats_done * VFE_ISP_STATS_HALF;
++	isp->stats_done ^= 1;
++
++	spin_lock_irqsave(&isp->qlock, flags);
++	if (!list_empty(&isp->stats_bufs)) {
++		buf = list_first_entry(&isp->stats_bufs, struct vfe_isp_buffer, queue);
++		list_del(&buf->queue);
++	}
++	spin_unlock_irqrestore(&isp->qlock, flags);
++	if (!buf)
++		return;
++
++	{
++		struct v4l2_isp_buffer *out = vb2_plane_vaddr(&buf->vb.vb2_buf, 0);
++		struct qcom_ife_stats_bg *bg;
++		struct qcom_ife_stats_bhist *bh;
++
++		v4l2_isp_stats_init_buffer(out, V4L2_ISP_VERSION_V1);
++		bg = (void *)v4l2_isp_stats_init_block(dev, out, isp_stats_types,
++						       ARRAY_SIZE(isp_stats_types),
++						       QCOM_IFE_STATS_BG, QCOM_IFE_STATS_MAX_SIZE);
++		bh = (void *)v4l2_isp_stats_init_block(dev, out, isp_stats_types,
++						       ARRAY_SIZE(isp_stats_types),
++						       QCOM_IFE_STATS_BHIST, QCOM_IFE_STATS_MAX_SIZE);
++		if (!IS_ERR(bg)) {
++			bg->h_regions = isp->bg_h;
++			bg->v_regions = isp->bg_v;
++			memcpy(bg->region, half, isp->bg_h * isp->bg_v * sizeof(bg->region[0]));
++		}
++		if (!IS_ERR(bh)) {
++			bh->channel = isp->bhist_chan;
++			memcpy(bh->fine, half + VFE_ISP_BG_BYTES, VFE_ISP_BHIST_BYTES);
++		}
++		vb2_set_plane_payload(&buf->vb.vb2_buf, 0,
++				      v4l2_isp_buffer_size(out->data_size));
++	}
++	buf->vb.sequence = sequence;
++	buf->vb.vb2_buf.timestamp = timestamp;
++	vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
++}
++
++static void isp_return_all(struct vfe_isp *isp, struct list_head *list,
++			   enum vb2_buffer_state state)
++{
++	struct vfe_isp_buffer *buf, *tmp;
++	unsigned long flags;
++
++	spin_lock_irqsave(&isp->qlock, flags);
++	list_for_each_entry_safe(buf, tmp, list, queue) {
++		list_del(&buf->queue);
++		vb2_buffer_done(&buf->vb.vb2_buf, state);
++	}
++	spin_unlock_irqrestore(&isp->qlock, flags);
++}
++
++void vfe_isp_stop(struct vfe_device *vfe)
++{
++	struct vfe_isp *isp = vfe->isp;
++	unsigned int i;
++
++	if (!isp || !isp->streaming)
++		return;
++
++	isp->streaming = false;
++	for (i = 0; i <= 8; i++)
++		isp_w(isp, 0xb000 + i * 0x200, PP_MODULE_CFG, 0);
++	isp_w(isp, PP_WB_GAIN, PP_MODULE_CFG, 0);
++	isp_w(isp, PP_BLS, PP_MODULE_CFG, 0);
++	isp_w(isp, PP_CCM, PP_MODULE_CFG, 0);
++	wmb();
++}
++
++/* ------------------------------------------------------------- vb2 */
++
++static int isp_queue_setup(struct vb2_queue *q, unsigned int *nbuffers,
++			   unsigned int *nplanes, unsigned int sizes[],
++			   struct device *alloc_devs[])
++{
++	struct vfe_isp *isp = vb2_get_drv_priv(q);
++	size_t size = q == &isp->params_q ? VFE_ISP_PARAMS_SIZE : VFE_ISP_STATS_SIZE;
++
++	if (*nplanes)
++		return (*nplanes != 1 || sizes[0] < size) ? -EINVAL : 0;
++	*nplanes = 1;
++	sizes[0] = size;
++	return 0;
++}
++
++static int isp_buf_init(struct vb2_buffer *vb)
++{
++	struct vfe_isp *isp = vb2_get_drv_priv(vb->vb2_queue);
++	struct vfe_isp_buffer *buf = to_isp_buf(vb);
++
++	if (vb->vb2_queue != &isp->params_q)
++		return 0;
++	buf->cfg = kvmalloc(VFE_ISP_PARAMS_SIZE, GFP_KERNEL);
++	return buf->cfg ? 0 : -ENOMEM;
++}
++
++static void isp_buf_cleanup(struct vb2_buffer *vb)
++{
++	kvfree(to_isp_buf(vb)->cfg);
++}
++
++static int isp_buf_prepare(struct vb2_buffer *vb)
++{
++	struct vfe_isp *isp = vb2_get_drv_priv(vb->vb2_queue);
++	struct vfe_isp_buffer *buf = to_isp_buf(vb);
++	struct device *dev = isp->vfe->camss->dev;
++	int ret;
++
++	if (vb->vb2_queue != &isp->params_q) {
++		if (vb2_plane_size(vb, 0) < VFE_ISP_STATS_SIZE)
++			return -EINVAL;
++		return 0;
++	}
++
++	ret = v4l2_isp_params_validate_buffer_size(dev, vb, VFE_ISP_PARAMS_SIZE);
++	if (ret)
++		return ret;
++	/* validate a copy userspace can no longer change */
++	memcpy(buf->cfg, vb2_plane_vaddr(vb, 0), vb2_get_plane_payload(vb, 0));
++	return v4l2_isp_params_validate_buffer(dev, vb, buf->cfg, isp_param_types,
++					       ARRAY_SIZE(isp_param_types));
++}
++
++static void isp_buf_queue(struct vb2_buffer *vb)
++{
++	struct vfe_isp *isp = vb2_get_drv_priv(vb->vb2_queue);
++	struct vfe_isp_buffer *buf = to_isp_buf(vb);
++	unsigned long flags;
++
++	spin_lock_irqsave(&isp->qlock, flags);
++	list_add_tail(&buf->queue, vb->vb2_queue == &isp->params_q ?
++		      &isp->params_bufs : &isp->stats_bufs);
++	spin_unlock_irqrestore(&isp->qlock, flags);
++}
++
++static void isp_stop_streaming(struct vb2_queue *q)
++{
++	struct vfe_isp *isp = vb2_get_drv_priv(q);
++
++	isp_return_all(isp, q == &isp->params_q ? &isp->params_bufs : &isp->stats_bufs,
++		       VB2_BUF_STATE_ERROR);
++}
++
++static const struct vb2_ops isp_vb2_ops = {
++	.queue_setup = isp_queue_setup,
++	.buf_init = isp_buf_init,
++	.buf_cleanup = isp_buf_cleanup,
++	.buf_prepare = isp_buf_prepare,
++	.buf_queue = isp_buf_queue,
++	.stop_streaming = isp_stop_streaming,
++};
++
++/* ----------------------------------------------------------- ioctls */
++
++static int isp_querycap(struct file *file, void *fh, struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, "qcom-camss", sizeof(cap->driver));
++	strscpy(cap->card, "Qualcomm Camera Subsystem", sizeof(cap->card));
++	return 0;
++}
++
++static bool isp_is_params(struct file *file)
++{
++	struct video_device *vdev = video_devdata(file);
++
++	return vdev->vfl_dir == VFL_DIR_TX;
++}
++
++static int isp_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
++{
++	if (f->index)
++		return -EINVAL;
++	f->pixelformat = isp_is_params(file) ? V4L2_META_FMT_QCOM_IFE_PARAMS :
++					       V4L2_META_FMT_QCOM_IFE_STATS;
++	return 0;
++}
++
++static int isp_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
++{
++	bool params = isp_is_params(file);
++
++	f->fmt.meta.dataformat = params ? V4L2_META_FMT_QCOM_IFE_PARAMS :
++					  V4L2_META_FMT_QCOM_IFE_STATS;
++	f->fmt.meta.buffersize = params ? VFE_ISP_PARAMS_SIZE : VFE_ISP_STATS_SIZE;
++	return 0;
++}
++
++static const struct v4l2_ioctl_ops isp_params_ioctl_ops = {
++	.vidioc_querycap = isp_querycap,
++	.vidioc_enum_fmt_meta_out = isp_enum_fmt,
++	.vidioc_g_fmt_meta_out = isp_g_fmt,
++	.vidioc_s_fmt_meta_out = isp_g_fmt,
++	.vidioc_try_fmt_meta_out = isp_g_fmt,
++	.vidioc_reqbufs = vb2_ioctl_reqbufs,
++	.vidioc_querybuf = vb2_ioctl_querybuf,
++	.vidioc_create_bufs = vb2_ioctl_create_bufs,
++	.vidioc_qbuf = vb2_ioctl_qbuf,
++	.vidioc_dqbuf = vb2_ioctl_dqbuf,
++	.vidioc_expbuf = vb2_ioctl_expbuf,
++	.vidioc_streamon = vb2_ioctl_streamon,
++	.vidioc_streamoff = vb2_ioctl_streamoff,
++};
++
++static const struct v4l2_ioctl_ops isp_stats_ioctl_ops = {
++	.vidioc_querycap = isp_querycap,
++	.vidioc_enum_fmt_meta_cap = isp_enum_fmt,
++	.vidioc_g_fmt_meta_cap = isp_g_fmt,
++	.vidioc_s_fmt_meta_cap = isp_g_fmt,
++	.vidioc_try_fmt_meta_cap = isp_g_fmt,
++	.vidioc_reqbufs = vb2_ioctl_reqbufs,
++	.vidioc_querybuf = vb2_ioctl_querybuf,
++	.vidioc_create_bufs = vb2_ioctl_create_bufs,
++	.vidioc_qbuf = vb2_ioctl_qbuf,
++	.vidioc_dqbuf = vb2_ioctl_dqbuf,
++	.vidioc_expbuf = vb2_ioctl_expbuf,
++	.vidioc_streamon = vb2_ioctl_streamon,
++	.vidioc_streamoff = vb2_ioctl_streamoff,
++};
++
++static const struct v4l2_file_operations isp_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = video_ioctl2,
++	.open = v4l2_fh_open,
++	.release = vb2_fop_release,
++	.poll = vb2_fop_poll,
++	.mmap = vb2_fop_mmap,
++};
++
++static int isp_register_node(struct vfe_isp *isp, struct v4l2_device *v4l2_dev,
++			     bool params)
++{
++	struct video_device *vdev = params ? &isp->params_vdev : &isp->stats_vdev;
++	struct vb2_queue *q = params ? &isp->params_q : &isp->stats_q;
++	int ret;
++
++	q->type = params ? V4L2_BUF_TYPE_META_OUTPUT : V4L2_BUF_TYPE_META_CAPTURE;
++	q->io_modes = VB2_MMAP | VB2_DMABUF;
++	q->drv_priv = isp;
++	q->ops = &isp_vb2_ops;
++	q->mem_ops = &vb2_vmalloc_memops;
++	q->buf_struct_size = sizeof(struct vfe_isp_buffer);
++	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
++	q->lock = &isp->lock;
++	q->dev = isp->vfe->camss->dev;
++	ret = vb2_queue_init(q);
++	if (ret)
++		return ret;
++
++	snprintf(vdev->name, sizeof(vdev->name), "msm_vfe%u_%s", isp->vfe->id,
++		 params ? "params" : "stats");
++	vdev->fops = &isp_fops;
++	vdev->ioctl_ops = params ? &isp_params_ioctl_ops : &isp_stats_ioctl_ops;
++	vdev->release = video_device_release_empty;
++	vdev->v4l2_dev = v4l2_dev;
++	vdev->lock = &isp->lock;
++	vdev->queue = q;
++	vdev->vfl_dir = params ? VFL_DIR_TX : VFL_DIR_RX;
++	vdev->device_caps = V4L2_CAP_STREAMING |
++			    (params ? V4L2_CAP_META_OUTPUT : V4L2_CAP_META_CAPTURE);
++	video_set_drvdata(vdev, isp);
++	return video_register_device(vdev, VFL_TYPE_VIDEO, -1);
++}
++
++int vfe_isp_register(struct vfe_device *vfe, struct v4l2_device *v4l2_dev)
++{
++	struct device *dev = vfe->camss->dev;
++	struct vfe_isp *isp;
++	int ret;
++
++	isp = devm_kzalloc(dev, sizeof(*isp), GFP_KERNEL);
++	if (!isp)
++		return -ENOMEM;
++	isp->vfe = vfe;
++	mutex_init(&isp->lock);
++	spin_lock_init(&isp->qlock);
++	INIT_LIST_HEAD(&isp->params_bufs);
++	INIT_LIST_HEAD(&isp->stats_bufs);
++	isp->bg_h = 16;
++	isp->bg_v = 12;
++	isp->bhist_chan = QCOM_IFE_BHIST_GR;
++	isp->stats_va = dmam_alloc_coherent(dev, 2 * VFE_ISP_STATS_HALF, &isp->stats_dma,
++					    GFP_KERNEL);
++	if (!isp->stats_va)
++		return -ENOMEM;
++
++	ret = isp_register_node(isp, v4l2_dev, true);
++	if (ret)
++		return ret;
++	ret = isp_register_node(isp, v4l2_dev, false);
++	if (ret) {
++		video_unregister_device(&isp->params_vdev);
++		return ret;
++	}
++	vfe->isp = isp;
++	return 0;
++}
++
++void vfe_isp_unregister(struct vfe_device *vfe)
++{
++	struct vfe_isp *isp = vfe->isp;
++
++	if (!isp)
++		return;
++	video_unregister_device(&isp->stats_vdev);
++	video_unregister_device(&isp->params_vdev);
++	mutex_destroy(&isp->lock);
++	vfe->isp = NULL;
++}
+-- 
+2.47.0

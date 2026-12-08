@@ -1,0 +1,133 @@
+#!/usr/bin/python3
+"""phone-share: nearby sharing from scripts, apps and agents (Quick Share, LocalSend, browser link).
+
+  phone-share                      open the Share app
+  phone-share FILE...              open the system share sheet with these files (bin/share)
+  phone-share --on [MINUTES]       visible to nearby phones and browsers (default 10 minutes)
+  phone-share --off                hidden; nothing keeps running
+  phone-share --list [SECONDS]     look for nearby devices (default 8 s) and print them
+  phone-share --to NAME FILE...    send to the nearby device whose name contains NAME
+  phone-share --link FILE...       offer files on the browser page, print its link (QR in the app)
+  phone-share --status             print the state as JSON
+
+Talks to the shell at $PHONE_API (default http://127.0.0.1:7777), routes /api/share/*.
+Docs: ~/phone/docs/SHARE.md.
+"""
+import json
+import os
+import sys
+import time
+import urllib.request
+
+API = os.environ.get("PHONE_API", "http://127.0.0.1:7777")
+
+
+class _PhoneToken(urllib.request.BaseHandler):
+    # phone-server's per-boot token (docs/API.md "Token") on every request to the local API, read at each request
+    # (a server restart keeps the file, a reboot makes a new one).
+    def http_request(self, req):
+        if req.host in ("127.0.0.1:7777", "localhost:7777"):
+            try:
+                with open(os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid(), "phone-api-token")) as f:
+                    req.add_unredirected_header("X-Phone-Token", f.read().strip())
+            except OSError:
+                pass
+        return req
+
+
+urllib.request.install_opener(urllib.request.build_opener(_PhoneToken()))
+
+
+def call(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(API + path, data=data, method="POST" if data is not None else "GET",
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=150) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def absfiles(args):
+    out = []
+    for a in args:
+        p = os.path.abspath(os.path.expanduser(a))
+        if not os.path.isfile(p):
+            sys.exit(f"phone-share: not a file: {a}")
+        out.append(p)
+    if not out:
+        sys.exit("phone-share: no files given")
+    return out
+
+
+def scan(seconds):
+    call("/api/share/scan", {"on": True, "seconds": max(10, seconds + 5)})
+    end = time.time() + seconds
+    devs = []
+    while time.time() < end:
+        time.sleep(1)
+        devs = call("/api/share").get("devices", [])
+    return devs
+
+
+def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    if not argv:                     # open the Share app (a tap on a share notification lands here too)
+        call("/api/navigate", {"view": "app", "app": "share"})
+        return 0
+    cmd = argv[0]
+    if cmd == "--on":
+        s = call("/api/share/visible", {"on": True, "minutes": int(argv[1]) if len(argv) > 1 else 10})
+        print("visible until", time.strftime("%H:%M", time.localtime(s["until"] / 1000)) if s.get("until") else s)
+        if s.get("drop"):
+            print("browser link:", s["drop"]["url"])
+        return 0 if s.get("ok") else 1
+    if cmd == "--off":
+        call("/api/share/visible", {"on": False})
+        call("/api/share/scan", {"on": False})
+        return 0
+    if cmd == "--status":
+        print(json.dumps(call("/api/share"), indent=1))
+        return 0
+    if cmd == "--list":
+        for d in scan(int(argv[1]) if len(argv) > 1 else 8):
+            print(f'{d["id"]}\t{d.get("kind", "quickshare")}\t{d["name"]}')
+        call("/api/share/scan", {"on": False})
+        return 0
+    if cmd == "--to":
+        if len(argv) < 3:
+            sys.exit("usage: phone-share --to NAME FILE...")
+        name, files = argv[1].lower(), absfiles(argv[2:])
+        dev = None
+        for _ in range(3):
+            dev = next((d for d in scan(6) if name in d["name"].lower()), None)
+            if dev:
+                break
+        if not dev:
+            call("/api/share/scan", {"on": False})
+            sys.exit(f"phone-share: no nearby device matching {argv[1]!r}")
+        r = call("/api/share/send", {"device": dev["id"], "files": files})
+        if not r.get("ok"):
+            sys.exit("phone-share: " + r.get("error", "send failed"))
+        print(f'sending to {dev["name"]} ({dev.get("kind")}), waiting for them to accept')
+        while True:
+            time.sleep(1)
+            t = next((x for x in call("/api/share").get("transfers", []) if x["id"] == r["id"]), None)
+            if not t or t["state"] in ("done", "declined", "failed", "cancelled"):
+                break
+        call("/api/share/scan", {"on": False})
+        state = t["state"] if t else "done"
+        print(state + (": " + t["error"] if t and t.get("error") else ""))
+        return 0 if state == "done" else 1
+    if cmd == "--link":
+        s = call("/api/share/offer", {"files": absfiles(argv[1:])})
+        print(s.get("drop", {}).get("url") or s.get("error"))
+        return 0
+    r = call("/api/share/sheet", {"files": absfiles(argv)})
+    if not r.get("ok"):
+        sys.exit("phone-share: " + r.get("error", "failed"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

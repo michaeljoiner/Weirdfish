@@ -1,0 +1,30 @@
+{
+ "_about": "Findings accepted in first-party apps written before the design system (board #84, 2026-11-07): their inline SVG icons predate the raster rule. Each is tracked follow-up work; a new app gets no entry. Format: app id -> [check id].",
+ "agents": [
+  "svg"
+ ],
+ "camera": [
+  "svg"
+ ],
+ "clock": [
+  "svg"
+ ],
+ "files": [
+  "svg"
+ ],
+ "maps": [
+  "svg"
+ ],
+ "notes": [
+  "svg"
+ ],
+ "phone": [
+  "svg"
+ ],
+ "photos": [
+  "svg"
+ ],
+ "weather": [
+  "svg"
+ ]
+}

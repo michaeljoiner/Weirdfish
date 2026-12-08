@@ -1,0 +1,34 @@
+/* "Confirm it's you" sheet (confirm.html). Dark, calm, one message. Everything but the fingerprint ring stays above
+   panel y 2048: the keep-out circle (FP_KEEPOUT in fp-ui.js, r 120 round 2182) plus a 12 px margin, owner 2026-11-07
+   (it was 2062, the circle's own top, with no margin). N panel px = calc(N * 100vw / 1080). */
+html.confirm-page, html.confirm-page body { margin: 0; height: 100%; background: #000; color: #fff; overflow: hidden; touch-action: none; }
+#cf { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; text-align: center;
+  padding: calc(env(safe-area-inset-top) + clamp(24px, calc(72px * var(--u)), 6vh)) calc(28px * var(--u)) calc(364 * 100vw / 1080); box-sizing: border-box; }
+/* at a large text size (150 to 200%) the top block is what gives: it shrinks and scrolls, so the message and the buttons keep
+   their size and stay above the keep-out (#207) */
+#cf-top { display: flex; flex-direction: column; align-items: center; gap: calc(8px * var(--u)); max-width: calc(340px * var(--u));
+  flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; scrollbar-width: none; }
+#cf-top > * { flex-shrink: 0; }
+#cf-who { font-size: calc(14px * var(--t)); letter-spacing: .02em; color: rgba(255,255,255,.62); min-height: 1.3em; }
+#cf-title { margin: 0; font-size: calc(26px * min(var(--t), 1.45)); font-weight: 650; letter-spacing: -.01em; }
+#cf-reason { margin: calc(6px * var(--u)) 0 0; font-size: calc(17px * var(--t)); line-height: 1.4; color: rgba(255,255,255,.88);
+  overflow-wrap: anywhere; white-space: pre-wrap; }
+#cf-mid { flex: 0 1 auto; margin-top: auto; display: flex; align-items: flex-end; justify-content: center; }
+#cf-msg { margin: 0 0 calc(18px * var(--u)); font-size: calc(16px * var(--t)); color: rgba(255,255,255,.72); min-height: 1.4em; }
+#cf-actions { display: flex; flex-wrap: wrap; justify-content: center; flex-shrink: 0; gap: calc(12px * var(--u)); }
+#cf-actions button { min-height: calc(48px * var(--u)); padding: 0 calc(22px * var(--u)); border-radius: 99px; border: 0; font: inherit;
+  font-size: calc(16px * var(--t)); font-weight: 600; background: rgba(255,255,255,.12); color: #fff; }
+#cf-actions button:active { background: rgba(255,255,255,.22); }
+/* the passcode keys: the same pane as the lock screen's #lock-pin.pc-pane (passcode.css); the ring is off while they show */
+#cf-pin { position: fixed; inset: 0; z-index: 40; background: #000; display: flex; flex-direction: column; align-items: center;
+  justify-content: space-between; padding: calc(64px * var(--u)) 0 calc(40px * var(--u)); isolation: isolate; overflow: hidden; }
+#cf-pin[hidden] { display: none; }
+#cf-pin.text { padding-bottom: calc(10px * var(--u)); }
+/* a request's plain detail lines (a mod's OK, #269): left aligned, quieter than the reason */
+#cf-detail { margin: calc(10px * var(--u)) 0 0; padding: 0; list-style: none; text-align: left; display: flex; flex-direction: column;
+  gap: calc(6px * var(--u)); font-size: calc(15px * var(--t)); line-height: 1.35; color: rgba(255,255,255,.74); overflow-wrap: anywhere; }
+#cf-detail[hidden] { display: none; }
+#cf-detail li { padding-left: calc(14px * var(--u)); position: relative; }
+#cf-detail li::before { content: ""; position: absolute; left: 0; top: .55em; width: calc(5px * var(--u)); height: calc(5px * var(--u)); border-radius: 50%; background: rgba(255,255,255,.5); }
+#cf-actions #cf-allow { background: #fff; color: #000; }
+#cf-actions #cf-allow:active { background: rgba(255,255,255,.8); }

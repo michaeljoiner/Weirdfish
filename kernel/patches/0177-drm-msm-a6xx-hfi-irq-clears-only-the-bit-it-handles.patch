@@ -1,0 +1,28 @@
+From: Agent 30 (kernel #106) <draft, not in the series>
+Subject: [PATCH] drm/msm/a6xx: the HFI interrupt handler clears only the bit it handles
+
+a6xx_hfi_irq() wrote the whole raw GMU2HOST_INTR_INFO back to the clear register. That status also carries the
+MSGQ doorbell an HFI sender polls for and the OOB acks a6xx_gmu_set_oob() polls for, so when the handler ran (a
+GMU CM3 fault, the only unmasked HFI interrupt) in the middle of an HFI exchange or an OOB request, it could
+clear the bit the other path was waiting on: the reply sits in the queue and the waiter times out, the symptom
+patch 0010 works around. Clear only CM3_FAULT, which is what this handler handles; stock kgsl
+(gen7_hfi_irq_handler, OnePlus SM8475 tree) clears its own HFI_IRQ_MASK bits only.
+Not built yet; for the build after #179.
+---
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -67,7 +67,13 @@
+ 	u32 status;
+ 
+ 	status = gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO);
+-	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, status);
++	/*
++	 * Clear only what this handler owns. GMU2HOST_INTR_INFO is the raw status: it also carries the MSGQ doorbell
++	 * an HFI sender is polling for (a6xx_hfi_wait_for_msg_interrupt) and the OOB acks a6xx_gmu_set_oob() polls
++	 * for. Clearing those here made a reply that was already in the queue look lost. Stock kgsl
++	 * (gen7_hfi_irq_handler) clears its own HFI_IRQ_MASK bits only.
++	 */
++	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, status & A6XX_GMU_GMU2HOST_INTR_INFO_CM3_FAULT);
+ 
+ 	if (status & A6XX_GMU_GMU2HOST_INTR_INFO_CM3_FAULT) {
+ 		dev_err_ratelimited(gmu->dev, "GMU firmware fault\n");

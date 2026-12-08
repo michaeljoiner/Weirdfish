@@ -1,0 +1,15 @@
+[Unit]
+Description=Waydroid session (Android apps as Wayland windows)
+Documentation=file://%h/phone/docs/ANDROID-APPS.md
+After=graphical-session.target
+
+[Service]
+# `waydroid session start` stays in the foreground until the session ends.
+# session.slice, NOT app.slice: phone-memd only freezes and kills scopes under app.slice, and
+# this process brokers app launches, the clipboard and the app list for the whole container.
+Slice=session.slice
+ExecStart=/usr/bin/waydroid session start
+ExecStop=/usr/bin/waydroid session stop
+Restart=no
+# Not a user-facing app: let the kernel OOM killer pick it before the shell, after real apps.
+OOMScoreAdjust=200

@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Fri, 20 Nov 2026 19:00:00 -0800
+Subject: [PATCH] serial: qcom-geni: clear, don't ignore, an interrupt that
+ arrives while the port suspends
+
+uart_suspend_port() sets uport->suspended before it stops TX and RX and
+before shutdown() disables the interrupt. qcom_geni_serial_isr() returns
+IRQ_NONE for a suspended port without touching the status registers, so
+a status raised in that window stays asserted. The line is
+level-triggered: the interrupt fires again at once, on the same CPU,
+until the spurious-IRQ detector gives up and disables it.
+
+Seen on the OnePlus 10T (SM8475, WCN6855 on the HCI UART at 894000)
+during a per-minute s2idle loop with Bluetooth powered: 701,967
+interrupts on CPU 0, a 4 s DPM watchdog warning in uart_suspend_port(),
+"irq 186: nobody cared ... Disabling IRQ #186", and after resume the
+Bluetooth controller timed out on every command because its UART no
+longer had an interrupt.
+
+Clear the S, M and DMA status under the port lock and report the
+interrupt as handled. Data that arrives in this window is dropped, as it
+would be once the port is shut down.
+
+Port board #258. Not upstreamed; check current mainline first.
+---
+--- a/drivers/tty/serial/qcom_geni_serial.c	2026-11-20 18:24:46
++++ b/drivers/tty/serial/qcom_geni_serial.c	2026-11-20 18:24:46
+@@ -1211,8 +1211,30 @@
+ 	struct tty_port *tport = &uport->state->port;
+ 	struct qcom_geni_serial_port *port = to_dev_port(uport);
+ 
+-	if (uport->suspended)
+-		return IRQ_NONE;
++	if (uport->suspended) {
++		/*
++		 * uart_suspend_port() marks the port suspended before stop_tx(),
++		 * stop_rx() and shutdown() have quiesced the engine and disabled
++		 * this interrupt. A status raised in that window (RX data from a
++		 * serdev peer such as a Bluetooth controller answering its sleep
++		 * handshake) is level-triggered. Returning IRQ_NONE without
++		 * clearing it storms the CPU until the spurious-IRQ detector
++		 * disables the line, which leaves the port without an interrupt
++		 * after resume. Clear and drop it under the port lock instead, so
++		 * this serializes with stop_tx()/stop_rx().
++		 */
++		uart_port_lock(uport);
++		writel(readl(uport->membase + SE_GENI_S_IRQ_STATUS),
++		       uport->membase + SE_GENI_S_IRQ_CLEAR);
++		writel(readl(uport->membase + SE_GENI_M_IRQ_STATUS),
++		       uport->membase + SE_GENI_M_IRQ_CLEAR);
++		writel(readl(uport->membase + SE_DMA_RX_IRQ_STAT),
++		       uport->membase + SE_DMA_RX_IRQ_CLR);
++		writel(readl(uport->membase + SE_DMA_TX_IRQ_STAT),
++		       uport->membase + SE_DMA_TX_IRQ_CLR);
++		uart_port_unlock(uport);
++		return IRQ_HANDLED;
++	}
+ 
+ 	uart_port_lock(uport);
+ 

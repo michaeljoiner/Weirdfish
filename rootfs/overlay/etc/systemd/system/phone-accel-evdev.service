@@ -1,0 +1,13 @@
+[Unit]
+Description=Fast accelerometer as an evdev device for games, only streams while opened (issue #396)
+After=iio-sensor-proxy.service
+
+[Service]
+User=phoneuser
+SupplementaryGroups=input
+ExecStart=/usr/bin/python3 /home/phoneuser/phone/shell/accel_evdev.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

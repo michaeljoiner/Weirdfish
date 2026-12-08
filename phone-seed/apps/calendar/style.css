@@ -1,0 +1,74 @@
+/* Calendar (ui lane, board #65). The kit's header, segmented control, groups, sheets; the month grid, the week strip and
+   the day's hour grid are this app's own. Raster glyphs (ic/*.png) as masks in the text colour. */
+.g { display: block; width: 22px; height: 22px; background: currentColor; -webkit-mask: var(--m) center / contain no-repeat; mask: var(--m) center / contain no-repeat; }
+.hdr-r { display: flex; }
+.titlebar { display: flex; align-items: center; justify-content: space-between; }
+.titlebar .pk-title { margin: 0; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; white-space: normal; }   /* the year drops under the month at large text */
+.titlebar .arrows { display: flex; margin-right: -10px; }
+.titlebar .arrows .g { width: 18px; height: 18px; }
+#title small { font-weight: 500; color: var(--text-dim); white-space: nowrap; }
+/* the side margin gives way on a narrow screen so a day cell stays 44 px wide (Largest display, 320 px: 7 x 44 = 308) */
+#view { padding: 0 max(6px, min(var(--pk-gutter), (100vw - 308px) / 2)) 32px; touch-action: pan-y; }
+
+/* month */
+.wk-h { display: grid; grid-template-columns: repeat(7, 1fr); font-size: 12px; font-weight: 600; color: var(--text-dim); text-align: center; padding: 4px 0 6px; }
+.mgrid { display: grid; grid-template-columns: repeat(7, 1fr); grid-auto-rows: 52px; border-top: 1px solid var(--pk-hair, rgba(127,127,127,.18)); }
+.mcell { display: flex; flex-direction: column; align-items: center; gap: 3px; padding-top: 6px; border: 0; background: none; color: var(--text); font: inherit;
+  border-bottom: 1px solid var(--pk-hair, rgba(127,127,127,.18)); min-width: 0; }
+.mcell.out { color: var(--text-dim); }     /* no opacity on top: 2.31 dark, 2.08 light; --text-dim alone passes, as iOS */
+.mcell .n { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-size: 16px; font-variant-numeric: tabular-nums; }
+.mcell.today .n { color: var(--accent); font-weight: 700; }
+.mcell.sel .n { background: var(--text); color: var(--bg); font-weight: 600; }
+.mcell.sel.today .n { background: var(--accent); color: var(--accent-text); }
+.mcell .dots { display: flex; gap: 3px; height: 6px; }
+.mcell .dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--c); }
+
+/* week strip (week and day) */
+.strip { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; margin: 2px 0 10px; }
+.strip button { display: flex; flex-direction: column; align-items: center; gap: 2px; min-height: 52px; padding: 4px 0; border-radius: 12px; background: none; border: 0;
+  color: var(--text); font: inherit; }
+.strip .w { font-size: 11px; font-weight: 600; color: var(--text-dim); text-transform: uppercase; }
+.strip .n { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-size: 16px; font-variant-numeric: tabular-nums; }
+.strip .today .n { color: var(--accent); font-weight: 700; }
+.strip .sel .n { background: var(--text); color: var(--bg); font-weight: 600; }
+.strip .sel.today .n { background: var(--accent); color: var(--accent-text); }
+.strip .has .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--text-dim); }
+.strip .dot { width: 5px; height: 5px; }
+
+/* event rows (month list, week agenda) */
+.day-h { margin: 16px 2px 6px; font-size: var(--pk-t-foot); font-weight: 600; color: var(--text-dim); }
+.day-h.today { color: var(--accent); }
+.ev { display: flex; align-items: stretch; gap: 12px; width: 100%; min-height: 52px; padding: 8px 12px; border: 0; background: none; color: var(--text); font: inherit; text-align: left; }
+.ev + .ev { border-top: 1px solid var(--pk-hair, rgba(127,127,127,.18)); }
+.ev .bar { width: 4px; border-radius: 2px; background: var(--c); flex: none; }
+.ev .t { min-width: 64px; flex: none; font-size: calc(13px * min(var(--text-scale, 1), 1.35)); color: var(--text-dim); font-variant-numeric: tabular-nums; line-height: 1.35; }
+.ev .m { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; justify-content: center; }
+.ev .m b { font-weight: 500; font-size: var(--pk-t-sub); overflow-wrap: break-word; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.ev .m span { font-size: var(--pk-t-foot); color: var(--text-dim); overflow-wrap: break-word; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.none { padding: 14px 12px; color: var(--text-dim); font-size: var(--pk-t-sub); }
+
+/* day: all-day chips and the hour grid */
+.allday { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
+.allday button { position: relative; padding: 6px 10px; min-height: 32px; border-radius: 8px; border: 0; font: inherit; font-size: 13px; font-weight: 500;
+  background: color-mix(in srgb, var(--c) 26%, transparent); color: var(--text); }
+.allday button::before { content: ""; position: absolute; inset: -6px 0; }   /* 44 px hit pad, the chip stays 32 */
+.hours { position: relative; margin-left: 46px; }
+.hours .h { height: 48px; border-top: 1px solid var(--pk-hair, rgba(127,127,127,.18)); position: relative; }
+.hours .h span { position: absolute; left: -46px; top: -8px; width: 40px; text-align: right; font-size: 11px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.hours .blk { position: absolute; border-radius: 8px; padding: 4px 6px; overflow: hidden; border: 0; text-align: left; font: inherit; font-size: 12.5px; line-height: 1.3;
+  background: color-mix(in srgb, var(--c) 30%, var(--bg)); color: var(--text); border-left: 3px solid var(--c); }
+.hours .blk b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hours .now { position: absolute; left: -6px; right: 0; height: 2px; background: #ff453a; z-index: 2; }
+.hours .now::before { content: ""; position: absolute; left: -4px; top: -4px; width: 10px; height: 10px; border-radius: 50%; background: #ff453a; }
+
+/* the editor */
+.ed { display: flex; flex-direction: column; gap: 12px; }
+.ed input[type=text], .ed textarea { width: 100%; box-sizing: border-box; min-height: 44px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border-2, rgba(127,127,127,.25));
+  background: var(--pk-raised, var(--surface)); color: var(--text); font: inherit; font-size: 16px; }
+.ed textarea { min-height: 88px; resize: none; }
+.ed .when { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 8px; }
+.ed .when label { font-size: 15px; color: var(--text-dim); min-width: 52px; }
+.ed .when input { min-height: 40px; padding: 0 10px; border-radius: 10px; border: 1px solid var(--border-2, rgba(127,127,127,.25)); background: var(--pk-raised, var(--surface));
+  color: var(--text); font: inherit; font-size: 15px; font-variant-numeric: tabular-nums; }
+.ed .err { color: var(--danger); font-size: 14px; }
+.swatch { width: 12px; height: 12px; border-radius: 50%; background: var(--c); display: inline-block; flex: none; }

@@ -1,0 +1,595 @@
+From 9dce503f1bc0d7486e10d1daf2774b23fa683765 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 18:05:06 -0700
+Subject: [PATCH 5/9] power: supply: qcom_battmgr: oplus: USB connector
+ overheat protection on ADC_TM trips
+
+Two 100k NTCs sit at the 10T's USB-C connector (PM8350 GPIO2/GPIO3).
+Stock oplus_chg polls them while a cable is in and, when the connector
+overheats, suspends the input, turns the Type-C port off and switches on
+the VBUS discharge (PM8350C GPIO9): trip at 65 C, at battery + 9 C above a
+50 C battery, or at 19 C above the battery while rising 3 C in 1.5 s, each
+confirmed by three more reads; recover below 55 C; a second trip within
+10 minutes latches; from 17 C above the battery the input is held at 1 A.
+
+Do the same, with the same rules evaluated at the same rate (500 ms, 100 ms
+from 40 C). With usbtemp_idle_watch=1 (default off) that rate holds only
+while the connector is near a limit (within 5 C of the
+17 C gap, warm, limited or tripped). Otherwise the driver looks every 30 s,
+and the PMIC ADC_TM block watches the thermistors in hardware: each has a
+thermal zone with an active trip bound to the new usb-connector cooling
+device, which starts the fast checks within the ADC_TM's 1 s measurement
+period. Before, the 500 ms poll cost about 240 VADC interrupts and 117 timer
+wakeups a minute with any cable in (measured on the phone, screen off).
+With the switch off, or without #cooling-cells on the pmic-glink node, the
+checks stay at the stock rate. The channels come from io-channels on the pmic-glink node, the
+discharge switch from oplus,usb-dischg-gpios.
+
+The module parameters usbtemp, usb_overheat, usbtemp_protect and
+usbtemp_test_add keep their meaning (the shell reads the first two).
+
+Replaces port patches 0040 and 0045.
+---
+ drivers/power/supply/qcom_battmgr.c | 458 ++++++++++++++++++++++++++++
+ 1 file changed, 458 insertions(+)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index a775fc5..97cbda3 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -7,6 +7,8 @@
+ #include <linux/auxiliary_bus.h>
+ #include <linux/delay.h>
+ #include <linux/devm-helpers.h>
++#include <linux/gpio/consumer.h>
++#include <linux/iio/consumer.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/nvmem-consumer.h>
+@@ -17,6 +19,7 @@
+ #include <linux/soc/qcom/pmic_glink.h>
+ #include <linux/math.h>
+ #include <linux/math64.h>
++#include <linux/thermal.h>
+ #include <linux/timekeeping.h>
+ #include <linux/units.h>
+ 
+@@ -190,6 +193,111 @@ static const unsigned int oplus_band_icl_cap_ua[OPLUS_BAND_COUNT] = {
+ 
+ #define OPLUS_TEMP_HYST			20	/* 0.1 C below a warm band before leaving it */
+ 
++/*
++ * USB connector overheat protection, as stock oplus_chg's usbtemp monitor
++ * (oplus_battery_sm8450.c, oplus_usbtemp_monitor_main and
++ * oplus_usbtemp_dischg_action; values from its default "HIGH" set, which this
++ * phone uses with every adapter that is not VOOC). Two 100k NTCs sit at the
++ * connector on PM8350 GPIO2/GPIO3, read by the PMIC ADC with its 100k pull-up
++ * (the mainline 100k table matches stock's con_volt_855 table). Stock trips at
++ * 65 C, at battery + 9 C when the battery is above 50 C, or at 19 C above the
++ * battery while rising 3 C or more, each confirmed by three more reads. It then
++ * suspends the input, disables the Type-C port (so the source drops VBUS) and
++ * turns on the VBUS discharge switch. It recovers below 55 C. From 17 C above
++ * the battery it lowers the charge rate until the gap is back to 11 C.
++ *
++ * Stock polls the two thermistors every 50 to 500 ms while a cable is in,
++ * and so does this driver by default. With usbtemp_idle_watch=1 the checks
++ * run at that rate only while the connector is near a limit. Otherwise they
++ * run every 30 s, and the PMIC's ADC_TM block watches the
++ * thermistors in hardware: a thermal zone per thermistor with an "active"
++ * trip bound to this driver's "usb-connector" cooling device starts the fast
++ * checks within its 1 s measurement period, without any CPU wakeup until
++ * then. The rules below are only ever evaluated at the stock rate, and the
++ * fast checks always run from 5 C below the lowest rule (17 C above the
++ * battery); with the battery at 17 C or more the hardware trip (34 C) is below
++ * that too. Without a cooling map (#cooling-cells on the pmic-glink node) the
++ * checks stay at the stock rate, as before.
++ */
++#define OPLUS_USB_TYPEC_MODE		19	/* OEM USB property, PM_TYPEC_PORT_ROLE_TYPE */
++#define OPLUS_TYPEC_ROLE_DRP		0
++#define OPLUS_TYPEC_ROLE_DISABLE	3
++#define USBTEMP_MAX_C			65
++#define USBTEMP_HOT_BATT_C		50
++#define USBTEMP_HOT_BATT_DIFF_C		9
++#define USBTEMP_RISE_GAP_C		19
++#define USBTEMP_RISE_C			3
++#define USBTEMP_RISE_WINDOW_MS		1500
++#define USBTEMP_LIMIT_GAP_C		17
++#define USBTEMP_LIMIT_CLEAR_GAP_C	11
++#define USBTEMP_LIMIT_UA		1000000	/* ours: stock uses its cool-down table */
++#define USBTEMP_RECOVER_C		55
++#define USBTEMP_MIN_VALID_C		-30
++#define USBTEMP_MAX_VALID_C		100	/* stock ignores 100 C and up (open or shorted NTC) */
++#define USBTEMP_WARM_C			40
++#define USBTEMP_POLL_MS			500
++#define USBTEMP_POLL_WARM_MS		100
++#define USBTEMP_POLL_TRIPPED_MS		2000
++#define USBTEMP_RELATCH_MS		(10 * 60 * 1000)
++#define USBTEMP_IDLE_MS			30000	/* nothing near a limit: look every 30 s */
++#define USBTEMP_WATCH_GAP_C		12	/* fast checks from 5 C below the 17 C gap */
++
++enum { USBTEMP_OK, USBTEMP_TRIPPED, USBTEMP_LATCHED };
++
++/* Last connector readings (0.001 C, INT_MIN when unreadable) and the protection state */
++static int usbtemp_mc[2] = { INT_MIN, INT_MIN };
++module_param_array_named(usbtemp, usbtemp_mc, int, NULL, 0444);
++MODULE_PARM_DESC(usbtemp, "OnePlus: last USB connector temperatures (0.001 C)");
++
++static int usb_overheat;
++static bool usb_overheat_clear;
++static int usb_overheat_set(const char *val, const struct kernel_param *kp)
++{
++	int v, ret = kstrtoint(val, 0, &v);
++
++	if (ret || v != 0)
++		return -EINVAL;
++	WRITE_ONCE(usb_overheat_clear, true);
++	return 0;
++}
++static const struct kernel_param_ops usb_overheat_ops = {
++	.set = usb_overheat_set,
++	.get = param_get_int,
++};
++module_param_cb(usb_overheat, &usb_overheat_ops, &usb_overheat, 0644);
++MODULE_PARM_DESC(usb_overheat, "OnePlus: 0 ok, 1 connector overheat (recovers below 55 C), 2 latched after a second trip; write 0 to clear the latch");
++
++static bool usbtemp_protect = true;
++module_param(usbtemp_protect, bool, 0644);
++MODULE_PARM_DESC(usbtemp_protect, "OnePlus: USB connector overheat protection");
++
++static int usbtemp_test_add;
++module_param(usbtemp_test_add, int, 0600);
++MODULE_PARM_DESC(usbtemp_test_add, "OnePlus: 0.001 C added to the connector readings, for testing");
++MODULE_IMPORT_NS("IIO_CONSUMER");
++
++/*
++ * Off (the default): the connector checks always run at the stock rate while
++ * a cable is in, as stock does. On: away from every limit they slow to one
++ * look every 30 s and the ADC_TM trips start the fast checks (see above);
++ * with the battery under 17 C the 1 A limit can then come up to 30 s late.
++ */
++static bool usbtemp_idle_watch;
++static void qcom_battmgr_usbtemp_kick_all(void);
++static int usbtemp_idle_watch_set(const char *val, const struct kernel_param *kp)
++{
++	int ret = param_set_bool(val, kp);
++
++	if (!ret)
++		qcom_battmgr_usbtemp_kick_all();
++	return ret;
++}
++static const struct kernel_param_ops usbtemp_idle_watch_ops = {
++	.set = usbtemp_idle_watch_set,
++	.get = param_get_bool,
++};
++module_param_cb(usbtemp_idle_watch, &usbtemp_idle_watch_ops, &usbtemp_idle_watch, 0644);
++MODULE_PARM_DESC(usbtemp_idle_watch, "OnePlus: slow the USB connector checks to 30 s away from every limit and rely on the ADC_TM trips (default off: stock rate)");
+ 
+ static bool oplus_pd_9v;
+ module_param(oplus_pd_9v, bool, 0644);
+@@ -506,6 +614,19 @@ struct qcom_battmgr {
+ 	bool oplus_limit_hold;		/* charge limit reached: battery charge current held at 0 */
+ 	struct delayed_work oplus_work;
+ 
++	/* OnePlus USB connector overheat protection */
++	struct iio_channel *usbtemp_chan[2];
++	struct gpio_desc *usb_dischg;
++	struct delayed_work usbtemp_work;
++	int usbtemp_state;
++	int usbtemp_base[2];
++	unsigned long usbtemp_base_at;
++	unsigned long usbtemp_tripped_at;
++	int usbtemp_limit_cnt;
++	int usbtemp_clear_cnt;
++	bool usbtemp_limited;
++	bool usbtemp_armed;	/* an ADC_TM trip says the connector is warm */
++	bool usbtemp_hw;	/* the ADC_TM trips are wired to the cooling device */
+ 
+ 
+ 
+@@ -1325,6 +1446,8 @@ static int qcom_battmgr_usb_set_property(struct power_supply *psy,
+ 		return -EINVAL;
+ 	if (!battmgr->service_up)
+ 		return -EAGAIN;
++	if (READ_ONCE(battmgr->usbtemp_state))
++		return -EBUSY;
+ 	if (val->intval < 0)
+ 		return -EINVAL;
+ 
+@@ -1947,10 +2070,16 @@ static int qcom_battmgr_oplus_set_icl(struct qcom_battmgr *battmgr, unsigned int
+ {
+ 	int ret;
+ 
++	/* under the request lock, so no policy write lands after a connector trip */
+ 	mutex_lock(&battmgr->lock);
++	if (READ_ONCE(battmgr->usbtemp_state))
++		ret = -EBUSY;
++	else
+ 		ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
+ 						    USB_INPUT_CURR_LIMIT, ua);
+ 	mutex_unlock(&battmgr->lock);
++	if (ret == -EBUSY)
++		return ret;
+ 	if (ret)
+ 		dev_warn(battmgr->dev, "setting ICL %u uA failed: %d\n", ua, ret);
+ 	else
+@@ -2116,6 +2245,8 @@ static void qcom_battmgr_oplus_policy(struct qcom_battmgr *battmgr, int temp)
+ 	/* bands 4 and 5 are stock's screen-on caps; the warm and hot caps always apply */
+ 	if ((band != OPLUS_BAND_LED_WARM && band != OPLUS_BAND_LED_HIGH) || READ_ONCE(oplus_screen_on))
+ 		target = min(target, oplus_band_icl_cap_ua[band]);
++	if (battmgr->usbtemp_limited)
++		target = min(target, USBTEMP_LIMIT_UA);
+ 
+ 	want_9v = oplus_pd_9v && qcom_battmgr_oplus_is_pd(type) &&
+ 		  band < OPLUS_BAND_WARM && !battmgr->oplus_9v_failed;
+@@ -2188,6 +2319,8 @@ static int qcom_battmgr_oplus_input_suspend(struct qcom_battmgr *battmgr, unsign
+ 			qcom_battmgr_oplus_input_resume(battmgr, "released");
+ 		return 0;
+ 	}
++	if (READ_ONCE(battmgr->usbtemp_state))
++		return -EBUSY;
+ 	if (!battmgr->usb.online)
+ 		return -ENODEV;
+ 
+@@ -2209,6 +2342,11 @@ static bool qcom_battmgr_oplus_suspended(struct qcom_battmgr *battmgr)
+ 
+ 	if (!until)
+ 		return false;
++	if (READ_ONCE(battmgr->usbtemp_state)) {
++		/* the connector protection owns the input and restores it itself */
++		WRITE_ONCE(oplus_suspend_until_ns, 0);
++		return false;
++	}
+ 	if (ktime_get_boottime_ns() >= until) {
+ 		qcom_battmgr_oplus_input_resume(battmgr, "time is up");
+ 		return false;
+@@ -2233,6 +2371,9 @@ static void qcom_battmgr_oplus_worker(struct work_struct *work)
+ 	if (!battmgr->service_up)
+ 		return;
+ 
++	/* the connector protection owns the input until it recovers */
++	if (READ_ONCE(battmgr->usbtemp_state))
++		return;
+ 
+ 	/* a suspended input may read as offline: the deadline, not the plug, ends it */
+ 	if (qcom_battmgr_oplus_suspended(battmgr))
+@@ -2241,6 +2382,9 @@ static void qcom_battmgr_oplus_worker(struct work_struct *work)
+ 	if (qcom_battmgr_oplus_req(battmgr, BATTMGR_USB_PROPERTY_GET, USB_ONLINE, 0))
+ 		return;
+ 
++	if (battmgr->usb.online && battmgr->usbtemp_chan[0] &&
++	    !delayed_work_pending(&battmgr->usbtemp_work))
++		mod_delayed_work(system_freezable_wq, &battmgr->usbtemp_work, 0);
+ 
+ 	if (!battmgr->usb.online) {
+ 		if (battmgr->oplus_active) {
+@@ -2319,6 +2463,273 @@ again:
+ 			 msecs_to_jiffies(OPLUS_POLL_MS));
+ }
+ 
++/* Both connector readings in whole C; false when neither is usable */
++static bool qcom_battmgr_usbtemp_read(struct qcom_battmgr *battmgr, int t[2])
++{
++	bool any = false;
++	int i, mc;
++
++	for (i = 0; i < 2; i++) {
++		t[i] = INT_MIN;
++		if (!battmgr->usbtemp_chan[i] ||
++		    iio_read_channel_processed(battmgr->usbtemp_chan[i], &mc) < 0) {
++			usbtemp_mc[i] = INT_MIN;
++			continue;
++		}
++		/*
++		 * adcmap7_100k is in 1/1024 C (it gives stock's con_volt_855 temperatures
++		 * at 25 to 80 C only after dividing by 1.024), so convert to 0.001 C
++		 */
++		mc = DIV_ROUND_CLOSEST(mc * 1000, 1024) + READ_ONCE(usbtemp_test_add);
++		usbtemp_mc[i] = mc;
++		mc /= 1000;
++		if (mc >= USBTEMP_MIN_VALID_C && mc < USBTEMP_MAX_VALID_C) {
++			t[i] = mc;
++			any = true;
++		}
++	}
++
++	return any;
++}
++
++/* Stock's trip conditions for one connector reading; base = reading at the start of the rise window */
++static bool qcom_battmgr_usbtemp_hot(int t, int base, int batt)
++{
++	if (t == INT_MIN)
++		return false;
++	if (batt <= USBTEMP_HOT_BATT_C && t >= USBTEMP_MAX_C)
++		return true;
++	if (batt > USBTEMP_HOT_BATT_C && t >= batt + USBTEMP_HOT_BATT_DIFF_C)
++		return true;
++	return t - batt > USBTEMP_RISE_GAP_C && base != INT_MIN &&
++	       t - base >= USBTEMP_RISE_C && t > 30;
++}
++
++static void qcom_battmgr_usbtemp_trip(struct qcom_battmgr *battmgr, int t[2], int batt)
++{
++	unsigned long now = jiffies;
++	int state = USBTEMP_TRIPPED;
++	int ret;
++
++	if (battmgr->usbtemp_tripped_at &&
++	    time_before(now, battmgr->usbtemp_tripped_at + msecs_to_jiffies(USBTEMP_RELATCH_MS)))
++		state = USBTEMP_LATCHED;
++	battmgr->usbtemp_tripped_at = now ?: 1;
++	WRITE_ONCE(oplus_suspend_until_ns, 0);
++
++	mutex_lock(&battmgr->lock);
++	WRITE_ONCE(battmgr->usbtemp_state, state);
++	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++					    USB_INPUT_CURR_LIMIT, OPLUS_ICL_SUSPEND);
++	mutex_unlock(&battmgr->lock);
++	if (ret)
++		dev_err(battmgr->dev, "usbtemp: input suspend failed: %d\n", ret);
++	usleep_range(10000, 11000);
++	ret = qcom_battmgr_oplus_req(battmgr, BATTMGR_USB_PROPERTY_SET,
++				     OPLUS_USB_TYPEC_MODE, OPLUS_TYPEC_ROLE_DISABLE);
++	if (ret)
++		dev_err(battmgr->dev, "usbtemp: Type-C disable failed: %d\n", ret);
++	if (battmgr->usb_dischg)
++		gpiod_set_value_cansleep(battmgr->usb_dischg, 1);
++	battmgr->oplus_icl_ua = 0;
++	usb_overheat = state;
++
++	dev_crit(battmgr->dev,
++		 "usbtemp: USB connector overheat (%d C / %d C, battery %d C): input off, Type-C port off, VBUS discharge on%s\n",
++		 t[0], t[1], batt, state == USBTEMP_LATCHED ? "; second trip in 10 min, stays off until cleared" : "");
++	power_supply_changed(battmgr->usb_psy);
++}
++
++static void qcom_battmgr_usbtemp_recover(struct qcom_battmgr *battmgr, int t[2])
++{
++	if (battmgr->usb_dischg)
++		gpiod_set_value_cansleep(battmgr->usb_dischg, 0);
++	qcom_battmgr_oplus_req(battmgr, BATTMGR_USB_PROPERTY_SET,
++			       OPLUS_USB_TYPEC_MODE, OPLUS_TYPEC_ROLE_DRP);
++
++	mutex_lock(&battmgr->lock);
++	WRITE_ONCE(battmgr->usbtemp_state, USBTEMP_OK);
++	qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++				      USB_INPUT_CURR_LIMIT, OPLUS_ICL_UNSUSPEND);
++	mutex_unlock(&battmgr->lock);
++
++	usb_overheat = USBTEMP_OK;
++	battmgr->usbtemp_limited = false;
++	battmgr->usbtemp_base_at = 0;
++	battmgr->oplus_active = false;
++	dev_warn(battmgr->dev, "usbtemp: connector cooled (%d C / %d C), Type-C port and charging back on\n",
++		 t[0], t[1]);
++	qcom_battmgr_oplus_set_icl(battmgr, OPLUS_ICL_SDP_UA);
++	qcom_battmgr_oplus_kick(battmgr, 2000);
++	power_supply_changed(battmgr->usb_psy);
++}
++
++static void qcom_battmgr_usbtemp_worker(struct work_struct *work)
++{
++	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
++						    struct qcom_battmgr, usbtemp_work);
++	int state = READ_ONCE(battmgr->usbtemp_state);
++	int batt = DIV_ROUND_CLOSEST((int)battmgr->status.temperature, 10);
++	unsigned int delay = USBTEMP_POLL_MS;
++	int t[2], i, gap = INT_MIN;
++	bool hot = false;
++
++	if (!battmgr->service_up)
++		return;
++
++	if (!state && !battmgr->usb.online) {
++		battmgr->usbtemp_base_at = 0;
++		if (battmgr->usbtemp_limited) {
++			battmgr->usbtemp_limited = false;
++			battmgr->usbtemp_limit_cnt = battmgr->usbtemp_clear_cnt = 0;
++		}
++		return;		/* the oplus worker starts the monitor again on the next plug */
++	}
++	if (!battmgr->usbtemp_armed && !battmgr->usbtemp_hw)
++		battmgr->usbtemp_armed = true;	/* no hardware trip: stock rate */
++
++	if (!qcom_battmgr_usbtemp_read(battmgr, t))
++		goto again;
++
++	if (state) {
++		if (state == USBTEMP_LATCHED && xchg(&usb_overheat_clear, false)) {
++			state = USBTEMP_TRIPPED;
++			WRITE_ONCE(battmgr->usbtemp_state, state);
++			usb_overheat = state;
++		}
++		if (state == USBTEMP_TRIPPED &&
++		    (t[0] == INT_MIN || t[0] < USBTEMP_RECOVER_C) &&
++		    (t[1] == INT_MIN || t[1] < USBTEMP_RECOVER_C)) {
++			qcom_battmgr_usbtemp_recover(battmgr, t);
++			goto again;
++		}
++		delay = USBTEMP_POLL_TRIPPED_MS;
++		goto again;
++	}
++	WRITE_ONCE(usb_overheat_clear, false);
++
++	/* a new rise window every 1.5 s, and whenever no connector is far above the battery */
++	for (i = 0; i < 2; i++)
++		if (t[i] != INT_MIN)
++			gap = max(gap, t[i] - batt);
++	if (gap <= USBTEMP_RISE_GAP_C || !battmgr->usbtemp_base_at ||
++	    time_after(jiffies, battmgr->usbtemp_base_at + msecs_to_jiffies(USBTEMP_RISE_WINDOW_MS))) {
++		battmgr->usbtemp_base[0] = t[0];
++		battmgr->usbtemp_base[1] = t[1];
++		battmgr->usbtemp_base_at = jiffies ?: 1;
++	}
++
++	for (i = 0; i < 2; i++)
++		hot |= qcom_battmgr_usbtemp_hot(t[i], battmgr->usbtemp_base[i], batt);
++
++	if (hot && READ_ONCE(usbtemp_protect)) {
++		int n, confirmed = 0, r[2];
++
++		/* three more reads 5 ms apart, as stock */
++		for (n = 0; n < 3; n++) {
++			msleep(5);
++			if (!qcom_battmgr_usbtemp_read(battmgr, r))
++				break;
++			if (qcom_battmgr_usbtemp_hot(r[0], battmgr->usbtemp_base[0], batt) ||
++			    qcom_battmgr_usbtemp_hot(r[1], battmgr->usbtemp_base[1], batt))
++				confirmed++;
++		}
++		if (confirmed == 3) {
++			qcom_battmgr_usbtemp_trip(battmgr, r, batt);
++			delay = USBTEMP_POLL_TRIPPED_MS;
++			goto again;
++		}
++	}
++
++	/* stock's cool-down step: three reads at 17 C above the battery, three at 11 C or less to end it */
++	if (gap >= USBTEMP_LIMIT_GAP_C) {
++		battmgr->usbtemp_clear_cnt = 0;
++		if (++battmgr->usbtemp_limit_cnt >= 3 && !battmgr->usbtemp_limited) {
++			battmgr->usbtemp_limited = true;
++			dev_warn(battmgr->dev, "usbtemp: connector %d C above the battery, input limited to %u uA\n",
++				 gap, USBTEMP_LIMIT_UA);
++			qcom_battmgr_oplus_kick(battmgr, 0);
++		}
++	} else if (gap <= USBTEMP_LIMIT_CLEAR_GAP_C) {
++		battmgr->usbtemp_limit_cnt = 0;
++		if (++battmgr->usbtemp_clear_cnt >= 3 && battmgr->usbtemp_limited) {
++			battmgr->usbtemp_limited = false;
++			dev_info(battmgr->dev, "usbtemp: connector back to %d C above the battery, input limit lifted\n", gap);
++			qcom_battmgr_oplus_kick(battmgr, 0);
++		}
++	}
++
++	if ((t[0] != INT_MIN && t[0] >= USBTEMP_WARM_C) || (t[1] != INT_MIN && t[1] >= USBTEMP_WARM_C))
++		delay = USBTEMP_POLL_WARM_MS;
++	else if (READ_ONCE(usbtemp_idle_watch) &&
++		 !READ_ONCE(battmgr->usbtemp_armed) && !battmgr->usbtemp_limited &&
++		 !battmgr->usbtemp_limit_cnt && gap < USBTEMP_WATCH_GAP_C)
++		delay = USBTEMP_IDLE_MS;	/* far from every limit: the ADC_TM trip watches */
++again:
++	/*
++	 * Freezable: the poll reads the PMIC ADC every 500 ms while a charger is
++	 * in, and a conversion started as the system went into suspend ended
++	 * with its end-of-conversion interrupt during PSCI suspend, which woke
++	 * the SoC through the SPMI arbiter about 2 s after every few suspends
++	 * (no wake IRQ recorded). Frozen with the tasks, it stops before the
++	 * devices suspend and polls again right after resume.
++	 */
++	mod_delayed_work(system_freezable_wq, &battmgr->usbtemp_work, msecs_to_jiffies(delay));
++}
++
++/*
++ * The "usb-connector" cooling device. It does not cool by itself: an ADC_TM
++ * trip on a connector thermistor sets state 1, which starts the stock-rate
++ * checks above at once; they apply stock's limits. State 0 lets them fall back
++ * to one look every 30 s once nothing is near a limit.
++ */
++static int qcom_battmgr_usbtemp_get_max_state(struct thermal_cooling_device *cdev,
++					      unsigned long *state)
++{
++	*state = 1;
++	return 0;
++}
++
++static int qcom_battmgr_usbtemp_get_cur_state(struct thermal_cooling_device *cdev,
++					      unsigned long *state)
++{
++	struct qcom_battmgr *battmgr = cdev->devdata;
++
++	*state = READ_ONCE(battmgr->usbtemp_armed);
++	return 0;
++}
++
++static int qcom_battmgr_usbtemp_set_cur_state(struct thermal_cooling_device *cdev,
++					      unsigned long state)
++{
++	struct qcom_battmgr *battmgr = cdev->devdata;
++	bool arm = state > 0;
++
++	if (READ_ONCE(battmgr->usbtemp_armed) == arm)
++		return 0;
++
++	WRITE_ONCE(battmgr->usbtemp_armed, arm);
++	if (arm)
++		mod_delayed_work(system_freezable_wq, &battmgr->usbtemp_work, 0);
++
++	return 0;
++}
++
++/* usbtemp_idle_watch changed: run the checks now, so a switch to the stock rate is immediate */
++static void qcom_battmgr_usbtemp_kick_all(void)
++{
++	struct qcom_battmgr *battmgr = READ_ONCE(oplus_battmgr);
++
++	if (battmgr && battmgr->usbtemp_chan[0])
++		mod_delayed_work(system_freezable_wq, &battmgr->usbtemp_work, 0);
++}
++
++static const struct thermal_cooling_device_ops qcom_battmgr_usbtemp_cdev_ops = {
++	.get_max_state = qcom_battmgr_usbtemp_get_max_state,
++	.get_cur_state = qcom_battmgr_usbtemp_get_cur_state,
++	.set_cur_state = qcom_battmgr_usbtemp_set_cur_state,
++};
++
+ static void qcom_battmgr_oplus_forget(void *data)
+ {
+ 	if (READ_ONCE(oplus_battmgr) == data)
+@@ -2495,6 +2906,53 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 		return ret;
+ 
+ 	if (battmgr->oplus) {
++		static const char * const names[] = { "usb_temp_adc", "usb_supplementary_temp_adc" };
++		struct thermal_cooling_device *cdev;
++		int i;
++
++		/* io-channels and oplus,usb-dischg-gpios on the pmic-glink node, shared with this device */
++		for (i = 0; i < 2; i++) {
++			battmgr->usbtemp_chan[i] = devm_iio_channel_get(dev, names[i]);
++			if (IS_ERR_OR_NULL(battmgr->usbtemp_chan[i])) {
++				if (PTR_ERR(battmgr->usbtemp_chan[i]) == -EPROBE_DEFER)
++					return -EPROBE_DEFER;
++				battmgr->usbtemp_chan[i] = NULL;
++			}
++		}
++		if (!battmgr->usbtemp_chan[0] && battmgr->usbtemp_chan[1])
++			swap(battmgr->usbtemp_chan[0], battmgr->usbtemp_chan[1]);
++		if (!battmgr->usbtemp_chan[0])
++			dev_warn(dev, "usbtemp: no USB connector thermistor, overheat protection off\n");
++
++		battmgr->usb_dischg = devm_gpiod_get_optional(dev, "oplus,usb-dischg", GPIOD_OUT_LOW);
++		if (IS_ERR(battmgr->usb_dischg)) {
++			if (PTR_ERR(battmgr->usb_dischg) == -EPROBE_DEFER)
++				return -EPROBE_DEFER;
++			dev_warn(dev, "usbtemp: no VBUS discharge switch: %ld\n", PTR_ERR(battmgr->usb_dischg));
++			battmgr->usb_dischg = NULL;
++		}
++
++		ret = devm_delayed_work_autocancel(dev, &battmgr->usbtemp_work,
++						   qcom_battmgr_usbtemp_worker);
++		if (ret)
++			return ret;
++
++		/*
++		 * ADC_TM trips on the connector thermistors start the fast checks
++		 * (see USB connector overheat protection). No cooling cells, no
++		 * trips: keep the stock rate.
++		 */
++		if (battmgr->usbtemp_chan[0] &&
++		    of_property_present(dev->of_node, "#cooling-cells")) {
++			cdev = devm_thermal_of_cooling_device_register(dev, 0,
++								       "usb-connector", battmgr,
++								       &qcom_battmgr_usbtemp_cdev_ops);
++			if (IS_ERR(cdev))
++				dev_warn(dev, "usbtemp: no cooling device (%ld), checks at the stock rate\n",
++					 PTR_ERR(cdev));
++			else
++				battmgr->usbtemp_hw = true;
++		}
+ 
+ 
+ 		ret = devm_add_action_or_reset(dev, qcom_battmgr_oplus_forget, battmgr);
+-- 
+2.50.1 (Apple Git-155)
+

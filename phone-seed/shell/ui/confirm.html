@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en" class="locker confirm-page">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>Confirm</title>
+  <!-- "Confirm it's you" (docs/SECURITY.md C1 to C9). phone-locker.py shows this page, in confirm mode, on the Wayland
+       session lock surface: nothing else is drawn or gets input while it is up, so no app can cover it, read it or
+       tap it. Same rules as lock.html: only this phone's server, no other navigation, no new windows. The page itself
+       cannot confirm anything: the server answers only after phone-pin agrees (a fingerprint ticket or a passcode). -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <link rel="stylesheet" href="/theme/fonts.css">
+  <link rel="stylesheet" id="theme-link" href="/theme/theme.css">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="passcode.css">
+  <link rel="stylesheet" href="confirm.css">
+</head>
+<body>
+  <main id="cf" aria-live="polite">
+    <div id="cf-top">
+      <div id="cf-who"></div>
+      <h1 id="cf-title">Confirm it's you</h1>
+      <div id="cf-mark" class="pc-mark" hidden></div>
+      <p id="cf-reason"></p>
+      <ul id="cf-detail" hidden></ul>
+    </div>
+    <div id="cf-mid">
+      <p id="cf-msg"></p>
+    </div>
+    <div id="cf-actions">
+      <button id="cf-allow" type="button" hidden>Allow</button>
+      <button id="cf-pass" type="button" hidden>Use passcode</button>
+      <button id="cf-cancel" type="button">Cancel</button>
+    </div>
+  </main>
+  <div id="cf-pin" hidden></div>
+  <script type="module" src="confirm.js"></script>
+</body>
+</html>

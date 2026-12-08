@@ -1,0 +1,48 @@
+#!/bin/sh
+# sudo shim for coding agents. Placed first on their PATH. Maps the plain
+# sudo flags it can and sends everything through phone-sudo, which applies the
+# policy. Login shells and other users are refused with a clear message.
+
+refuse() {
+    echo "phone-sudo: refused: $1. Ask the owner if this is really needed." >&2
+    exit 77
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -E|-H|-n|-S|-b|-k|-P|--preserve-env|--preserve-env=*|--set-home|--non-interactive|--background|--stdin)
+            shift ;;
+        -u|--user)
+            [ "${2:-}" = "root" ] || refuse "running as another user is not supported"
+            shift 2 ;;
+        -uroot|--user=root)
+            shift ;;
+        -i|-s|--login|--shell)
+            refuse "sudo $1 would open a root shell; run the command directly, for example: sudo pacman -S foo" ;;
+        --)
+            shift
+            break ;;
+        -*)
+            refuse "sudo option $1 is not supported" ;;
+        *)
+            break ;;
+    esac
+done
+
+[ $# -gt 0 ] || refuse "no command given"
+
+case "${1##*/}" in
+    su|login|sudo|doas)
+        refuse "${1##*/} is not available; run the command directly" ;;
+    sh|bash|dash|ash|zsh|ksh|mksh|fish|rbash)
+        has_c=no
+        for a in "$@"; do
+            case "$a" in
+                -c|-[!-]*c*) has_c=yes ;;
+            esac
+        done
+        [ "$has_c" = yes ] || refuse "an interactive root shell is not allowed; use '$1 -c \"command\"'" ;;
+esac
+
+# Absolute path: this directory is first on PATH, so plain "sudo" would loop.
+exec /usr/bin/sudo -n /usr/local/bin/phone-sudo "$@"

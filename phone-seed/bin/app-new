@@ -1,0 +1,37 @@
+#!/usr/bin/env node
+// app-new: start a web app (and optionally its home widget) from the design system, so the first try already opens,
+// follows the theme and passes bin/app-check (board #117, docs/APPS.md "Start with app-new").
+//   app-new ID [--name "Tip split"] [--color "#34c759"] [--description "One sentence."] [--widget [SIZES]]
+// Writes ~/.local/share/phone/apps/ID/: manifest.json, index.html (kit header, empty state, list), style.css, app.js (localStorage
+// under "ID."), icon.png and icon-mono.png (the initial on the app colour; replace them with a real icon when you can),
+// and with --widget a widget.html plus the manifest's widgets entry (tap opens this app) that follow the home widget
+// standard (docs/WIDGETS.md): SIZES is a comma list of small (2x2 cells), medium (4x2), large (4x4); --widget alone
+// declares small,medium. Then: edit, run app-check.
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const STOCK_APPS = path.join(HERE, "../apps");
+const USER_APPS = process.env.PHONE_USER_APPS_DIR || path.join(os.homedir(), ".local/share/phone/apps");
+const { scaffold } = await import(path.join(HERE, "../shell/appmake.mjs"));
+const a = process.argv.slice(2), o = {}; let id = null;
+for (let i = 0; i < a.length; i++) {
+  const k = a[i];
+  if (k === "--name") o.name = a[++i];
+  else if (k === "--color") o.color = a[++i];
+  else if (k === "--description") o.description = a[++i];
+  else if (k === "--widget") o.widget = /^(small|medium|large|wide)(,(small|medium|large|wide))*$/.test(a[i + 1] || "") ? a[++i] : true;
+  else if (k === "--asked") o.asked = a[++i];
+  else if (k === "--stock") o.apps = STOCK_APPS;
+  else if (k === "--apps") o.apps = a[++i];
+  else if (k === "-h" || k === "--help") { id = null; break; }
+  else if (!k.startsWith("-") && !id) id = k;
+  else { console.error(`app-new: unknown option ${k}`); process.exit(2); }
+}
+if (!id) { console.error('usage: app-new ID [--name NAME] [--color "#rrggbb"] [--description TEXT] [--widget [small,medium,large]] [--asked TEXT] [--stock]'); process.exit(2); }
+try {
+  const target = o.apps || USER_APPS;
+  const r = scaffold(target, id, { ...o, stockDir: STOCK_APPS });
+  console.log(`made ${r.dir}: ${r.files.join(", ")}`);
+  console.log(`next: edit index.html, app.js and style.css; then ${path.join(HERE, "app-check")} ${r.dir}`);
+} catch (e) { console.error("app-new: " + e.message); process.exit(1); }

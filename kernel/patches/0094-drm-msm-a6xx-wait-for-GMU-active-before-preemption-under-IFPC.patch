@@ -1,0 +1,106 @@
+From: gpu2 lane <draft>
+Subject: [PATCH] drm/msm/a6xx: wait for the GMU to leave IFPC before triggering a preemption
+
+drm/msm/a6xx: wait for the GMU to leave IFPC before triggering a preemption
+
+With IFPC enabled, the first fenced write of a6xx_preempt_trigger() is what
+wakes GX up when the GPU sat collapsed between frames. The AHB fence lets the
+write through as soon as GX has power, while the GMU firmware is still in its
+wake-up sequence. The downstream driver (gen7_preemption_trigger()) waits for
+GMU_RPMH_POWER_STATE to read ACTIVE after that first write and before it
+programs and triggers the rest of the switch, "to make sure CP doesn't
+interrupt GMU during wake-up from IFPC" (a sleeping poll of up to 100 ms,
+skipped when called in atomic context).
+
+Do the same after the SMMU_INFO write. The trigger also runs from the
+interrupt handler here, so poll atomically, bounded to 2 ms; on a timeout
+carry on as the code does today and count it. Three read-only parameters
+(msm.a7xx_preempt_ifpc_waits, _wait_max_us, _wait_timeouts) show whether the
+wait ever found the GMU still waking. Without IFPC (idle level ACTIVE, the
+A730 default with msm.a730_ifpc=0) nothing changes: the block is skipped.
+
+Found on the OnePlus 10T (A730v3, SM8475) with msm.a730_ifpc=1: the CP walks
+a preemption record as an indirect buffer (IB2 base and size built from the
+record's cntl, rptr and wptr words) with a ring 0 -> 2 switch in flight, then
+"preempt watchdog" and hangcheck recovery. Reproduced on kernel #130 within
+the first minute of UI animations (3 opcode errors, 7 faults, 6 recoveries).
+The context switch registers are not on the IFPC or power-up restore lists,
+so the CP is not restoring stale addresses; the wake-up race above is the
+remaining known difference to downstream on this path. Not yet a
+demonstrated fix.
+---
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_preempt.c b/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
+index 9ea8ff9..3e93370 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
+@@ -34,6 +34,59 @@ static bool preempt_rescue = true;
+ module_param_named(a7xx_preempt_rescue, preempt_rescue, bool, 0644);
+ MODULE_PARM_DESC(a7xx_preempt_rescue, "On a watchdog timeout, finish the preemption by hand when the CP already cleared STOP (lost interrupt)");
+ 
++/*
++ * IFPC wake waits of the preemption trigger, read only: how often the GMU was
++ * not ACTIVE yet after the first fenced write, the longest wait in us, and
++ * how many waits ran out.
++ */
++static unsigned int preempt_ifpc_waits;
++module_param_named(a7xx_preempt_ifpc_waits, preempt_ifpc_waits, uint, 0444);
++MODULE_PARM_DESC(a7xx_preempt_ifpc_waits, "Preemption triggers that waited for the GMU to leave IFPC");
++
++static unsigned int preempt_ifpc_wait_max_us;
++module_param_named(a7xx_preempt_ifpc_wait_max_us, preempt_ifpc_wait_max_us, uint, 0444);
++MODULE_PARM_DESC(a7xx_preempt_ifpc_wait_max_us, "Longest of those waits in microseconds");
++
++static unsigned int preempt_ifpc_wait_timeouts;
++module_param_named(a7xx_preempt_ifpc_wait_timeouts, preempt_ifpc_wait_timeouts, uint, 0444);
++MODULE_PARM_DESC(a7xx_preempt_ifpc_wait_timeouts, "Waits that gave up after 2 ms");
++
++/*
++ * With IFPC the first fenced write of a trigger may be what wakes GX up. The
++ * fence lets writes through once GX has power, while the GMU firmware is still
++ * in its wake-up sequence. The downstream driver waits for the GMU to report
++ * ACTIVE at that point "to make sure CP doesn't interrupt GMU during wake-up
++ * from IFPC" before it programs and starts the switch. Do the same. This runs
++ * in atomic context too (the trigger also comes from the interrupt), so poll,
++ * bounded to 2 ms; on a timeout carry on as before and count it. Triggers are
++ * serialized by the preempt state machine, so plain counters are enough.
++ */
++static void preempt_wait_gmu_active(struct a6xx_gpu *a6xx_gpu)
++{
++	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
++	ktime_t start;
++	u32 state;
++	s64 us;
++
++	state = gmu_read(gmu, REG_A6XX_GPU_GMU_CX_GMU_RPMH_POWER_STATE);
++	if ((state & 0xf) == GMU_IDLE_STATE_ACTIVE)
++		return;
++
++	start = ktime_get();
++	WRITE_ONCE(preempt_ifpc_waits, preempt_ifpc_waits + 1);
++
++	if (gmu_poll_timeout_atomic(gmu, REG_A6XX_GPU_GMU_CX_GMU_RPMH_POWER_STATE,
++			state, (state & 0xf) == GMU_IDLE_STATE_ACTIVE, 2, 2000)) {
++		WRITE_ONCE(preempt_ifpc_wait_timeouts, preempt_ifpc_wait_timeouts + 1);
++		dev_err_ratelimited(gmu->dev,
++			"preempt: GMU not ACTIVE 2 ms after the IFPC wake (state 0x%x)\n", state);
++	}
++
++	us = ktime_us_delta(ktime_get(), start);
++	if (us > preempt_ifpc_wait_max_us)
++		WRITE_ONCE(preempt_ifpc_wait_max_us, (unsigned int)us);
++}
++
+ static void a6xx_preempt_dump(struct a6xx_gpu *a6xx_gpu, u32 cntl)
+ {
+ 	struct msm_gpu *gpu = &a6xx_gpu->base.base;
+@@ -315,6 +368,10 @@ void a6xx_preempt_trigger(struct msm_gpu *gpu)
+ 		REG_A6XX_CP_CONTEXT_SWITCH_SMMU_INFO, a6xx_gpu->preempt_smmu_iova[ring->id],
+ 		BIT(1), true);
+ 
++	if (a6xx_gpu->gmu.idle_level == GMU_IDLE_STATE_IFPC &&
++	    !adreno_has_gmu_wrapper(adreno_gpu))
++		preempt_wait_gmu_active(a6xx_gpu);
++
+ 	a6xx_fenced_write(a6xx_gpu,
+ 		REG_A6XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR,
+ 		a6xx_gpu->preempt_iova[ring->id], BIT(1), true);

@@ -1,0 +1,18 @@
+pkgname=phone-camera-cct
+pkgver=2026.11.19
+pkgrel=1
+pkgdesc="Read rear TCS3408 hardware CCT/RGB sensor on Qualcomm SLPI for camera AWB"
+arch=(aarch64)
+license=(MIT)
+depends=(libssc glib2)
+makedepends=(gcc)
+
+build() {
+  gcc -O2 -Wall -Wextra "$startdir/phone-cct.c" -o "$srcdir/phone-cct" \
+    -I/usr/include/libssc -I/usr/include/glib-2.0 -I/usr/lib/glib-2.0/include \
+    -lssc -lglib-2.0 -lgobject-2.0 -lgio-2.0 -lm
+}
+
+package() {
+  install -Dm755 "$srcdir/phone-cct" "$pkgdir/usr/local/bin/phone-cct"
+}

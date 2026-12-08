@@ -1,0 +1,75 @@
+From: 10t port <port@localhost>
+Date: Sun, 18 Oct 2026 19:55:00 -0700
+Subject: [PATCH] gstreamer: do not spin when one stream's pool is empty
+
+queueRequest() took a buffer from each pad's pool in turn and gave up when
+one pool was empty. The buffers it had already taken went back to their
+pools, and a buffer going back into an empty pool emits buffer-notify,
+which resumes the task, which tried again at once. With the simple
+pipeline's raw stream next to the processed one (zero shutter lag in the
+phone's Camera app, the raw buffers held by a queue and an appsink), the
+task spun like this whenever the raw pool was empty: 29% of a core in
+the task thread at 30 fps, in g_cond_signal from gst_task_resume and in
+Request destruction.
+
+Check that every pool has a buffer before taking any. Only the task takes
+buffers from these pools, so the check holds until the buffers are taken,
+and a pool that refills after the check emits buffer-notify as before.
+---
+ src/gstreamer/gstlibcamerapool.cpp |  7 +++++++
+ src/gstreamer/gstlibcamerapool.h   |  2 ++
+ src/gstreamer/gstlibcamerasrc.cpp  | 15 +++++++++++++++
+ 3 files changed, 24 insertions(+)
+
+diff --git a/src/gstreamer/gstlibcamerapool.cpp b/src/gstreamer/gstlibcamerapool.cpp
+--- a/src/gstreamer/gstlibcamerapool.cpp
++++ b/src/gstreamer/gstlibcamerapool.cpp
+@@ -170,6 +170,13 @@
+ 	return self->stream;
+ }
+ 
++bool
++gst_libcamera_pool_is_empty(GstLibcameraPool *self)
++{
++	GLibLocker lock(GST_OBJECT(self));
++	return self->queue->empty();
++}
++
+ FrameBuffer *
+ gst_libcamera_buffer_get_frame_buffer(GstBuffer *buffer)
+ {
+diff --git a/src/gstreamer/gstlibcamerapool.h b/src/gstreamer/gstlibcamerapool.h
+--- a/src/gstreamer/gstlibcamerapool.h
++++ b/src/gstreamer/gstlibcamerapool.h
+@@ -26,4 +26,6 @@
+ 
+ libcamera::Stream *gst_libcamera_pool_get_stream(GstLibcameraPool *self);
+ 
++bool gst_libcamera_pool_is_empty(GstLibcameraPool *self);
++
+ libcamera::FrameBuffer *gst_libcamera_buffer_get_frame_buffer(GstBuffer *buffer);
+diff --git a/src/gstreamer/gstlibcamerasrc.cpp b/src/gstreamer/gstlibcamerasrc.cpp
+--- a/src/gstreamer/gstlibcamerasrc.cpp
++++ b/src/gstreamer/gstlibcamerasrc.cpp
+@@ -182,6 +182,21 @@
+ /* Must be called with stream_lock held. */
+ int GstLibcameraSrcState::queueRequest()
+ {
++	/*
++	 * Every pad needs a buffer for the request. Check before taking any:
++	 * a buffer taken from one pool and returned because another pool is
++	 * empty refills its pool from empty, which emits buffer-notify and
++	 * resumes the task, which tries again. With two streams, one of them
++	 * held downstream (a raw stream into an appsink), the task spins like
++	 * that until a buffer of the empty pool comes back. Only this task
++	 * takes buffers from the pools, so a pool that is not empty here still
++	 * has a buffer below; a pool that fills up after this check notifies.
++	 */
++	for (GstPad *srcpad : srcpads_) {
++		if (gst_libcamera_pool_is_empty(gst_libcamera_pad_get_pool(srcpad)))
++			return -ENOBUFS;
++	}
++
+ 	std::unique_ptr<Request> request = cam_->createRequest();
+ 	if (!request)
+ 		return -ENOMEM;

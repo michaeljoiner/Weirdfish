@@ -1,0 +1,14 @@
+# Naming only (same as 99-default.link). The WCN6855 has no MAC in OTP here and ath11k makes up a new
+# one every boot; 80-ovaltine-wlan-mac.rules gives the interface the factory WLAN address when it
+# appears (2026-10-18, wifi lane; it was a fixed made-up address here before). Not NetworkManager's
+# cloned-mac-address: NM set that on every activation, which bounced the link after each resume,
+# threw away the scan results and cost a second full scan (about 5 s of the reconnect). NM preserves
+# the address (/etc/NetworkManager/conf.d/30-wifi-mac.conf).
+[Match]
+Driver=ath11k_pci
+Type=wlan
+
+[Link]
+NamePolicy=keep kernel database onboard slot path
+AlternativeNamesPolicy=database onboard slot path
+MACAddressPolicy=none

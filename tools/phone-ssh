@@ -1,0 +1,36 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# phone-ssh [cmd...]: SSH to the 10T's Arch. Over the USB link (IPv6
+# link-local, no address needed on the Mac) when the cable is in, else over
+# Wi-Fi as ovaltine.local (mDNS). PHONE_HOST=<address> forces a host (e.g. the
+# phone's Wi-Fi address when mDNS does not resolve, or so an unplug cannot cut a
+# long stream such as the flight recorder).
+#
+# Choosing USB: the interface must be up and an ssh login over it must work. Until 2026-11-15 (#195) that was an
+# `nc -z` to port 22 on every call, which the phone's sshd (OpenSSH 10.6) counts as a connection that never tried to
+# authenticate: PerSourcePenalties then dropped the Mac for 15 s and more after a burst of calls (exit 255,
+# "kex_exchange_identification: Connection closed"). Now the probe is a real login (`true`, 3 s timeout), which sshd
+# does not penalise, and its answer is kept for 60 s in $TMPDIR/phone-ssh-route.<if>, so a burst probes once.
+PORT=$(cd "$(dirname "$0")/.." && pwd)
+OPTS=(-i "$PORT/keys/ovaltine_ed25519" -o StrictHostKeyChecking=no
+  -o UserKnownHostsFile="$PORT/keys/known_hosts" -o LogLevel=ERROR
+  -o ServerAliveInterval=10 -o ServerAliveCountMax=3)
+if [ -n "${PHONE_HOST:-}" ]; then
+  HOST=$PHONE_HOST
+else
+  HOST=ovaltine.local
+  IF=$(networksetup -listallhardwareports 2>/dev/null | awk '/Hardware Port: OnePlus 10T mainline/{getline; print $2}')
+  if [ -n "$IF" ] && ifconfig "$IF" 2>/dev/null | grep -q "status: active"; then
+    CACHE="${TMPDIR:-/tmp}/phone-ssh-route.$IF"
+    if [ -n "$(find "$CACHE" -mtime -60s 2>/dev/null)" ]; then
+      HOST=$(cat "$CACHE" 2>/dev/null)
+    else
+      if ssh "${OPTS[@]}" -o ConnectTimeout=3 -o BatchMode=yes "root@fe80::1%$IF" true </dev/null 2>/dev/null; then
+        HOST="fe80::1%$IF"
+      fi
+      echo "$HOST" > "$CACHE.$$" 2>/dev/null && mv -f "$CACHE.$$" "$CACHE" 2>/dev/null
+    fi
+    [ -n "$HOST" ] || HOST=ovaltine.local
+  fi
+fi
+exec ssh "${OPTS[@]}" -o ConnectTimeout=8 "root@$HOST" "$@"

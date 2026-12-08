@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script src="sr-boot.js"></script>   <!-- Screen reader (#200): first, so its touch hold comes before every page gesture; inert while off -->
+  <title>Overlay</title>
+  <!-- Shown by shell/phone-shell.py (OverlayHost) in a transparent layer-shell surface above every
+       app: heads-up banners, the pull-down (quick settings and notifications, expanding to the
+       control center), volume/brightness HUD,
+       charging toast. Open it in a
+       browser with #nc or #cc to test the trays. -->
+  <link rel="stylesheet" href="/theme/fonts.css">
+  <link rel="stylesheet" id="theme-link" href="/theme/theme.css">
+  <link rel="stylesheet" href="overlay.css">
+  <link rel="stylesheet" href="mediacard.css">
+  <link rel="stylesheet" href="glass.css">
+  <!-- Mods (docs/MODS.md): the owner's enabled customizations for this page, one sheet, kept last by mods.js -->
+  <link rel="stylesheet" id="mods-link" href="/mods/overlay.css">
+  <script src="mods.js" data-page="overlay"></script>
+</head>
+<body>
+  <div id="scrim"></div>
+
+  <!-- The pull-down (Android 17 style): quick settings row and brightness above the notifications.
+       Pulling further (or a second pull on the open shade) brings the full control center (#cc) over it. -->
+  <section id="nc" class="tray" data-part="notification-shade" aria-hidden="true">
+    <div id="qs">
+      <div id="qs-top">
+        <div class="qs-clock"><b id="qs-time" data-part="shade-clock"></b><span id="nc-date"></span></div>
+        <button id="qs-batt" class="chip"></button>
+        <button id="qs-set" class="round" aria-label="Settings"></button>
+      </div>
+      <div id="qs-row"></div>
+      <div id="qs-sl"></div>
+      <i id="qs-grab" class="grab" aria-hidden="true"></i>
+    </div>
+    <header id="nc-head">
+      <div class="nc-title"><h1>Notifications</h1></div>
+      <div class="nc-tools">
+        <button id="nc-dnd" class="chip" aria-pressed="false"></button>
+        <button id="nc-clear" class="chip" hidden>Clear all</button>
+        <button id="nc-hdone" class="chip" hidden>Done</button>
+      </div>
+    </header>
+    <div id="nc-media" class="mc-box" hidden></div>
+    <div id="nc-list"></div>
+    <footer id="nc-foot"><div class="nc-links"><button id="nc-history" class="link">History</button><button id="nc-manage" class="link">Manage</button></div><i class="grab"></i></footer>
+    <!-- Dims the shade under the expanded control center (moves with the shade); a tap closes the whole pull-down -->
+    <div id="xscrim"></div>
+  </section>
+
+  <!-- Control center, the expanded pull-down (tiles are built by overlay.js) -->
+  <section id="cc" class="tray" data-part="control-center" aria-hidden="true">
+    <header id="cc-head">
+      <div class="cc-clock"><b id="cc-time" data-part="cc-clock"></b><span id="cc-date"></span></div>
+      <div class="cc-tools">
+        <button id="cc-batt" class="chip"></button>
+        <button id="cc-edit" class="round" aria-label="Edit tiles"></button>
+        <button id="cc-set" class="round" aria-label="Settings"></button>
+        <button id="cc-reset" class="chip" hidden>Reset</button>
+        <button id="cc-done" class="chip on" hidden>Done</button>
+      </div>
+    </header>
+    <div id="cc-body">
+      <div id="cc-media" class="mc-box" hidden></div>
+      <div id="cc-grid" data-part="cc-grid"></div>
+      <div id="cc-sliders"></div>
+      <div id="cc-add" hidden><p class="cc-hint">Drag a tile to move it, tap it to change its size, tap the minus to hide it.</p><div class="cc-add-h">Add tiles</div><div id="cc-pool"></div></div>
+    </div>
+    <footer id="cc-foot"><i class="grab"></i></footer>
+  </section>
+
+  <!-- Heads-up banner -->
+  <div id="banners" data-part="banners"></div>
+
+  <!-- Charging toast (the volume / brightness pill is built by hudpill.js, shared with the lock page) -->
+  <div id="toast" aria-hidden="true"><div id="toast-pill"><span id="toast-ic"></span><span id="toast-bar"><i id="toast-fill"></i></span><b id="toast-pct"></b></div></div>
+
+  <script type="module" src="overlay.js"></script>
+  <script type="module" src="screenrec-cc.js"></script>
+  <script type="module" src="share-cc.js"></script>
+  <script type="module" src="capture.js"></script>
+  <script type="module" src="assistant.js"></script>
+  <script type="module" src="textsel.js"></script>
+  <script type="module" src="location-ask.js"></script>
+  <script type="module" src="app-access-ask.js"></script>
+  <script type="module" src="web-notify-ask.js"></script>
+  <script type="module" src="emergency.js"></script>
+  <script type="module" src="powermenu.js"></script>
+  <script type="module" src="speakscreen.js"></script>
+  <script type="module" src="copied.js"></script>
+</body>
+</html>

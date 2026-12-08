@@ -1,0 +1,45 @@
+/* name: Osaka Jade, mode: dark, accent: #509475 */
+:root {
+  --bg: #111C18;
+  --bg-outer: #090F0D;
+  --surface: #1D2724;
+  --surface-2: #2B3531;
+  --surface-3: #202B27;
+  --card: #18231F;
+  --border: #29332F;
+  --border-2: #323C38;
+  --track: #29332F;
+  --dot-off: #454E4B;
+  --text: #C5C89D;
+  --text-dim: #9A9F88;
+  --text-dim-2: #9A9F7D;
+  --text-dim-3: #9CA18D;
+  --text-dim-4: #9CA18D;
+  --text-dim-5: #9A9E89;
+  --text-label: #AAAE89;
+  --accent: #509475;
+  --accent-text: #111C18;
+  --danger: #DB9F9C;
+  --ok: #63B07A;
+  --tile-from: #323C38;
+  --tile-to: #1D2724;
+  --tile-border: rgba(255, 255, 255, 0.07);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --wallpaper: radial-gradient(120% 55% at 50% 110%, #244034 0%, transparent 60%), linear-gradient(var(--bg), var(--bg));
+}

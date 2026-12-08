@@ -1,0 +1,342 @@
+From 50d97d3aeea5b2725163f0f8a23f95ffc2ff05c5 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 8 Nov 2026 16:26:02 -0800
+Subject: [PATCH] media: i2c: imx766: add the 2x in-sensor crop (stock mode 13)
+
+Add stock mode 13 of the Qtech main module list: 4096x3072 from the
+centre of the array, read 1x1 (remosaiced on chip, as the full mode),
+30 fps. It gives a lossless 2x zoom where today the pipeline crops and
+upscales the binned frame.
+
+The stock list is mode 0's with the binned 4096x3072 mode's PLLs (VT
+1484.8 Mpix/s, 1147.2 Msym/s per trio, link frequency 573.6 MHz, so no
+new link frequency is needed), rows 1536 to 4607, a digital crop of
+columns 2048 to 6143 and frame length 4284 (11552 * 4284 at 30.0 fps).
+The driver writes the full mode's list and a fixup with those
+registers; the result equals the stock mode 13 list register for
+register (checked against the decoded module file).
+
+The mode has the size of the binned 4096x3072 mode, so the format alone
+cannot select it. Add set_selection on the CROP target: a rectangle no
+larger than the centre quarter asks for the 2x crop, a larger one for
+the full field. The request is kept in the subdev state and takes
+effect with a 4096x3072 format; get_selection(CROP) reports the window
+of the mode in use (2048,1536 4096x3072 for the crop), so libcamera's
+analogue crop and ScalerCrop stay correct. Changing it while streaming
+returns -EBUSY.
+
+Stock mode 15 (the same crop at 24 fps, 600 MHz link) is left out: the
+vertical blanking control gives 24 fps in mode 13.
+
+Open: like the full mode, the remosaic needs the module's QSC table
+(EEPROM 0x1e30, 3072 bytes, sensor 0xc800) for the best result; it is
+per unit and not loaded yet.
+
+Not built or run: draft. Applies after kernel/patches 0162 and
+kernel/drafts/camera/4k60/0001.
+---
+ drivers/media/i2c/imx766.c | 203 ++++++++++++++++++++++++++++++++-----
+ 1 file changed, 176 insertions(+), 27 deletions(-)
+
+diff --git a/drivers/media/i2c/imx766.c b/drivers/media/i2c/imx766.c
+index be07d74..fe4e45b 100644
+--- a/drivers/media/i2c/imx766.c
++++ b/drivers/media/i2c/imx766.c
+@@ -46,6 +46,7 @@
+  *   slow 4096x3072 (0x030b = 4):     573.6 Msym/s, link 286.8 MHz
+  *   8192x6144 (stock mode 0, 1x1, 0x030b = 1): 19.2 / 2 * 264 / 1 =
+  *                                    2534.4 Msym/s, link 1267.2 MHz
++ *   4096x3072 2x crop (stock mode 13): the 4096x3072 PLLs, 573.6 MHz
+  *
+  * The full mode's VT PLL is 19.2 / 3 * 342 / 5 * 16 / 4 = 1751.04 Mpix/s
+  * (11552 * 6314 at 24.007 fps).
+@@ -126,6 +127,12 @@ enum {
+ 
+ #define IMX766_NUM_MODES		6
+ 
++/* The 2x in-sensor crop: the centre quarter of the array, read 1x1 */
++#define IMX766_CROP2X_LEFT		2048
++#define IMX766_CROP2X_TOP		1536
++#define IMX766_CROP2X_WIDTH		4096
++#define IMX766_CROP2X_HEIGHT		3072
++
+ #define to_imx766(_sd)			container_of(_sd, struct imx766, sd)
+ 
+ static const s64 imx766_link_freq_menu[] = {
+@@ -219,6 +226,8 @@ struct imx766 {
+ 	/* Modes whose link frequency the firmware allows, see check_hwcfg */
+ 	const struct imx766_mode *modes[IMX766_NUM_MODES];
+ 	unsigned int num_modes;
++	/* The 2x crop mode, NULL when its link frequency is not listed */
++	const struct imx766_mode *crop2x;
+ 	const struct imx766_mode *mode;
+ };
+ 
+@@ -1076,6 +1085,30 @@ static const struct cci_reg_sequence imx766_8192x6144_regs[] = {
+ 	{ CCI_REG8(0x0110), 0x00 },
+ };
+ 
++/*
++ * Stock mode 13: the 2x lossless zoom. 4096x3072 from the centre of the
++ * array, 1x1 (remosaiced on chip like the full mode), 30 fps. The stock list
++ * is mode 0's with the 4096x3072 PLLs (VT 1484.8 Mpix/s, 1147.2 Msym/s per
++ * trio, the same link frequency as the binned 4096x3072 mode), rows 1536 to
++ * 4607, a digital crop of columns 2048 to 6143 and frame length 4284
++ * (11552 * 4284 at 30.0 fps).
++ */
++static const struct cci_reg_sequence imx766_4096x3072_crop2x_fixup[] = {
++	{ CCI_REG16(0x0340), 0x10bc },	/* frame_length_lines 4284 */
++	{ CCI_REG16(0x0346), 0x0600 },	/* y_addr_start 1536 */
++	{ CCI_REG16(0x034a), 0x11ff },	/* y_addr_end 4607 */
++	{ CCI_REG16(0x0408), 0x0800 },	/* digital crop x 2048 */
++	{ CCI_REG16(0x040a), 0x0000 },	/* digital crop y 0 */
++	{ CCI_REG16(0x040c), 0x1000 },	/* digital crop width 4096 */
++	{ CCI_REG16(0x040e), 0x0c00 },	/* digital crop height 3072 */
++	{ CCI_REG16(0x034c), 0x1000 },	/* x_output_size 4096 */
++	{ CCI_REG16(0x034e), 0x0c00 },	/* y_output_size 3072 */
++	{ CCI_REG16(0x0306), 0x0122 },	/* vt_pll_multiplier 290 */
++	{ CCI_REG8(0x030b), 0x02 },	/* op_sys_clk_div */
++	{ CCI_REG16(0x030e), 0x00ef },	/* op_pll_multiplier 239 */
++	{ CCI_REG16(0x0202), 0x108c },	/* coarse integration time */
++};
++
+ #define IMX766_REG_LIST(_regs) {			\
+ 	.regs = _regs,					\
+ 	.num_regs = ARRAY_SIZE(_regs),			\
+@@ -1165,6 +1198,24 @@ static const struct imx766_mode imx766_supported_modes[] = {
+ 
+ static_assert(ARRAY_SIZE(imx766_supported_modes) == IMX766_NUM_MODES);
+ 
++/*
++ * Not in the list above: it has the size of the binned 4096x3072 mode, so it
++ * is chosen by the crop selection, not by the format (see imx766_pick_mode).
++ */
++static const struct imx766_mode imx766_crop2x_mode = {
++	.width = 4096,
++	.height = 3072,
++	.hts = 11552,
++	.vts = 4284,
++	.vts_min = 4284,
++	.pixel_rate = IMX766_PIXEL_RATE_2X2,
++	.link_freq_index = IMX766_LINK_FREQ_574M_INDEX,
++	.crop = { IMX766_CROP2X_LEFT, IMX766_CROP2X_TOP,
++		  IMX766_CROP2X_WIDTH, IMX766_CROP2X_HEIGHT },
++	.reg_list = IMX766_REG_LIST(imx766_8192x6144_regs),
++	.fixup = IMX766_REG_LIST(imx766_4096x3072_crop2x_fixup),
++};
++
+ static int imx766_set_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct imx766 *imx766 = container_of(ctrl->handler, struct imx766,
+@@ -1483,39 +1534,39 @@ imx766_find_nearest_mode(struct imx766 *imx766, u32 width, u32 height)
+ 	return best;
+ }
+ 
+-static void imx766_update_pad_format(struct imx766 *imx766,
+-				     const struct imx766_mode *mode,
+-				     struct v4l2_mbus_framefmt *fmt)
++static bool imx766_is_crop2x(const struct v4l2_rect *r)
+ {
+-	fmt->code = imx766_get_format_code(imx766);
+-	fmt->width = mode->width;
+-	fmt->height = mode->height;
+-	fmt->field = V4L2_FIELD_NONE;
+-	fmt->colorspace = V4L2_COLORSPACE_RAW;
+-	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+-	fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+-	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
++	return r->left == IMX766_CROP2X_LEFT && r->top == IMX766_CROP2X_TOP &&
++	       r->width == IMX766_CROP2X_WIDTH &&
++	       r->height == IMX766_CROP2X_HEIGHT;
+ }
+ 
+-static int imx766_set_pad_format(struct v4l2_subdev *sd,
+-				 struct v4l2_subdev_state *state,
+-				 struct v4l2_subdev_format *fmt)
++/*
++ * The mode for a size and the crop asked for with the selection API: the
++ * centre 4096x3072 crop with a 4096x3072 format is the 2x crop mode, any
++ * other combination the nearest mode by size (whose own analogue window the
++ * CROP target then reports).
++ */
++static const struct imx766_mode *
++imx766_pick_mode(struct imx766 *imx766, const struct v4l2_rect *crop,
++		 u32 width, u32 height)
+ {
+-	struct imx766 *imx766 = to_imx766(sd);
+-	s64 hblank, vblank, exposure_max;
+ 	const struct imx766_mode *mode;
+ 
+-	mode = imx766_find_nearest_mode(imx766, fmt->format.width,
+-					fmt->format.height);
+-
+-	imx766_update_pad_format(imx766, mode, &fmt->format);
++	mode = imx766_find_nearest_mode(imx766, width, height);
++	if (imx766->crop2x && imx766_is_crop2x(crop) &&
++	    mode->width == imx766->crop2x->width &&
++	    mode->height == imx766->crop2x->height)
++		return imx766->crop2x;
+ 
+-	/* Format code could be updated with respect to flip controls */
+-	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY || imx766->mode == mode)
+-		goto set_format;
++	return mode;
++}
+ 
+-	if (v4l2_subdev_is_streaming(sd))
+-		return -EBUSY;
++/* Make @mode the active one: rates, blanking and exposure limits */
++static int imx766_apply_mode(struct imx766 *imx766,
++			     const struct imx766_mode *mode)
++{
++	s64 hblank, vblank, exposure_max;
+ 
+ 	__v4l2_ctrl_s_ctrl(imx766->link_freq, mode->link_freq_index);
+ 	__v4l2_ctrl_s_ctrl_int64(imx766->pixel_rate, mode->pixel_rate);
+@@ -1540,6 +1591,47 @@ static int imx766_set_pad_format(struct v4l2_subdev *sd,
+ 
+ 	imx766->mode = mode;
+ 
++	return 0;
++}
++
++static void imx766_update_pad_format(struct imx766 *imx766,
++				     const struct imx766_mode *mode,
++				     struct v4l2_mbus_framefmt *fmt)
++{
++	fmt->code = imx766_get_format_code(imx766);
++	fmt->width = mode->width;
++	fmt->height = mode->height;
++	fmt->field = V4L2_FIELD_NONE;
++	fmt->colorspace = V4L2_COLORSPACE_RAW;
++	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
++	fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
++	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
++}
++
++static int imx766_set_pad_format(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_format *fmt)
++{
++	struct imx766 *imx766 = to_imx766(sd);
++	const struct imx766_mode *mode;
++	int ret;
++
++	mode = imx766_pick_mode(imx766, v4l2_subdev_state_get_crop(state, 0),
++				fmt->format.width, fmt->format.height);
++
++	imx766_update_pad_format(imx766, mode, &fmt->format);
++
++	/* Format code could be updated with respect to flip controls */
++	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY || imx766->mode == mode)
++		goto set_format;
++
++	if (v4l2_subdev_is_streaming(sd))
++		return -EBUSY;
++
++	ret = imx766_apply_mode(imx766, mode);
++	if (ret)
++		return ret;
++
+ set_format:
+ 	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
+ 
+@@ -1601,8 +1693,9 @@ static int imx766_get_selection(struct v4l2_subdev *sd,
+ 	case V4L2_SEL_TGT_CROP:
+ 		/* The analogue window of the mode the pad format selects */
+ 		fmt = v4l2_subdev_state_get_format(sd_state, 0);
+-		mode = imx766_find_nearest_mode(imx766, fmt->width,
+-						fmt->height);
++		mode = imx766_pick_mode(imx766,
++					v4l2_subdev_state_get_crop(sd_state, 0),
++					fmt->width, fmt->height);
+ 		sel->r = mode->crop;
+ 		return 0;
+ 	default:
+@@ -1610,6 +1703,54 @@ static int imx766_get_selection(struct v4l2_subdev *sd,
+ 	}
+ }
+ 
++/*
++ * CROP selects the 2x in-sensor zoom: a rectangle no larger than the centre
++ * quarter of the array asks for it (the sensor can only crop the centre),
++ * anything larger for the full field. The request is kept in the state and
++ * takes effect with a 4096x3072 format; the returned rectangle is the
++ * window the resulting mode reads.
++ */
++static int imx766_set_selection(struct v4l2_subdev *sd,
++				struct v4l2_subdev_state *sd_state,
++				struct v4l2_subdev_selection *sel)
++{
++	struct imx766 *imx766 = to_imx766(sd);
++	const struct v4l2_mbus_framefmt *fmt;
++	const struct imx766_mode *mode;
++	struct v4l2_rect crop;
++	int ret;
++
++	if (sel->target != V4L2_SEL_TGT_CROP)
++		return -EINVAL;
++
++	if (sel->r.width <= IMX766_CROP2X_WIDTH &&
++	    sel->r.height <= IMX766_CROP2X_HEIGHT)
++		crop = (struct v4l2_rect){ IMX766_CROP2X_LEFT,
++					   IMX766_CROP2X_TOP,
++					   IMX766_CROP2X_WIDTH,
++					   IMX766_CROP2X_HEIGHT };
++	else
++		crop = (struct v4l2_rect){ 0, 0, IMX766_NATIVE_WIDTH,
++					   IMX766_NATIVE_HEIGHT };
++
++	fmt = v4l2_subdev_state_get_format(sd_state, 0);
++	mode = imx766_pick_mode(imx766, &crop, fmt->width, fmt->height);
++
++	/* Store the request only once the mode change, if any, went through */
++	if (sel->which == V4L2_SUBDEV_FORMAT_ACTIVE && mode != imx766->mode) {
++		if (v4l2_subdev_is_streaming(sd))
++			return -EBUSY;
++		ret = imx766_apply_mode(imx766, mode);
++		if (ret)
++			return ret;
++	}
++
++	*v4l2_subdev_state_get_crop(sd_state, 0) = crop;
++	sel->r = mode->crop;
++
++	return 0;
++}
++
+ static int imx766_init_state(struct v4l2_subdev *sd,
+ 			     struct v4l2_subdev_state *state)
+ {
+@@ -1624,6 +1765,9 @@ static int imx766_init_state(struct v4l2_subdev *sd,
+ 		},
+ 	};
+ 
++	*v4l2_subdev_state_get_crop(state, 0) = (struct v4l2_rect){
++		0, 0, IMX766_NATIVE_WIDTH, IMX766_NATIVE_HEIGHT };
++
+ 	imx766_set_pad_format(sd, state, &fmt);
+ 
+ 	return 0;
+@@ -1637,6 +1781,7 @@ static const struct v4l2_subdev_pad_ops imx766_pad_ops = {
+ 	.set_fmt = imx766_set_pad_format,
+ 	.get_fmt = v4l2_subdev_get_fmt,
+ 	.get_selection = imx766_get_selection,
++	.set_selection = imx766_set_selection,
+ 	.enum_mbus_code = imx766_enum_mbus_code,
+ 	.enum_frame_size = imx766_enum_frame_size,
+ 	.enable_streams = imx766_enable_streams,
+@@ -1750,6 +1895,10 @@ static int imx766_check_hwcfg(struct imx766 *imx766)
+ 			imx766_link_freq_menu[mode->link_freq_index]);
+ 	}
+ 
++	imx766->crop2x = NULL;
++	if (freq_bitmap & BIT(imx766_crop2x_mode.link_freq_index))
++		imx766->crop2x = &imx766_crop2x_mode;
++
+ endpoint_free:
+ 	v4l2_fwnode_endpoint_free(&bus_cfg);
+ 
+-- 
+2.54.0 (Apple Git-157)
+

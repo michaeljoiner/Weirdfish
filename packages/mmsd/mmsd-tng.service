@@ -1,0 +1,14 @@
+# mmsd-tng for the Messages app (board #225). Not enabled: phone-server starts it when a SIM is ready
+# (systemctl --user start mmsd-tng), and it stays until the session ends.
+[Unit]
+Description=MMS daemon (mmsd-tng) for Messages
+Documentation=https://gitlab.com/kop316/mmsd
+
+[Service]
+Type=dbus
+BusName=org.ofono.mms
+ExecStartPre=/usr/lib/mmsd-tng/seed-settings
+ExecStart=/usr/bin/mmsdtng
+Restart=on-failure
+RestartSec=15
+Nice=5

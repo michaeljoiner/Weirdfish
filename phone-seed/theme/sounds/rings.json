@@ -1,0 +1,17 @@
+[
+ {
+  "id": "ripple",
+  "name": "Ripple",
+  "file": "ring-ripple.wav"
+ },
+ {
+  "id": "daybreak",
+  "name": "Daybreak",
+  "file": "ring-daybreak.wav"
+ },
+ {
+  "id": "signal",
+  "name": "Signal",
+  "file": "ring-signal.wav"
+ }
+]

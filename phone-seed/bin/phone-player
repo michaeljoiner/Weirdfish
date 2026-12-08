@@ -1,0 +1,59 @@
+#!/bin/sh
+# phone-player [FILE|URL|file://URI]...: open files or a URL in Player (apps/player, docs/APPS.md "Player app").
+# One instance (org.phone.Player): a running one gets the files over D-Bus (org.gtk.Application.Open) and is focused;
+# otherwise Player starts on its own workspace in an app scope (bin/hypr exec), so phone-memd sees it.
+# Handler for video/* and audio/* (share/applications/phone-player.desktop, linked into ~/.local/share/applications).
+# --set-default makes Player the default for video and music (the same as Settings > Default apps).
+ptok=@${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-api-header; [ -r "${ptok#@}" ] || ptok="X-Phone-Token:"   # phone-server's token (docs/API.md "Token")
+here=$(cd "$(dirname "$0")" && pwd)
+app=$here/../apps/player/player.py
+if [ "$1" = "--set-default" ]; then
+  api=${PHONE_API:-http://127.0.0.1:7777}
+  for k in video music; do
+    curl -H "$ptok" -sf -m 8 -X POST -H 'Content-Type: application/json' -d "{\"kind\":\"$k\",\"app\":\"phone-player\"}" "$api/api/defaults" >/dev/null ||
+      echo "phone-player: could not set the $k default" >&2
+  done
+  # every type the desktop file lists (the route covers only the common ones)
+  exec xdg-mime default phone-player.desktop $(sed -n 's/^MimeType=//p' "$here/../share/applications/phone-player.desktop" | tr ';' ' ')
+fi
+uris=
+for a in "$@"; do
+  case "$a" in
+    *://*) u=$a ;;
+    *) [ -e "$a" ] || { echo "phone-player: no such file: $a" >&2; continue; }
+       u="file://$(realpath "$a" | tr -d "\n" | jq -sRr @uri | sed "s/%2F/\//g")" ;;
+  esac
+  uris="$uris${uris:+, }'$(printf %s "$u" | sed "s/'/\\\\'/g")'"
+done
+focus() {
+  w=$(hyprctl -j clients 2>/dev/null | jq -r '.[] | select(.class=="org.phone.Player") | "\(.address) \(.workspace.name)"' | head -1)
+  a=${w%% *}
+  [ -n "$a" ] || return
+  # closed into the hidden cached workspace (#88): back on a new workspace (focusing it would show the special
+  # workspace over the current one)
+  case "${w#* }" in
+    special:cached*) "$here/hypr" "hl.dsp.window.move({ workspace = \"empty\", window = \"address:$a\", follow = true })" >/dev/null ;;
+    *) "$here/hypr" focuswindow "$a" >/dev/null ;;
+  esac
+}
+# Player cached or in the background is frozen by phone-memd after 15 s (#88): thaw it first, as hypr closewindow does,
+# or every D-Bus call below waits on a process that never answers (a second python3 hands its Open to it and waits too).
+a0=$(hyprctl -j clients 2>/dev/null | jq -r '.[] | select(.class=="org.phone.Player") | .address' | head -1)
+[ -n "$a0" ] && timeout 3 python3 "$here/../shell/memd.py" ctl thaw "$a0" >/dev/null 2>&1
+if gdbus introspect --session --dest org.phone.Player --object-path /org/phone/Player >/dev/null 2>&1; then
+  if [ -n "$uris" ]; then
+    gdbus call --session --dest org.phone.Player --object-path /org/phone/Player --method org.gtk.Application.Open \
+      "[$uris]" "" "{}" >/dev/null
+  else
+    gdbus call --session --dest org.phone.Player --object-path /org/phone/Player --method org.gtk.Application.Activate "{}" >/dev/null
+  fi
+  focus
+  exit 0
+fi
+# Started by hypr exec (an app scope): run here. Otherwise start a new app on its own workspace.
+if grep -q 'app.slice/app-' /proc/self/cgroup 2>/dev/null; then
+  exec python3 "$app" "$@"
+fi
+q=
+for a in "$@"; do q="$q '$(printf %s "$a" | sed "s/'/'\\\\''/g")'"; done
+exec "$here/hypr" exec --id player "python3 '$app'$q"

@@ -1,0 +1,186 @@
+#!/bin/sh
+# phone-steam-run: how a Steam game starts on this phone. Steam runs it as the game's launch
+# option, set by `phone-steam-games set`:
+#     ~/phone/bin/phone-steam-run %command%
+# It puts the game in a gamescope window that fills the screen sideways: the game renders at a
+# lower size and gamescope scales it up to the panel (2412x1080), capped to a frame rate that follows
+# the power source. Touch reaches the game as a mouse (bin/phone-steam-touch).
+#
+# Settings, first match wins: environment (from bin/phone-steam), then the game's line in
+# ~/.config/phone-steam/games.conf ("APPID key=value ..."), then the game's class line there ("class:source
+# key=value ...", classes below), then the "default" line there, then:
+#   mode=gamescope   gamescope (default) or direct (plain XWayland window, 804x360, no scaling)
+#   res=1608x720     render size inside gamescope (1206x540 = half, 2412x1080 = native)
+#   fps=auto         frame cap (0 = none). auto: 60 on a charger, 40 on battery (40 divides the 120 Hz panel
+#                    evenly), 30 with Battery saver on. Half-Life measured 2026-10-17: 60 -> 40 fps took
+#                    about 30% off the phone's draw (FEX 90 -> 70% of a core, GPU load 64 -> 44%)
+#   filter=linear    upscaler: linear, fsr, nearest, nis, pixel. FSR is sharper but its two passes at the
+#                    panel's 2412x1080 kept the GPU at its top clock: Half-Life at 60 fps drew about 390 mA
+#                    with fsr and 240 mA with linear (2026-10-17), so linear is the default
+#   cpus=4-6         CPUs for the game and gamescope (default: what Steam has, 4-6 from bin/phone-steam). 4-7 adds the
+#                    X2 for games bound by one thread (FEX); the scheduler only moves a thread there when an A710 is
+#                    too small for it, and phone-thermald caps the X2 from gear 10
+#   gpufloor=        GPU floor in MHz while the game is in front (phone-boostd's game boost, default 439), so a frame
+#                    after an idle gap does not start at 220 MHz. Lower only, 0 = none: for light games (Clicker Heroes
+#                    held 439 MHz at 11% busy, issue #891)
+#   args=...         extra game arguments, the rest of the line (keep it last). Valve's GoldSrc and
+#                    Source games (Half-Life, Portal, ...) get "-w W -h H" from res when unset, so
+#                    they open at the render size instead of 640x480, and Unity games get
+#                    "-screen-fullscreen 1 -screen-width W -screen-height H". Source games that ship
+#                    Valve's Vulkan renderer (bin/shaderapivk.so beside hl2.sh) also get -vulkan:
+#                    DXVK on Turnip held Portal at 60 fps where GL (togl on freedreno) managed 44
+#                    (2026-11-03). Put "args=-w 1608 -h 720" (no -vulkan) in games.conf for GL.
+#                    Portal also gets +mat_antialias 0 (MSAA off holds 60 fps far longer, steam-1104.md); an
+#                    args= line replaces it, and it overrides Portal's own antialiasing menu choice.
+# Per-game environment (Proton and DXVK switches, logs): ~/.config/phone-steam/APPID.env, sourced
+# as shell ("export PROTON_LOG=1" lines).
+# Environment names: PHONE_STEAM_MODE, PHONE_STEAM_RES, PHONE_STEAM_FPS, PHONE_STEAM_FILTER.
+# Steam sets SteamAppId for the game it starts.
+conf=${XDG_CONFIG_HOME:-$HOME/.config}/phone-steam/games.conf
+# The game's class, for "class:NAME" lines in games.conf: source (Valve's Source games, hl2.sh), goldsrc (hl.sh), unity
+# (UnityPlayer beside the program), emulator, proton (any other Windows game), native (any other Linux game). There
+# are no built-in class values: measured 2026-11-03/04 (docs/STEAM.md "Performance"), the defaults above already suit
+# Source and GoldSrc, and one GPU or render setting for a whole class would cost some of its games frames.
+cls=native
+for a in "$@"; do
+  case "$a" in
+    */hl2.sh) cls=source ;;
+    */hl.sh) cls=goldsrc ;;
+    */proton) [ "$cls" = native ] && cls=proton ;;
+    *.exe|*.x86_64|*.x86) [ -f "${a%/*}/UnityPlayer.dll" ] || [ -f "${a%/*}/UnityPlayer.so" ] && cls=unity ;;
+  esac
+  case "${a##*/}" in
+    retroarch*|ppsspp*|PPSSPP*|duckstation*|dolphin*|Dolphin*|pcsx2*|rpcs3*|Cemu*|cemu*|xemu*|ryujinx*|Ryujinx*) cls=emulator ;;
+  esac
+done
+get() {   # get KEY DEFAULT: the game's line, then its class line, then the "default" line, then DEFAULT
+  v=
+  if [ -f "$conf" ]; then
+    v=$(awk -v id="${SteamAppId:-none}" -v cl="class:$cls" -v k="$1" '
+      $1 == id || $1 == cl || $1 == "default" { for (i = 2; i <= NF; i++) { split($i, kv, "=")
+          if (kv[1] == "args") { if (k == "args") { a = $0; sub(/^.*args=/, "", a); val[$1] = a }; break }
+          if (kv[1] == k) val[$1] = kv[2] } }
+      END { if (id in val) print val[id]; else if (cl in val) print val[cl]; else if ("default" in val) print val["default"] }' "$conf")
+  fi
+  echo "${v:-$2}"
+}
+envf=${conf%/*}/${SteamAppId:-none}.env
+# shellcheck disable=SC1090
+[ -f "$envf" ] && . "$envf"
+mode=${PHONE_STEAM_MODE:-$(get mode gamescope)}
+res=${PHONE_STEAM_RES:-$(get res 1608x720)}
+fps=${PHONE_STEAM_FPS:-$(get fps auto)}
+if [ "$fps" = auto ]; then
+  if [ -e "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-saver-on" ]; then fps=30
+  elif [ "$(cat /sys/class/power_supply/qcom-battmgr-usb/online 2>/dev/null)" = 1 ]; then fps=60
+  else fps=40; fi
+fi
+filter=${PHONE_STEAM_FILTER:-$(get filter linear)}
+cpus=${PHONE_STEAM_GAME_CPUS:-$(get cpus "")}
+pin=; [ -n "$cpus" ] && command -v taskset >/dev/null 2>&1 && pin="taskset -c $cpus"
+args=$(get args "")
+gpufloor=$(get gpufloor "")
+gpuf=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-game-gpu   # phone-boostd reads it when the game comes to the front
+case "$gpufloor" in
+  ''|*[!0-9]*) rm -f "$gpuf" ;;
+  *) echo "$gpufloor" > "$gpuf" 2>/dev/null ;;
+esac
+w=${res%x*}; h=${res#*x}
+case " 10 20 30 40 50 60 70 80 100 130 220 240 280 300 320 340 380 400 420 440 500 550 620 " in
+  *" ${SteamAppId:-none} "*)
+    if [ -z "$args" ]; then
+      args="-w $w -h $h"
+      for a in "$@"; do
+        case "$a" in */hl2.sh) [ -f "${a%/*}/bin/shaderapivk.so" ] && args="$args -vulkan"; break ;; esac
+      done
+      # Portal: MSAA off. 20 min at 60 fps, 1608x720 (logs/day/steam-1104.md): its own MSAA 4x held 60 for about 7 min,
+      # mean 46.5 fps; 2x reached gear 14, mean 46.6; off held 60 for 14 min, mean 57.7, no gear 14.
+      [ "${SteamAppId:-}" = 400 ] && args="$args +mat_antialias 0"
+    fi ;;
+esac
+# Unity games (UnityPlayer next to the program): open fullscreen at the render size.
+if [ -z "$args" ] && [ "$mode" = gamescope ]; then
+  for a in "$@"; do
+    case "$a" in
+      *.exe|*.x86_64|*.x86) d=${a%/*}
+        if [ -f "$d/UnityPlayer.dll" ] || [ -f "$d/UnityPlayer.so" ]; then
+          args="-screen-fullscreen 1 -screen-width $w -screen-height $h"; break
+        fi ;;
+    esac
+  done
+fi
+# shellcheck disable=SC2086
+[ -n "$args" ] && set -- "$@" $args
+echo "phone-steam-run: app ${SteamAppId:-?} class=$cls mode=$mode res=$res fps=$fps filter=$filter cpus=${cpus:-inherited} gpufloor=${gpufloor:-default} args=$args" >&2
+# A game runs: Steam's next window (Big Picture after the game) must not take the screen from the
+# home screen or the switcher (shell/phone-shell.py, evict_from_home; bin/phone-steam stamps it).
+rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-steam.shown"
+
+# Proactive memory prep (#292): run alongside game start (non-blocking) so reclaim, tab discard, and
+# idle OpenCode unload happen in the background while the game loads without delaying first frame.
+if [ "${PHONE_STEAM_PREP:-1}" != 0 ] && [ -f "$HOME/phone/shell/memd.py" ]; then
+  timeout 5 python3 "$HOME/phone/shell/memd.py" ctl prepare-game >/dev/null 2>&1 &
+fi
+
+# Keep Steam's CEF helpers (steamwebhelper) on the little cores (0-3) while the game is in front so the
+# game + FEX get the big cores cleanly; ALWAYS restore on exit, crash, or signal (#292).
+# Note: taskset is reversible as non-root; renice is not (raising nice cannot be undone without CAP_SYS_NICE).
+CEF_RESTORE_CPUS=${PHONE_STEAM_CPUS:-4-6}
+CEF_PIDS=""
+throttle_cef() {
+  [ "${PHONE_STEAM_CEF_THROTTLE:-1}" = 0 ] && return 0
+  command -v taskset >/dev/null 2>&1 || return 0
+  CEF_PIDS=$(pgrep -u "$(id -u)" -x steamwebhelper 2>/dev/null || true)
+  for p in $CEF_PIDS; do
+    taskset -pc 0-3 "$p" >/dev/null 2>&1 || true
+  done
+}
+restore_cef() {
+  [ "${PHONE_STEAM_CEF_THROTTLE:-1}" = 0 ] && return 0
+  command -v taskset >/dev/null 2>&1 || return 0
+  all_cef=$(printf '%s\n%s\n' "$CEF_PIDS" "$(pgrep -u "$(id -u)" -x steamwebhelper 2>/dev/null || true)" | awk 'NF && !seen[$0]++')
+  for p in $all_cef; do
+    taskset -pc "$CEF_RESTORE_CPUS" "$p" >/dev/null 2>&1 || true
+  done
+}
+hzf=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-game-hz
+gs=""
+cleanup() {
+  rm -f "$hzf" "$gpuf"
+  restore_cef
+}
+trap cleanup EXIT
+trap '[ -n "$gs" ] && kill -TERM "$gs" 2>/dev/null; exit 143' TERM INT HUP
+throttle_cef
+
+if [ "$mode" != gamescope ] || ! command -v gamescope >/dev/null 2>&1; then
+  $pin "$@" &
+  gs=$!
+  wait "$gs"
+  exit $?
+fi
+# The output is the panel sideways. The window follows the phone: turned upright it shows the
+# game letterboxed, turned sideways it fills the screen.
+rate=; [ "$fps" != 0 ] && rate="-r $fps"
+# The panel rate this cap needs (shell/refreshgov.py holds it while the game is focused): one that the frame rate
+# divides, so frames come at even intervals (40 fps on the 60 Hz the panel otherwise rests at shows 17, 33, 17 ms).
+hz=120
+for r in 60 90 120; do [ "$fps" != 0 ] && [ $((r % fps)) = 0 ] && { hz=$r; break; }; done
+echo "$hz" > "$hzf" 2>/dev/null
+# PHONE_STEAM_STATS=PATH (in APPID.env): gamescope writes its frame rate there ("fps=..." lines), for tests.
+stats=; [ -n "${PHONE_STEAM_STATS:-}" ] && stats="-T $PHONE_STEAM_STATS"
+# gamescope in its own session (setsid execs in place here, so the session id is its PID): when
+# its window is closed (swiped away) it ends with SIGTERM to the game, which a game under FEX can
+# ignore (Half-Life does). Whatever is left in the session gets SIGTERM, then SIGKILL 3 s later,
+# so Steam sees the game end and nothing keeps running unseen.
+# The game must draw into gamescope's own X server, not Hyprland: no WAYLAND_DISPLAY for it.
+$pin setsid gamescope -f -W 2412 -H 1080 -w "$w" -h "$h" -F "$filter" -S fit $rate $stats -o 10 \
+  -- env -u WAYLAND_DISPLAY SDL_VIDEODRIVER=x11 "$@" &
+gs=$!
+while kill -0 "$gs" 2>/dev/null; do wait "$gs" 2>/dev/null || true; done
+if pkill -TERM -s "$gs" 2>/dev/null; then
+  for _ in 1 2 3 4 5 6; do pgrep -s "$gs" >/dev/null || exit 0; sleep 0.5; done
+  echo "phone-steam-run: game ignored SIGTERM, killing session $gs" >&2
+  pkill -KILL -s "$gs"
+fi
+exit 0

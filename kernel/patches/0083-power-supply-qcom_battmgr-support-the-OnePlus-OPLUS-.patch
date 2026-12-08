@@ -1,0 +1,940 @@
+From d7f8181297905fc277237a5a903917e6daf53cfb Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 17:56:38 -0700
+Subject: [PATCH 4/9] power: supply: qcom_battmgr: support the OnePlus
+ (OPLUS) charger firmware
+
+The OnePlus 10T (SM8475) runs OnePlus's ADSP charger firmware. It keeps the
+USB input current limit at the 500 mA default and the PD contract at 5 V
+until the host sets them, so the phone charged at about 2.5 W from any
+charger. Select the firmware by the oneplus,sm8475-pmic-glink compatible
+(match data flag next to the SM8350 message layout) and do on the host
+what stock oplus_chg does:
+
+- read the adapter type and set stock's input limit per type (SDP 500 mA,
+  CDP 1.5 A, DCP/PD/QC 2 A) with a software AICL (500, 900, 1200, 1500,
+  1750, 2000 mA, VBUS sag check at 4.5 V or 8 V);
+- optionally (oplus_pd_9v) ask a PD charger for the 9 V fixed PDO through
+  OEM battery property 25, falling back to 5 V when VBUS stays under 8 V;
+- set the battery charge current per stock temperature band: 1100 mA, or
+  2000 mA at 9 V; 350 mA from -10 C, 700 mA from 45 C; none below -10 C or
+  above 50 C; input at most 1.5 A from 35 C and 1.2 A from 37 C while the
+  screen is on (oplus_screen_on), 500 mA from 45 C; 2 C hysteresis;
+- a charge limit through charge_control_{start,end}_threshold (battery
+  charge current held at 0 between them, input on);
+- input_current_limit writable by root (override up to 2 A until unplug);
+- oplus_input_suspend: suspend the input for N seconds (at most an hour,
+  back by itself under 30%) so the battery runs the phone with the cable in.
+
+Float voltage, termination and the firmware's own limits are not touched.
+OEM notifications 0x48-0x65 are no longer reported as unknown.
+
+Values and protocol from OnePlus's GPL-2.0 oplus_battery_sm8450.[ch] and
+oplus_charger.c (OnePlusOSS android_kernel_modules_and_devicetree_oneplus_sm8475,
+branch oneplus/sm8475_s_12.1_oneplus_10t_5g) and the stock device tree.
+
+Replaces port patches 0039, 0041, 0046, 0060 and 0067 (same behaviour;
+the of_machine_is_compatible() check is gone).
+---
+ drivers/power/supply/qcom_battmgr.c | 730 +++++++++++++++++++++++++++-
+ 1 file changed, 727 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index e8831c6..a775fc5 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -5,6 +5,7 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ #include <linux/auxiliary_bus.h>
++#include <linux/delay.h>
+ #include <linux/devm-helpers.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -15,6 +16,8 @@
+ #include <linux/soc/qcom/pdr.h>
+ #include <linux/soc/qcom/pmic_glink.h>
+ #include <linux/math.h>
++#include <linux/math64.h>
++#include <linux/timekeeping.h>
+ #include <linux/units.h>
+ 
+ #define BATTMGR_CHEMISTRY_LEN	4
+@@ -115,6 +118,149 @@ enum qcom_battmgr_variant {
+  */
+ #define BATTMGR_PROP_CACHE_MS		1000
+ 
++/* of_device_id data flag: the OnePlus (OPLUS) charger firmware, see below */
++#define QCOM_BATTMGR_OPLUS		BIT(8)
++
++/*
++ * OnePlus (OPLUS) ADSP charger firmware, as on the OnePlus 10T (SM8475),
++ * selected by the "oneplus,sm8475-pmic-glink" compatible. Taken from OnePlus's GPL-2.0 oplus_battery_sm8450.h (OnePlusOSS
++ * android_kernel_modules_and_devicetree_oneplus_sm8475). That firmware
++ * leaves the USB input current limit at the 500 mA default and the PD
++ * contract at 5 V until the AP side sets them. Its OEM battery property
++ * indices 24-26 (BATT_CHG_EN, BATT_SET_PDO, BATT_SET_QC) and opcode 0x48
++ * (BC_VOOC_STATUS_GET) collide with the upstream charge control ones, so
++ * the SM8550 charge control path must never be used on it.
++ */
++#define OPLUS_BATT_SET_PDO		25	/* value: requested fixed PDO in mV */
++#define OPLUS_NOTIF_FIRST		0x48
++#define OPLUS_NOTIF_TYPEC_STATE_CHANGE	0x55
++#define OPLUS_NOTIF_PLUGIN_IRQ		0x57
++#define OPLUS_NOTIF_APSD_DONE		0x58
++#define OPLUS_NOTIF_LAST		0x65
++#define OPLUS_USB_TYPE_HVDCP		0x80
++#define OPLUS_USB_TYPE_HVDCP_3P5	0x82
++
++/* Stock 10T values (qcom,input_current_*_ma, qcom,*_bat_decidegc) */
++#define OPLUS_ICL_SDP_UA		500000
++#define OPLUS_ICL_CDP_UA		1500000
++#define OPLUS_ICL_MAX_UA		2000000	/* DCP, PD and QC on stock */
++#define OPLUS_AICL_5V_MV		4500
++#define OPLUS_AICL_9V_MV		8000
++#define OPLUS_PD_9V_MIN_MV		8000
++#define OPLUS_POLL_MS			30000
++#define OPLUS_SUSPEND_MAX_S		3600	/* longest input suspend one write can ask for */
++#define OPLUS_SUSPEND_POLL_MS		10000	/* deadline and level check while suspended */
++#define OPLUS_SUSPEND_MIN_PCT		30	/* the input comes back under this level */
++#define OPLUS_ICL_SUSPEND		0	/* USB_INPUT_CURR_LIMIT value: input suspended */
++#define OPLUS_ICL_UNSUSPEND		0xffffffff	/* USB_INPUT_CURR_LIMIT value: input back on */
++
++/*
++ * Battery temperature bands (start in 0.1 C) with stock's battery charge
++ * current (BATT_CHG_CTRL_LIM) and input cap for each, from the stock 10T
++ * qcom,*_bat_decidegc, qcom,temp_*_fastchg_current_ma and
++ * qcom,input_current_led_ma_* values. The firmware keeps a low charge
++ * current until the AP writes one. Stock applies the 35 and 37 C input caps
++ * only with the screen on; here they always apply. The pd_ currents apply
++ * once the 9 V PDO is up, as on stock.
++ */
++enum {
++	OPLUS_BAND_COLD,	/* below -10.0 C */
++	OPLUS_BAND_FREEZE,	/* -10.0 to 0 C */
++	OPLUS_BAND_LITTLE_COLD,	/* 0 to 5.0 C */
++	OPLUS_BAND_NORMAL,	/* 5.0 to 35.0 C */
++	OPLUS_BAND_LED_WARM,	/* 35.0 to 37.0 C */
++	OPLUS_BAND_LED_HIGH,	/* 37.0 to 45.0 C */
++	OPLUS_BAND_WARM,	/* 45.0 to 50.0 C */
++	OPLUS_BAND_HOT,		/* 50.0 C and up */
++	OPLUS_BAND_COUNT,
++};
++
++static const int oplus_band_start[OPLUS_BAND_COUNT] = {
++	-1000, -100, 0, 50, 350, 370, 450, 500,
++};
++static const unsigned int oplus_band_fcc_ma[OPLUS_BAND_COUNT] = {
++	0, 350, 1100, 1100, 1100, 1100, 700, 0,
++};
++static const unsigned int oplus_band_fcc_9v_ma[OPLUS_BAND_COUNT] = {
++	0, 350, 1600, 2000, 2000, 2000, 700, 0,
++};
++static const unsigned int oplus_band_icl_cap_ua[OPLUS_BAND_COUNT] = {
++	2000000, 2000000, 2000000, 2000000, 1500000, 1200000, 500000, 500000,
++};
++
++#define OPLUS_TEMP_HYST			20	/* 0.1 C below a warm band before leaving it */
++
++
++static bool oplus_pd_9v;
++module_param(oplus_pd_9v, bool, 0644);
++MODULE_PARM_DESC(oplus_pd_9v, "OnePlus ADSP firmware: request the 9 V fixed PDO from USB PD chargers (stock behaviour)");
++
++
++/*
++ * Stock applies the 35 and 37 C input caps only while the screen is on
++ * (qcom,chg_ctrl_by_lcd, input_current_led_ma_*). Userspace says when it is
++ * on; until it does, the caps apply.
++ */
++struct qcom_battmgr;
++static struct qcom_battmgr *oplus_battmgr;	/* the one OnePlus instance, for the kick */
++static void qcom_battmgr_oplus_kick(struct qcom_battmgr *battmgr, unsigned int delay_ms);
++static int qcom_battmgr_oplus_set_limit(struct qcom_battmgr *battmgr,
++					enum power_supply_property psp, int val);
++static bool oplus_screen_on = true;
++static int oplus_screen_on_set(const char *val, const struct kernel_param *kp)
++{
++	bool was = oplus_screen_on;
++	struct qcom_battmgr *bm;
++	int ret = param_set_bool(val, kp);
++
++	bm = READ_ONCE(oplus_battmgr);
++	if (!ret && bm && was != oplus_screen_on)
++		qcom_battmgr_oplus_kick(bm, 0);
++	return ret;
++}
++static const struct kernel_param_ops oplus_screen_on_ops = {
++	.set = oplus_screen_on_set,
++	.get = param_get_bool,
++};
++module_param_cb(oplus_screen_on, &oplus_screen_on_ops, &oplus_screen_on, 0644);
++MODULE_PARM_DESC(oplus_screen_on, "OnePlus: the screen is on (input capped at 1.5 A from 35 C and 1.2 A from 37 C, as stock)");
++
++/*
++ * On-battery measurement while the cable stays in: write N seconds to suspend the charger input
++ * (USB_INPUT_CURR_LIMIT 0, as the connector protection does, but the Type-C port stays on, so the
++ * data link to a computer survives). The battery then runs the phone. The input comes back by
++ * itself when the time is up (CLOCK_BOOTTIME, so it counts suspend), when the level falls under
++ * OPLUS_SUSPEND_MIN_PCT, when the connector protection trips, or when 0 is written. Reading gives
++ * the seconds left. A plug, a boot and a driver probe always start from "unsuspended".
++ */
++static u64 oplus_suspend_until_ns;	/* CLOCK_BOOTTIME deadline, 0 = we have not suspended the input */
++static int qcom_battmgr_oplus_input_suspend(struct qcom_battmgr *battmgr, unsigned int secs);
++static int oplus_input_suspend_set(const char *val, const struct kernel_param *kp)
++{
++	struct qcom_battmgr *bm = READ_ONCE(oplus_battmgr);
++	unsigned int secs;
++	int ret;
++
++	ret = kstrtouint(val, 0, &secs);
++	if (ret)
++		return ret;
++	if (!bm)
++		return -ENODEV;
++	return qcom_battmgr_oplus_input_suspend(bm, min_t(unsigned int, secs, OPLUS_SUSPEND_MAX_S));
++}
++static int oplus_input_suspend_get(char *buf, const struct kernel_param *kp)
++{
++	u64 until = READ_ONCE(oplus_suspend_until_ns), now = ktime_get_boottime_ns();
++
++	return sysfs_emit(buf, "%llu\n", until > now ? div_u64(until - now, NSEC_PER_SEC) : 0);
++}
++static const struct kernel_param_ops oplus_input_suspend_ops = {
++	.set = oplus_input_suspend_set,
++	.get = oplus_input_suspend_get,
++};
++module_param_cb(oplus_input_suspend, &oplus_input_suspend_ops, NULL, 0600);
++MODULE_PARM_DESC(oplus_input_suspend, "OnePlus: suspend the charger input for N seconds (at most 3600) so the battery runs the phone with the cable in; returns by itself at the deadline, under 30%, or on write 0");
++
+ struct qcom_battmgr_enable_request {
+ 	struct pmic_glink_hdr hdr;
+ 	__le32 battery_id;
+@@ -308,6 +454,7 @@ struct qcom_battmgr_usb {
+ 	unsigned int current_max;
+ 	unsigned int current_limit;
+ 	unsigned int usb_type;
++	unsigned int adap_type;
+ };
+ 
+ struct qcom_battmgr_wireless {
+@@ -344,6 +491,24 @@ struct qcom_battmgr {
+ 
+ 	struct work_struct enable_work;
+ 
++	/* OnePlus ADSP firmware: AP-side input current and PD voltage policy */
++	bool oplus;
++	bool oplus_active;
++	bool oplus_full;
++	bool oplus_9v;
++	bool oplus_9v_failed;
++	int oplus_band;
++	unsigned int oplus_icl_ua;
++	unsigned int oplus_fcc_ua;
++	unsigned int oplus_fw_fcc_ua;
++	unsigned int oplus_fw_fcc_max_ua;
++	unsigned int oplus_override_ua;
++	bool oplus_limit_hold;		/* charge limit reached: battery charge current held at 0 */
++	struct delayed_work oplus_work;
++
++
++
++
+ 	/* jiffies of the last answer per power_supply property, 0 = none */
+ 	unsigned long bat_prop_at[POWER_SUPPLY_PROP_MODEL_NAME + 1];
+ 	unsigned long usb_prop_at[POWER_SUPPLY_PROP_USB_TYPE + 1];
+@@ -567,6 +732,17 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 	if (!battmgr->service_up)
+ 		return -EAGAIN;
+ 
++	/* OnePlus: the charge limit lives in this driver (qcom_battmgr_oplus_set_limit) */
++	if (battmgr->oplus && psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD) {
++		val->intval = READ_ONCE(battmgr->info.charge_ctrl_start);
++		return 0;
++	}
++	if (battmgr->oplus && psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD) {
++		val->intval = READ_ONCE(battmgr->info.charge_ctrl_end);
++		return 0;
++	}
++
++
+ 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+ 	    battmgr->variant == QCOM_BATTMGR_X1E80100)
+ 		ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
+@@ -827,6 +1003,9 @@ static int qcom_battmgr_bat_set_property(struct power_supply *psy,
+ 	if (!battmgr->service_up)
+ 		return -EAGAIN;
+ 
++	if (battmgr->oplus)
++		return qcom_battmgr_oplus_set_limit(battmgr, psp, pval->intval);
++
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+ 		return qcom_battmgr_set_charge_start_threshold(battmgr, pval->intval);
+@@ -942,6 +1121,43 @@ static const struct power_supply_desc sm8350_bat_psy_desc = {
+ 	.get_property = qcom_battmgr_bat_get_property,
+ };
+ 
++/* OnePlus: SM8350 properties plus the charge limit this driver implements */
++static const enum power_supply_property oplus_bat_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_CHARGE_TYPE,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_VOLTAGE_OCV,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_VOLTAGE_MAX,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_CHARGE_COUNTER,
++	POWER_SUPPLY_PROP_CYCLE_COUNT,
++	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++	POWER_SUPPLY_PROP_CHARGE_FULL,
++	POWER_SUPPLY_PROP_MODEL_NAME,
++	POWER_SUPPLY_PROP_TIME_TO_FULL_AVG,
++	POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG,
++	POWER_SUPPLY_PROP_INTERNAL_RESISTANCE,
++	POWER_SUPPLY_PROP_STATE_OF_HEALTH,
++	POWER_SUPPLY_PROP_POWER_NOW,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
++};
++
++static const struct power_supply_desc oplus_bat_psy_desc = {
++	.name = "qcom-battmgr-bat",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = oplus_bat_props,
++	.num_properties = ARRAY_SIZE(oplus_bat_props),
++	.get_property = qcom_battmgr_bat_get_property,
++	.set_property = qcom_battmgr_bat_set_property,
++	.property_is_writeable = qcom_battmgr_bat_is_writeable,
++};
++
+ static const enum power_supply_property sm8550_bat_props[] = {
+ 	POWER_SUPPLY_PROP_STATUS,
+ 	POWER_SUPPLY_PROP_HEALTH,
+@@ -1092,6 +1308,45 @@ static int qcom_battmgr_usb_get_property(struct power_supply *psy,
+ 	return 0;
+ }
+ 
++static void qcom_battmgr_oplus_kick(struct qcom_battmgr *battmgr, unsigned int delay_ms)
++{
++	WRITE_ONCE(battmgr->oplus_full, true);
++	mod_delayed_work(system_long_wq, &battmgr->oplus_work,
++			 msecs_to_jiffies(delay_ms));
++}
++
++static int qcom_battmgr_usb_set_property(struct power_supply *psy,
++					 enum power_supply_property psp,
++					 const union power_supply_propval *val)
++{
++	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
++
++	if (!battmgr->oplus || psp != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT)
++		return -EINVAL;
++	if (!battmgr->service_up)
++		return -EAGAIN;
++	if (val->intval < 0)
++		return -EINVAL;
++
++	/* 0 returns to the automatic policy; anything else is capped at stock's 2 A */
++	if (val->intval == 0)
++		battmgr->oplus_override_ua = 0;
++	else
++		battmgr->oplus_override_ua = clamp(val->intval, 100000, OPLUS_ICL_MAX_UA);
++
++	qcom_battmgr_oplus_kick(battmgr, 0);
++
++	return 0;
++}
++
++static int qcom_battmgr_usb_is_writeable(struct power_supply *psy,
++					 enum power_supply_property psp)
++{
++	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
++
++	return battmgr->oplus && psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT;
++}
++
+ static const enum power_supply_property sc8280xp_usb_props[] = {
+ 	POWER_SUPPLY_PROP_ONLINE,
+ };
+@@ -1130,6 +1385,8 @@ static const struct power_supply_desc sm8350_usb_psy_desc = {
+ 	.properties = sm8350_usb_props,
+ 	.num_properties = ARRAY_SIZE(sm8350_usb_props),
+ 	.get_property = qcom_battmgr_usb_get_property,
++	.set_property = qcom_battmgr_usb_set_property,
++	.property_is_writeable = qcom_battmgr_usb_is_writeable,
+ 	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
+ 		     BIT(POWER_SUPPLY_USB_TYPE_SDP)     |
+ 		     BIT(POWER_SUPPLY_USB_TYPE_DCP)     |
+@@ -1270,7 +1527,23 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
+ 	case NOTIF_WLS_PROPERTY:
+ 		power_supply_changed(battmgr->wls_psy);
+ 		break;
++	case OPLUS_NOTIF_FIRST ... OPLUS_NOTIF_LAST:
++		if (!battmgr->oplus)
++			goto unknown;
++		/*
++		 * OEM notifications are one-way; stock answers some of them
++		 * with property reads and writes, none needs a reply. Plug,
++		 * Type-C and APSD events re-run the input current policy.
++		 */
++		dev_dbg(battmgr->dev, "oplus notification: %#x\n", notification);
++		if (notification == OPLUS_NOTIF_TYPEC_STATE_CHANGE ||
++		    notification == OPLUS_NOTIF_PLUGIN_IRQ ||
++		    notification == OPLUS_NOTIF_APSD_DONE)
++			qcom_battmgr_oplus_kick(battmgr, 1000);
++		power_supply_changed(battmgr->usb_psy);
++		break;
+ 	default:
++unknown:
+ 		dev_err(battmgr->dev, "unknown notification: %#x\n", notification);
+ 		break;
+ 	}
+@@ -1522,6 +1795,12 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 		case BATT_POWER_NOW:
+ 			battmgr->status.power_now = le32_to_cpu(resp->intval.value);
+ 			break;
++		case BATT_CHG_CTRL_LIM:
++			battmgr->oplus_fw_fcc_ua = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_CHG_CTRL_LIM_MAX:
++			battmgr->oplus_fw_fcc_max_ua = le32_to_cpu(resp->intval.value);
++			break;
+ 		case BATT_CHG_CTRL_START_THR:
+ 			battmgr->info.charge_ctrl_start = le32_to_cpu(resp->intval.value);
+ 			break;
+@@ -1569,6 +1848,9 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 		case USB_TYPE:
+ 			battmgr->usb.usb_type = le32_to_cpu(resp->intval.value);
+ 			break;
++		case USB_ADAP_TYPE:
++			battmgr->usb.adap_type = le32_to_cpu(resp->intval.value);
++			break;
+ 		default:
+ 			dev_warn(battmgr->dev, "unknown property %#x\n", property);
+ 			break;
+@@ -1609,6 +1891,14 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 			break;
+ 		}
+ 		break;
++	case BATTMGR_BAT_PROPERTY_SET:
++	case BATTMGR_USB_PROPERTY_SET:
++		if (payload_len != sizeof(resp->intval)) {
++			battmgr->error = -ENODATA;
++			goto out_complete;
++		}
++		battmgr->error = le32_to_cpu(resp->intval.result);
++		break;
+ 	case BATTMGR_REQUEST_NOTIFICATION:
+ 	case BATTMGR_CHG_CTRL_LIMIT_EN:
+ 		battmgr->error = 0;
+@@ -1622,12 +1912,16 @@ out_complete:
+ 	complete(&battmgr->ack);
+ }
+ 
++
+ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
+ {
+ 	const struct pmic_glink_hdr *hdr = data;
+ 	struct qcom_battmgr *battmgr = priv;
+ 	unsigned int opcode = le32_to_cpu(hdr->opcode);
+ 
++	if (len < sizeof(*hdr))
++		return;
++
+ 	if (opcode == BATTMGR_NOTIFICATION)
+ 		qcom_battmgr_notification(battmgr, data, len);
+ 	else if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+@@ -1637,6 +1931,400 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
+ 		qcom_battmgr_sm8350_callback(battmgr, data, len);
+ }
+ 
++static int qcom_battmgr_oplus_req(struct qcom_battmgr *battmgr, int opcode,
++				  int property, u32 value)
++{
++	int ret;
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request_property(battmgr, opcode, property, value);
++	mutex_unlock(&battmgr->lock);
++
++	return ret;
++}
++
++static int qcom_battmgr_oplus_set_icl(struct qcom_battmgr *battmgr, unsigned int ua)
++{
++	int ret;
++
++	mutex_lock(&battmgr->lock);
++		ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++						    USB_INPUT_CURR_LIMIT, ua);
++	mutex_unlock(&battmgr->lock);
++	if (ret)
++		dev_warn(battmgr->dev, "setting ICL %u uA failed: %d\n", ua, ret);
++	else
++		battmgr->oplus_icl_ua = ua;
++
++	return ret;
++}
++
++static int qcom_battmgr_oplus_set_fcc(struct qcom_battmgr *battmgr, unsigned int ua)
++{
++	int ret;
++
++	ret = qcom_battmgr_oplus_req(battmgr, BATTMGR_BAT_PROPERTY_SET,
++				     BATT_CHG_CTRL_LIM, ua);
++	if (ret)
++		dev_warn(battmgr->dev, "setting FCC %u uA failed: %d\n", ua, ret);
++	else
++		battmgr->oplus_fcc_ua = ua;
++
++	return ret;
++}
++
++/* The band for @temp; @cur is the band in use, or -1 */
++static int qcom_battmgr_oplus_band(int temp, int cur)
++{
++	int band = 0, i;
++
++	for (i = 1; i < OPLUS_BAND_COUNT; i++)
++		if (temp >= oplus_band_start[i])
++			band = i;
++
++	/* leave a warm band only 2.0 C below its start */
++	if (cur > OPLUS_BAND_NORMAL && band < cur &&
++	    temp > oplus_band_start[cur] - OPLUS_TEMP_HYST)
++		band = cur;
++
++	return band;
++}
++
++static int qcom_battmgr_oplus_vbus_mv(struct qcom_battmgr *battmgr)
++{
++	int ret;
++
++	ret = qcom_battmgr_oplus_req(battmgr, BATTMGR_USB_PROPERTY_GET, USB_VOLT_NOW, 0);
++	if (ret)
++		return -EIO;
++
++	return battmgr->usb.voltage_now / 1000;
++}
++
++static bool qcom_battmgr_oplus_is_pd(unsigned int type)
++{
++	return type == POWER_SUPPLY_USB_TYPE_PD ||
++	       type == POWER_SUPPLY_USB_TYPE_PD_DRP ||
++	       type == POWER_SUPPLY_USB_TYPE_PD_PPS;
++}
++
++/* The input limits stock oplus_chg uses for each adapter type */
++static unsigned int qcom_battmgr_oplus_type_icl(unsigned int type)
++{
++	switch (type) {
++	case POWER_SUPPLY_USB_TYPE_CDP:
++		return OPLUS_ICL_CDP_UA;
++	case POWER_SUPPLY_USB_TYPE_DCP:
++	case POWER_SUPPLY_USB_TYPE_ACA:
++	case POWER_SUPPLY_USB_TYPE_C:
++	case POWER_SUPPLY_USB_TYPE_PD:
++	case POWER_SUPPLY_USB_TYPE_PD_DRP:
++	case POWER_SUPPLY_USB_TYPE_PD_PPS:
++	case POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID:
++	case OPLUS_USB_TYPE_HVDCP ... OPLUS_USB_TYPE_HVDCP_3P5:
++		return OPLUS_ICL_MAX_UA;
++	case POWER_SUPPLY_USB_TYPE_SDP:
++	default:
++		return OPLUS_ICL_SDP_UA;
++	}
++}
++
++static const unsigned int qcom_battmgr_oplus_icl_steps[] = {
++	500000, 900000, 1200000, 1500000, 1750000, 2000000,
++};
++
++/* Request a fixed PDO through the firmware; returns true if 9 V is up */
++static bool qcom_battmgr_oplus_set_pdo(struct qcom_battmgr *battmgr, bool want_9v)
++{
++	int vbus;
++
++	/* drop to the default limit before the voltage changes, as stock does */
++	qcom_battmgr_oplus_set_icl(battmgr, OPLUS_ICL_SDP_UA);
++	if (qcom_battmgr_oplus_req(battmgr, BATTMGR_BAT_PROPERTY_SET,
++				   OPLUS_BATT_SET_PDO, want_9v ? 9000 : 5000))
++		dev_warn(battmgr->dev, "PDO %s request failed\n", want_9v ? "9 V" : "5 V");
++	msleep(500);
++
++	vbus = qcom_battmgr_oplus_vbus_mv(battmgr);
++	if (!want_9v)
++		return false;
++	if (vbus >= OPLUS_PD_9V_MIN_MV)
++		return true;
++
++	dev_warn(battmgr->dev, "9 V PDO not reached (VBUS %d mV), staying at 5 V\n", vbus);
++	battmgr->oplus_9v_failed = true;
++	qcom_battmgr_oplus_req(battmgr, BATTMGR_BAT_PROPERTY_SET, OPLUS_BATT_SET_PDO, 5000);
++	msleep(500);
++
++	return false;
++}
++
++/*
++ * Charge limit (charge_control_start_threshold / charge_control_end_threshold). The OnePlus ADSP
++ * firmware has no limit we can switch on, so the worker sets the battery charge current (FCC) to 0
++ * once the level reaches the end threshold and gives it back at the start threshold. The input
++ * stays on, so the charger keeps running the phone. An end threshold of 100 turns it off.
++ */
++static int qcom_battmgr_oplus_set_limit(struct qcom_battmgr *battmgr,
++					enum power_supply_property psp, int val)
++{
++	int start = battmgr->info.charge_ctrl_start, end = battmgr->info.charge_ctrl_end;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
++		start = clamp(val, CHARGE_CTRL_START_THR_MIN, CHARGE_CTRL_START_THR_MAX);
++		if (start >= end)
++			end = min(start + 5, CHARGE_CTRL_END_THR_MAX);
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		end = clamp(val, CHARGE_CTRL_END_THR_MIN, CHARGE_CTRL_END_THR_MAX);
++		if (start >= end)
++			start = max(end - 5, CHARGE_CTRL_START_THR_MIN);
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	WRITE_ONCE(battmgr->info.charge_ctrl_start, start);
++	WRITE_ONCE(battmgr->info.charge_ctrl_end, end);
++	dev_info(battmgr->dev, "charger: limit %d-%d%%%s\n", start, end,
++		 end >= CHARGE_CTRL_END_THR_MAX ? " (off)" : "");
++	qcom_battmgr_oplus_kick(battmgr, 0);
++
++	return 0;
++}
++
++static void qcom_battmgr_oplus_policy(struct qcom_battmgr *battmgr, int temp)
++{
++	unsigned int type = battmgr->usb.adap_type;
++	unsigned int target, fcc, icl = OPLUS_ICL_SDP_UA;
++	int band = battmgr->oplus_band;
++	bool want_9v;
++	int aicl_mv, vbus = 0;
++	int i;
++
++	if (battmgr->oplus_override_ua)
++		target = battmgr->oplus_override_ua;
++	else
++		target = qcom_battmgr_oplus_type_icl(type);
++
++	/* never above what the source advertises, when the firmware reports it */
++	if (battmgr->usb.current_max >= OPLUS_ICL_SDP_UA &&
++	    battmgr->usb.current_max < target)
++		target = battmgr->usb.current_max;
++
++	/* bands 4 and 5 are stock's screen-on caps; the warm and hot caps always apply */
++	if ((band != OPLUS_BAND_LED_WARM && band != OPLUS_BAND_LED_HIGH) || READ_ONCE(oplus_screen_on))
++		target = min(target, oplus_band_icl_cap_ua[band]);
++
++	want_9v = oplus_pd_9v && qcom_battmgr_oplus_is_pd(type) &&
++		  band < OPLUS_BAND_WARM && !battmgr->oplus_9v_failed;
++	if (want_9v != battmgr->oplus_9v)
++		battmgr->oplus_9v = qcom_battmgr_oplus_set_pdo(battmgr, want_9v);
++
++	/* battery charge current before the AICL run, so the run sees the load */
++	battmgr->oplus_fw_fcc_ua = 0;
++	battmgr->oplus_fw_fcc_max_ua = 0;
++	qcom_battmgr_oplus_req(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_CHG_CTRL_LIM, 0);
++	qcom_battmgr_oplus_req(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_CHG_CTRL_LIM_MAX, 0);
++	fcc = (battmgr->oplus_9v ? oplus_band_fcc_9v_ma : oplus_band_fcc_ma)[band] * 1000;
++	if (battmgr->oplus_fw_fcc_max_ua >= 100000 && fcc > battmgr->oplus_fw_fcc_max_ua)
++		fcc = battmgr->oplus_fw_fcc_max_ua;
++	/* charge limit reached: the charger runs the phone, the battery gets nothing */
++	if (battmgr->oplus_limit_hold)
++		fcc = 0;
++	qcom_battmgr_oplus_set_fcc(battmgr, fcc);
++
++	aicl_mv = battmgr->oplus_9v ? OPLUS_AICL_9V_MV : OPLUS_AICL_5V_MV;
++
++	/* software AICL like stock: step up, back off when VBUS sags */
++	qcom_battmgr_oplus_set_icl(battmgr, icl);
++	for (i = 1; i < ARRAY_SIZE(qcom_battmgr_oplus_icl_steps); i++) {
++		unsigned int step = qcom_battmgr_oplus_icl_steps[i];
++
++		if (step > target)
++			break;
++		if (qcom_battmgr_oplus_set_icl(battmgr, step))
++			break;
++		msleep(100);
++		vbus = qcom_battmgr_oplus_vbus_mv(battmgr);
++		if (vbus < aicl_mv) {
++			icl = qcom_battmgr_oplus_icl_steps[i > 1 ? i - 2 : 0];
++			qcom_battmgr_oplus_set_icl(battmgr, icl);
++			break;
++		}
++		icl = step;
++	}
++
++	dev_info(battmgr->dev,
++		 "charger: adap_type %u usb_type %u max %u uA temp %d band %d: %s ICL %u uA (target %u%s), VBUS %d mV, FCC %u uA (was %u, max %u)\n",
++		 type, battmgr->usb.usb_type, battmgr->usb.current_max, temp, band,
++		 battmgr->oplus_9v ? "9 V" : "5 V", battmgr->oplus_icl_ua, target,
++		 battmgr->oplus_override_ua ? ", override" : "", vbus,
++		 battmgr->oplus_fcc_ua, battmgr->oplus_fw_fcc_ua, battmgr->oplus_fw_fcc_max_ua);
++}
++
++static void qcom_battmgr_oplus_input_resume(struct qcom_battmgr *battmgr, const char *why)
++{
++	WRITE_ONCE(oplus_suspend_until_ns, 0);
++	/* stock's order at init: unsuspend, then the 500 mA default, then the policy */
++	qcom_battmgr_oplus_set_icl(battmgr, OPLUS_ICL_UNSUSPEND);
++	qcom_battmgr_oplus_set_icl(battmgr, OPLUS_ICL_SDP_UA);
++	battmgr->oplus_active = false;
++	qcom_battmgr_oplus_kick(battmgr, 1000);
++	dev_warn(battmgr->dev, "charger: input back on (%s)\n", why);
++}
++
++static int qcom_battmgr_oplus_input_suspend(struct qcom_battmgr *battmgr, unsigned int secs)
++{
++	int ret;
++
++	if (!battmgr->oplus)
++		return -ENODEV;
++	if (!battmgr->service_up)
++		return -EAGAIN;
++	if (!secs) {
++		if (READ_ONCE(oplus_suspend_until_ns))
++			qcom_battmgr_oplus_input_resume(battmgr, "released");
++		return 0;
++	}
++	if (!battmgr->usb.online)
++		return -ENODEV;
++
++	ret = qcom_battmgr_oplus_set_icl(battmgr, OPLUS_ICL_SUSPEND);
++	if (ret)
++		return ret;
++	WRITE_ONCE(oplus_suspend_until_ns, ktime_get_boottime_ns() + (u64)secs * NSEC_PER_SEC);
++	dev_warn(battmgr->dev, "charger: input suspended for %u s, the battery runs the phone\n", secs);
++	mod_delayed_work(system_long_wq, &battmgr->oplus_work,
++			 msecs_to_jiffies(min_t(unsigned int, secs * 1000, OPLUS_SUSPEND_POLL_MS)));
++
++	return 0;
++}
++
++/* One pass while the input is suspended; true while it stays suspended */
++static bool qcom_battmgr_oplus_suspended(struct qcom_battmgr *battmgr)
++{
++	u64 until = READ_ONCE(oplus_suspend_until_ns);
++
++	if (!until)
++		return false;
++	if (ktime_get_boottime_ns() >= until) {
++		qcom_battmgr_oplus_input_resume(battmgr, "time is up");
++		return false;
++	}
++	if (!qcom_battmgr_oplus_req(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_CAPACITY, 0) &&
++	    battmgr->status.percent < OPLUS_SUSPEND_MIN_PCT) {
++		qcom_battmgr_oplus_input_resume(battmgr, "battery under the floor");
++		return false;
++	}
++	mod_delayed_work(system_long_wq, &battmgr->oplus_work,
++			 msecs_to_jiffies(OPLUS_SUSPEND_POLL_MS));
++	return true;
++}
++
++static void qcom_battmgr_oplus_worker(struct work_struct *work)
++{
++	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
++						    struct qcom_battmgr, oplus_work);
++	bool full = xchg(&battmgr->oplus_full, false);
++	int band, temp, vbus;
++
++	if (!battmgr->service_up)
++		return;
++
++
++	/* a suspended input may read as offline: the deadline, not the plug, ends it */
++	if (qcom_battmgr_oplus_suspended(battmgr))
++		return;
++
++	if (qcom_battmgr_oplus_req(battmgr, BATTMGR_USB_PROPERTY_GET, USB_ONLINE, 0))
++		return;
++
++
++	if (!battmgr->usb.online) {
++		if (battmgr->oplus_active) {
++			/* start the next plug from the firmware default */
++			qcom_battmgr_oplus_set_icl(battmgr, OPLUS_ICL_SDP_UA);
++			dev_info(battmgr->dev, "charger: unplugged\n");
++		}
++		battmgr->oplus_active = false;
++		battmgr->oplus_9v = false;
++		battmgr->oplus_9v_failed = false;
++		battmgr->oplus_override_ua = 0;
++		return;
++	}
++
++	if (qcom_battmgr_oplus_req(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_TEMP, 0))
++		goto again;
++	temp = battmgr->status.temperature;
++
++	/* charge limit: hold the battery charge current at 0 from the end threshold down to the start */
++	if (!qcom_battmgr_oplus_req(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_CAPACITY, 0)) {
++		unsigned int pct = battmgr->status.percent;
++		unsigned int end = READ_ONCE(battmgr->info.charge_ctrl_end);
++		unsigned int start = READ_ONCE(battmgr->info.charge_ctrl_start);
++		bool hold = battmgr->oplus_limit_hold;
++
++		if (end >= CHARGE_CTRL_END_THR_MAX)
++			hold = false;
++		else if (pct >= end)
++			hold = true;
++		else if (pct <= start)
++			hold = false;
++		if (hold != battmgr->oplus_limit_hold) {
++			dev_info(battmgr->dev, "charger: level %u%%, limit %u-%u%%: battery charging %s\n",
++				 pct, start, end, hold ? "paused" : "resumed");
++			battmgr->oplus_limit_hold = hold;
++			full = true;
++		}
++	}
++
++	band = qcom_battmgr_oplus_band(temp, battmgr->oplus_active ? battmgr->oplus_band : -1);
++	if (band != battmgr->oplus_band) {
++		if (battmgr->oplus_active)
++			dev_info(battmgr->dev, "charger: battery temp %d, band %d -> %d\n",
++				 temp, battmgr->oplus_band, band);
++		battmgr->oplus_band = band;
++		full = true;
++	}
++
++	if (full || !battmgr->oplus_active) {
++		if (qcom_battmgr_oplus_req(battmgr, BATTMGR_USB_PROPERTY_GET, USB_ADAP_TYPE, 0) ||
++		    qcom_battmgr_oplus_req(battmgr, BATTMGR_USB_PROPERTY_GET, USB_TYPE, 0) ||
++		    qcom_battmgr_oplus_req(battmgr, BATTMGR_USB_PROPERTY_GET, USB_CURR_MAX, 0))
++			goto again;
++		if (!battmgr->oplus_active)	/* every plug and boot starts unsuspended, as stock's init */
++			qcom_battmgr_oplus_set_icl(battmgr, OPLUS_ICL_UNSUSPEND);
++		qcom_battmgr_oplus_policy(battmgr, temp);
++		battmgr->oplus_active = true;
++		power_supply_changed(battmgr->usb_psy);
++	} else if (battmgr->oplus_icl_ua > OPLUS_ICL_SDP_UA) {
++		/* the source sags under load: one step down */
++		vbus = qcom_battmgr_oplus_vbus_mv(battmgr);
++		if (vbus >= 0 && vbus < (battmgr->oplus_9v ? OPLUS_AICL_9V_MV : OPLUS_AICL_5V_MV)) {
++			int i;
++
++			for (i = ARRAY_SIZE(qcom_battmgr_oplus_icl_steps) - 1; i > 0; i--)
++				if (qcom_battmgr_oplus_icl_steps[i] < battmgr->oplus_icl_ua)
++					break;
++			dev_info(battmgr->dev, "charger: VBUS %d mV, ICL down to %u uA\n",
++				 vbus, qcom_battmgr_oplus_icl_steps[i]);
++			qcom_battmgr_oplus_set_icl(battmgr, qcom_battmgr_oplus_icl_steps[i]);
++		}
++	}
++
++again:
++	mod_delayed_work(system_long_wq, &battmgr->oplus_work,
++			 msecs_to_jiffies(OPLUS_POLL_MS));
++}
++
++static void qcom_battmgr_oplus_forget(void *data)
++{
++	if (READ_ONCE(oplus_battmgr) == data)
++		WRITE_ONCE(oplus_battmgr, NULL);
++}
++
+ static void qcom_battmgr_enable_worker(struct work_struct *work)
+ {
+ 	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr, enable_work);
+@@ -1650,6 +2338,11 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
+ 	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
+ 	if (ret)
+ 		dev_err(battmgr->dev, "failed to request power notifications\n");
++
++	/* a charger may already be attached at boot or after an ADSP restart */
++	if (battmgr->oplus) {
++		qcom_battmgr_oplus_kick(battmgr, 5000);
++	}
+ }
+ 
+ static void qcom_battmgr_pdr_notify(void *priv, int state)
+@@ -1667,6 +2360,8 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
+ }
+ 
+ static const struct of_device_id qcom_battmgr_of_variants[] = {
++	{ .compatible = "oneplus,sm8475-pmic-glink",
++	  .data = (void *)(QCOM_BATTMGR_SM8350 | QCOM_BATTMGR_OPLUS) },
+ 	{ .compatible = "qcom,glymur-pmic-glink", .data = (void *)QCOM_BATTMGR_X1E80100 },
+ 	{ .compatible = "qcom,kaanapali-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8550 },
+ 	{ .compatible = "qcom,sc8180x-pmic-glink", .data = (void *)QCOM_BATTMGR_SC8280XP },
+@@ -1708,10 +2403,15 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 	init_completion(&battmgr->ack);
+ 
+ 	match = of_match_device(qcom_battmgr_of_variants, dev->parent);
+-	if (match)
+-		battmgr->variant = (unsigned long)match->data;
+-	else
++	if (match) {
++		unsigned long data = (unsigned long)match->data;
++
++		battmgr->variant = data & ~QCOM_BATTMGR_OPLUS;
++		/* OnePlus charger firmware: the AP sets the input limit and more */
++		battmgr->oplus = data & QCOM_BATTMGR_OPLUS;
++	} else {
+ 		battmgr->variant = QCOM_BATTMGR_SM8350;
++	}
+ 	if (battmgr->variant == QCOM_BATTMGR_SM8350)
+ 		battmgr->unit = QCOM_BATTMGR_UNIT_mAh;
+ 
+@@ -1720,6 +2420,12 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 		return dev_err_probe(dev, ret,
+ 				     "failed to init battery charge control thresholds\n");
+ 
++	/* OnePlus: no charge limit until userspace sets one (phone-idled restores it at boot) */
++	if (battmgr->oplus && !battmgr->info.charge_ctrl_end) {
++		battmgr->info.charge_ctrl_start = CHARGE_CTRL_START_THR_MAX;
++		battmgr->info.charge_ctrl_end = CHARGE_CTRL_END_THR_MAX;
++	}
++
+ 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+ 	    battmgr->variant == QCOM_BATTMGR_X1E80100) {
+ 		if (battmgr->variant == QCOM_BATTMGR_X1E80100)
+@@ -1749,6 +2455,8 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 	} else {
+ 		if (battmgr->variant == QCOM_BATTMGR_SM8550)
+ 			psy_desc = &sm8550_bat_psy_desc;
++		else if (battmgr->oplus)
++			psy_desc = &oplus_bat_psy_desc;
+ 		else
+ 			psy_desc = &sm8350_bat_psy_desc;
+ 
+@@ -1780,6 +2488,22 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 	if (IS_ERR(battmgr->client))
+ 		return PTR_ERR(battmgr->client);
+ 
++	/* after the client, so devres cancels it before the client goes away */
++	ret = devm_delayed_work_autocancel(dev, &battmgr->oplus_work,
++					   qcom_battmgr_oplus_worker);
++	if (ret)
++		return ret;
++
++	if (battmgr->oplus) {
++
++
++		ret = devm_add_action_or_reset(dev, qcom_battmgr_oplus_forget, battmgr);
++		if (ret)
++			return ret;
++
++		WRITE_ONCE(oplus_battmgr, battmgr);
++	}
++
+ 	pmic_glink_client_register(battmgr->client);
+ 
+ 	return 0;
+-- 
+2.50.1 (Apple Git-155)
+

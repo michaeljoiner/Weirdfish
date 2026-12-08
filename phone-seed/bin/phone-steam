@@ -1,0 +1,116 @@
+#!/bin/sh
+# phone-steam: Steam in Big Picture (the Steam Deck style interface). The "Steam" tile runs this.
+#   phone-steam            start Steam, or show it when it already runs
+#   phone-steam --desktop  this time the desktop client window
+#   phone-steam --bigpicture  this time Big Picture
+# Which one by default: ui= in ~/.config/phone-steam/steam.conf, "bigpicture" (default, finger
+# sized) or "desktop". movie=on there keeps Valve's startup movie (default: a blank one, so the
+# library shows sooner). Some games pick controller mode and ignore the mouse (touch) while Steam is
+# in Big Picture (Clicker Heroes does); those need the desktop client or a gamepad. docs/STEAM.md.
+# Environment (all optional):
+#   PHONE_STEAM_GAMESCOPE=1  run inside a nested gamescope window (frame limiter, game scaling)
+#   PHONE_STEAM_CPUS=4-6     CPUs the client and its games may use (SM8475: 0-3 A510, 4-6 A710,
+#                            7 X2). Default 4-6: off the little cores and off the X2, which runs
+#                            hottest (a Proton first start peaked at 85 C on 4-7, 78 C on 4-6).
+#                            4-7 for the most speed, "" for no pinning.
+#   PHONE_STEAM_FPS=60       gamescope frame limit (only with PHONE_STEAM_GAMESCOPE=1)
+#
+# The client is Valve's native arm64 build (package `steam`, built by phone-steam-setup native).
+# x86 games run through Valve's FEX tool, which needs the x86 root at /usr/share/guestos/fex-mesa
+# (`sudo phone-steam-setup fex`); Windows games through Proton. See docs/STEAM.md.
+sconf=${XDG_CONFIG_HOME:-$HOME/.config}/phone-steam/steam.conf
+ui=$(sed -n 's/^ui=//p' "$sconf" 2>/dev/null | tail -1)
+case "${1:-}" in
+  --desktop) ui=desktop; shift ;;
+  --bigpicture) ui=bigpicture; shift ;;
+esac
+mode=-gamepadui
+[ "$ui" = desktop ] && mode=
+
+# The owner asked for Steam just now: the shell may follow its next window off the home screen
+# (evict_from_home in shell/phone-shell.py). A window Steam maps by itself later (Big Picture coming
+# back after a game was swiped away) is moved off home without taking the screen.
+touch "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-steam.shown" 2>/dev/null
+
+# One Steam only: ask the running one to show Big Picture (or the library) instead.
+if pgrep -u "$(id -u)" -x steam >/dev/null 2>&1 || pgrep -u "$(id -u)" -f steamrtarm64/steam >/dev/null 2>&1; then
+  if [ -n "$mode" ]; then exec steam steam://open/bigpicture; else exec steam steam://open/main; fi
+fi
+
+# The x86 links Valve's steam.sh makes and the arm64 launcher (/usr/bin/steam) does not: x86 games and
+# x86 Proton load the Steam API from ~/.steam/sdk32 and sdk64 (omarchy-pkgs issue 973, "Gap 2").
+sroot=$(readlink -e "$HOME/.steam/steam" 2>/dev/null || echo "$HOME/.local/share/Steam")
+if [ -d "$sroot/linux64" ]; then
+  mkdir -p "$HOME/.steam"
+  ln -sfn "$sroot/linux32" "$HOME/.steam/sdk32"; ln -sfn "$sroot/linux64" "$HOME/.steam/sdk64"
+  ln -sfn "$sroot/ubuntu12_32" "$HOME/.steam/bin32"; ln -sfn "$sroot/ubuntu12_64" "$HOME/.steam/bin64"
+fi
+
+# Big Picture plays Valve's 6 s startup movie before it shows the library, even when the library is ready sooner.
+# A 0.1 s blank movie in Steam's own override folder (config/uioverrides/movies, which the UI checks first) let the
+# library show at 8.7 s instead of 11.7 s after the tap (2026-11-03). movie=on in steam.conf keeps Valve's movie.
+mov=$(sed -n 's/^movie=//p' "$sconf" 2>/dev/null | tail -1)
+ov="$sroot/config/uioverrides/movies/bigpicture_startup.webm"; blank="$HOME/phone/share/steam/startup-blank.webm"
+if [ "$mov" = on ]; then
+  cmp -s "$ov" "$blank" 2>/dev/null && rm -f "$ov"
+elif [ -f "$blank" ] && [ ! -e "$ov" ]; then   # a movie the owner put there stays
+  mkdir -p "${ov%/*}" && cp "$blank" "$ov"
+fi
+
+# Every installed game without launch options gets ~/phone/bin/phone-steam-run (gamescope, scaling,
+# frame cap). Steam is not running here, which the edit needs; games the owner set by hand are kept.
+[ -x "$HOME/phone/bin/phone-steam-games" ] && "$HOME/phone/bin/phone-steam-games" set all --only-empty >/dev/null 2>&1
+
+# No hardware video decode in Steam's web views (Settings > Interface, "Enable hardware video decoding": the registry
+# key H264HWAccel). CEF's V4L2 decode of Big Picture's own VP9 clips (the startup movie, the throbber) stalls on iris
+# here: the decoder's poller spun at POLLIN with nothing to dequeue, two decoders used about 90% of a core each for
+# 40 s after every start, the whole client about 380%, and the library showed only a spinner (2026-11-03, kernel #171).
+# Games and Remote Play keep their own decoders. PHONE_STEAM_CEF_V4L2=1 leaves the setting alone (to retest iris).
+[ "${PHONE_STEAM_CEF_V4L2:-0}" = 1 ] || "$HOME/phone/bin/phone-steam-games" reg H264HWAccel 0 >/dev/null 2>&1
+
+# Without the x86 root every x86 game exits after a second with no message: say so once.
+if [ ! -f /usr/share/guestos/fex-mesa/graphics_provider.json ] && command -v notify-send >/dev/null 2>&1; then
+  notify-send -a Steam "Steam: x86 games need one more step" "Run: sudo ~/phone/bin/phone-steam-setup fex (2.2 GB download)" 2>/dev/null &
+fi
+
+# Steam checks for these to skip its "unsupported distro" window and use its SteamOS code paths.
+export STEAMOS=1 STEAM_RUNTIME=1
+export SDL_VIDEODRIVER=${SDL_VIDEODRIVER:-wayland,x11}
+# Turnip's dozens-of-ms shader compile stutter is the worst thing on this class of GPU: keep caches big.
+export MESA_SHADER_CACHE_MAX_SIZE=${MESA_SHADER_CACHE_MAX_SIZE:-4G}
+export DXVK_ASYNC=${DXVK_ASYNC:-1}
+# Vulkan: Turnip only. The FEX x86 root also lists llvmpipe (lavapipe) as a second device; a game that picks it
+# renders on the CPU, and every Vulkan start loads LLVM for it.
+export VK_LOADER_DRIVERS_DISABLE=${VK_LOADER_DRIVERS_DISABLE:-*lvp*}
+# hyprland.lua sets xwayland force_zero_scaling, so X clients see the panel's real pixels: the desktop
+# client needs the display scale (Settings > Display size) or it is tiny (Big Picture sizes itself from the window).
+zs=$(hyprctl getoption xwayland:force_zero_scaling 2>/dev/null | sed -n 's/^ *bool: //p; s/^ *int: //p' | head -1)
+sc=$(hyprctl -j monitors 2>/dev/null | jq -r '.[0].scale // empty' 2>/dev/null)
+case "$zs" in true|1) export STEAM_FORCE_DESKTOPUI_SCALING=${STEAM_FORCE_DESKTOPUI_SCALING:-${sc:-2.4}} ;;
+  *) export STEAM_FORCE_DESKTOPUI_SCALING=${STEAM_FORCE_DESKTOPUI_SCALING:-} ;; esac
+
+# -noverifyfiles: the bootstrapper skips checksumming every client executable at each start (4 s here, 2026-11-03);
+# updates are still checked and installed.
+cmd="steam -noverifyfiles $mode $*"
+if [ "${PHONE_STEAM_GAMESCOPE:-0}" = 1 ] && command -v gamescope >/dev/null 2>&1; then
+  geo=$(hyprctl -j monitors 2>/dev/null | jq -r '.[0] | "\(.width) \(.height)"' 2>/dev/null)
+  w=${geo% *}; h=${geo#* }; [ -n "$w" ] || { w=2412; h=1080; }
+  # Landscape for a game: the larger side is the width.
+  [ "$h" -gt "$w" ] && { t=$w; w=$h; h=$t; }
+  cmd="gamescope -f -W $w -H $h -r ${PHONE_STEAM_FPS:-60} -- $cmd -steamos3 -steampal -steamdeck"
+fi
+cpus=${PHONE_STEAM_CPUS-4-6}
+[ -n "$cpus" ] && command -v taskset >/dev/null 2>&1 && cmd="taskset -c $cpus $cmd"
+
+# Touch as a mouse while a game has the screen (Proton games ignore touch, gamescope takes none), the
+# edge gestures and the way out of a game, and an "idle" inhibitor only while a game is in front.
+# Its own unit, outside the app scope phone-memd freezes; it exits with this PID (exec keeps it).
+if [ "${PHONE_STEAM_TOUCH:-1}" = 1 ] && [ -x "$HOME/phone/bin/phone-steam-touch" ]; then
+  systemctl --user stop phone-steam-touch 2>/dev/null
+  systemd-run --user --collect --quiet --unit=phone-steam-touch "$HOME/phone/bin/phone-steam-touch" --pid $$ 2>/dev/null
+fi
+
+# No inhibitor for Steam itself (until 2026-10-17 it held idle:sleep for its whole life, so the screen
+# never timed out and the phone never slept while Steam sat in the background). Off screen phone-memd
+# freezes it like any app; a download pauses until Steam is back in front.
+exec sh -c "exec $cmd"

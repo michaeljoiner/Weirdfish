@@ -1,0 +1,12 @@
+--- a/storage.c
++++ b/storage.c
+@@ -42,6 +42,9 @@
+ 	{ "/boot/modem_study", "modem_study", "study" },
+ 	{ "/boot/modem_tunning", "modem_tunning", "tunning" },
+ 	{ "/boot/modem_tng", "modem_tng", "tunning" },
++	/* OnePlus/OPLUS modem NV backups; the modem stalls without them */
++	{ "/oem/nvbk/static", "oplusstanvbk_a", "oplusstanvbk_a" },
++	{ "/oem/nvbk/dynamic", "oplusdycnvbk", "oplusdycnvbk" },
+ 	{}
+ };
+ 

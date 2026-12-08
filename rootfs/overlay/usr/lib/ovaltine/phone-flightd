@@ -1,0 +1,704 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""phone-flightd: an on-phone flight recorder that survives freezes (board #119).
+
+The phone's freezes end in a watchdog reset that wipes or corrupts RAM, so nothing in memory survives (pstore has
+never held a record). This daemon streams a small set of tracepoints (GPU submits, preemption, fenced writes and
+frequency, runtime PM, interrupts, secure calls) from a private tracefs instance into gzip files on disk, with a
+sync flush and fdatasync about once a second while events flow. A freeze loses at most the last second.
+
+At start it checks the previous boot's recording: when its last file has no clean-stop line, that boot ended in a
+crash, and its last two files plus the journal tail and the reset reason go to /var/lib/phone-crash/<boot>/
+(the last 10 crashes are kept). #158: power:suspend_resume is recorded too (the phases of every completed suspend,
+read after the thaw), and the sleep hook's fsynced stamp (DIR/sleep-state, "pre" or "post") says whether the crash
+came between "pre" and the thaw: record.json "sleep" is "suspend" then, "awake" after a "post", null without a stamp.
+
+#154 (staged 2026-11-15, UNTESTED on a phone): three additions for the last seconds before a freeze.
+- sched_switch for tasks that go into uninterruptible sleep (prev_state == 2) is recorded: who started waiting.
+- A "FLIGHTD psi" line (run queue, stall totals from /proc/pressure) goes in with each sync while events flow.
+- A second instance, kbark, records every sched_switch and sched_waking into a small ring that nobody reads, and
+  kernel.ftrace_dump_on_oops is set to "kflightd,kbark": when the watchdog bark panics, the kernel prints both
+  rings on the serial console, i.e. the events this daemon had not written yet and the last scheduling on every CPU.
+
+#159 (staged 2026-11-15, UNTESTED on a phone): markers for the two kinds of watchdog reset seen so far.
+- Audio power steps (asoc DAPM events: every widget that powers up or down, bias level changes) are recorded, and a
+  batch that holds one is synced at once instead of within a second. The 11-09 freeze came inside the unsynced
+  second after a PipeWire stop, so the record could not say which step it was.
+- watchdog_ping is recorded (systemd pings every 10 s), and when the last ping is more than 12 s old a
+  "FLIGHTD wdt-late" line says what PID 1 is doing (state, CPU times, kernel stack). On 11-14 the system was alive
+  and PID 1 sat in a daemon-reload until the bark.
+
+#194 (live since 2026-11-20 on kernel #190 with 0187, #249): a display watchdog. On 11-14 the DPU wedged at runtime
+(frame done and kickoff timeouts, ctl reset failure) for 19 minutes and nothing power cycled it. The dpu timeout
+tracepoints above already come through this loop; when they keep coming with the screen on (DISP_EPISODES episodes
+within DISP_WINDOW_S), the daemon starts phone-display-recover, which asks the panel for a full power cycle (sysfs
+"recover", kernel patch 0187) and turns the screen off and on through the shell, so the MDSS, the DPU, the DSI host
+and the panel all come back from their own reset. At most one recovery per DISP_GAP_S and DISP_MAX per boot.
+DISP_SWITCH holds "on", "off" or "dry" (log the verdict only). Absent defaults to "on" now that 0187 +
+phone-display-recover passed live verification on #190.
+
+Power: no timers while idle. The loop blocks in poll() on trace_pipe and only uses a 1 s timeout while written
+data is not synced yet, so a quiet or suspended phone gets no wakeups from it. No inhibitors, no wake locks.
+Wear: files rotate at 16 MB compressed; the ring keeps 256 MB.
+
+  phone-flightd                       the service (root)
+  phone-flightd --replay FILE --dir D  harness: feed a saved text trace through the same filter and writer
+"""
+import gzip, os, resource, select, shutil, signal, subprocess, sys, time, zlib
+
+DIR = "/var/lib/phone-flight"
+CRASH = "/var/lib/phone-crash"
+INST = "/sys/kernel/tracing/instances/kflightd"
+BARK = "/sys/kernel/tracing/instances/kbark"      # never read; dumped by the kernel at a panic
+BARK_KB = 16              # per CPU: about 250 events each, 2000 lines on the console at a bark
+BARK_EVENTS = ["sched/sched_switch", "sched/sched_waking"]
+DUMP_SYSCTL = "/proc/sys/kernel/ftrace_dump_on_oops"
+CHUNK = 16 << 20          # compressed bytes per file
+RING = 256 << 20          # compressed bytes kept in DIR
+KEEP_CRASHES = 10
+SYNC_S = 1.0
+BATCH_S = 0.25          # idle gap between drains while events flow
+STAT_S = 600
+ENV_S = 20             # the temperatures, battery and CPU clock line, while events flow (60 until 11-15, #159)
+CLEAN = b"FLIGHTD clean stop"
+_datasync = getattr(os, "fdatasync", os.fsync)   # the Mac harness has no fdatasync
+
+EVENTS = [
+    "drm_msm_gpu/msm_gpu_submit_flush", "drm_msm_gpu/msm_gpu_preemption_trigger",
+    "drm_msm_gpu/msm_gpu_preemption_irq", "drm_msm_gpu/msm_gpu_fenced_write",
+    "drm_msm_gpu/msm_gpu_freq_change", "drm_msm_gpu/msm_gmu_freq_change",
+    "drm_msm_gpu/msm_gpu_resume", "drm_msm_gpu/msm_gpu_suspend",
+    "rpm/rpm_status", "irq/irq_handler_entry", "interconnect/icc_set_bw",
+    "regulator/regulator_enable", "regulator/regulator_disable",
+    "thermal/thermal_zone_trip", "qcom_scm/scm_smc_request", "qcom_scm/scm_smc_done",
+    "power/suspend_resume",
+    # #154: only switches where the task that leaves the CPU goes into uninterruptible sleep (see FILTERS)
+    "sched/sched_switch",
+    # display (board task #119, staged 2026-11-14, UNTESTED on a phone): the 23:15 display fault that night left
+    # no display events in the trace. These fire only on a fault or a panel on/off, never per frame.
+    "dpu/dpu_enc_frame_done_timeout", "dpu/dpu_enc_wait_event_timeout", "dpu/dpu_enc_phys_cmd_pdone_timeout",
+    "dpu/dpu_enc_underrun_cb", "dpu/dpu_enc_enable", "dpu/dpu_enc_disable",
+    # #159: audio power steps (a handful of lines per stream open or close, none while a stream just runs) and the
+    # watchdog pings (one line per 10 s)
+    "asoc/snd_soc_dapm_start", "asoc/snd_soc_dapm_done", "asoc/snd_soc_dapm_widget_power",
+    "asoc/snd_soc_dapm_widget_event_start", "asoc/snd_soc_dapm_widget_event_done",
+    "asoc/snd_soc_bias_level_start", "asoc/snd_soc_bias_level_done",
+    "watchdog/watchdog_ping", "watchdog/watchdog_start", "watchdog/watchdog_stop",
+]
+URGENT = (b" snd_soc_dapm_", b" snd_soc_bias_level_")   # sync a batch that holds one of these at once
+PING = b" watchdog_ping:"
+WDT_LATE_S = 12.0       # systemd pings every RuntimeWatchdogSec / 2 = 10 s
+WDT_LATE_EVERY_S = 2.0
+SLEEP_STATE = "sleep-state"   # written by the system-sleep hook phone-resume
+FILTERS = {
+    "sched/sched_switch": "prev_state == 2",
+    "rpm/rpm_status": 'name != "a600000.usb" && !(name ~ "genpd:*cpu*")',
+    # the per-packet, per-tick and per-IPI interrupts, plus DP_EXT_IRQ (~500/s with nothing attached) and the
+    # storage interrupt our own writes cause
+    "irq/irq_handler_entry": 'name != "IPI" && name != "arch_timer" && name != "dwc3" && name != "arch_mem_timer"'
+        ' && name != "glink-smem" && name != "ipcc_0" && name != "gpu-irq" && name != "msm" && name != "ufshcd"'
+        ' && name != "DP_EXT_IRQ" && name != "ce2" && !(name ~ "dcvsh*") && !(name ~ "*pmu")',
+    # bandwidth votes, minus the storage controller's (our own writes cause them)
+    "interconnect/icc_set_bw": 'dev != "1d84000.ufshc"',
+}
+# #194 display watchdog (see the docstring)
+DISP_ERR = (b" dpu_enc_frame_done_timeout:", b" dpu_enc_phys_cmd_pdone_timeout:")
+DISP_EPISODE_S = 5.0     # timeouts closer together than this are one episode (one stuck kickoff logs several)
+DISP_EPISODES = 3
+DISP_WINDOW_S = 120.0    # 11-14: an episode every 10 to 40 s, so three come within two minutes
+DISP_SETTLE_S = 10.0     # no verdicts this soon after a screen on or off (dpu_enc_enable/disable): a panel power-on
+DISP_GAP_S = 300.0       #   can time out a frame or two by itself
+DISP_MAX = 3
+DISP_SWITCH = "/var/lib/phone-flight/display-recover"
+DISP_HELPER = "/usr/lib/ovaltine/phone-display-recover"
+DISP_DPMS = "/sys/class/drm"
+
+# the same selection as text, for --replay of a Mac recorder file (which recorded more events)
+KEEP = tuple((" " + e.split("/")[1] + ":").encode() for e in EVENTS)
+DROP_IRQ = (b"name=DP_EXT_IRQ", b"name=ufshcd", b"name=ce2", b"name=dcvsh", b"pmu\n", b"dev=1d84000.ufshc")
+
+
+def boot_id():
+    try:
+        return open("/proc/sys/kernel/random/boot_id").read().strip()
+    except OSError:
+        return "harness"
+
+
+class Writer:
+    """gzip files <boot8>-<seq>.gz in DIR, rotated at CHUNK, ring-pruned to RING."""
+
+    def __init__(self, d, boot):
+        self.d, self.boot, self.seq = d, boot[:8], 0
+        self.f = self.z = None
+        self.raw = self.out = self.lines = 0
+        self.unsynced = False
+        self.last_sync = time.monotonic()
+        os.makedirs(d, exist_ok=True)
+        # a restart within the same boot continues the numbering: never reopen (and truncate) an earlier file
+        for n in os.listdir(d):
+            if n.startswith(self.boot + "-") and n.endswith(".gz"):
+                try:
+                    self.seq = max(self.seq, int(n[len(self.boot) + 1:-3]))
+                except ValueError:
+                    pass
+        self.open()
+
+    def open(self):
+        self.seq += 1
+        self.path = os.path.join(self.d, "%s-%04d.gz" % (self.boot, self.seq))
+        self.f = open(self.path, "xb")
+        self.z = zlib.compressobj(6, zlib.DEFLATED, 31)
+        self.size = 0
+        self.prune()
+
+    def put(self, data, nlines=0):
+        self.raw += len(data); self.lines += nlines
+        b = self.z.compress(data)
+        if b:
+            self.f.write(b); self.size += len(b); self.out += len(b)
+        self.unsynced = True
+
+    def sync(self):
+        b = self.z.flush(zlib.Z_SYNC_FLUSH)
+        self.f.write(b); self.size += len(b); self.out += len(b)
+        self.f.flush(); _datasync(self.f.fileno())
+        self.unsynced = False
+        self.last_sync = time.monotonic()
+        if self.size >= CHUNK:
+            self.close(); self.open()
+
+    def close(self, trailer=b""):
+        if trailer:
+            self.put(trailer)
+        self.f.write(self.z.flush(zlib.Z_FINISH)); self.f.flush(); _datasync(self.f.fileno()); self.f.close()
+
+    def prune(self):
+        files = sorted((os.path.join(self.d, n) for n in os.listdir(self.d) if n.endswith(".gz")),
+                       key=os.path.getmtime)
+        total = sum(os.path.getsize(p) for p in files)
+        while files and total > RING - CHUNK:
+            p = files.pop(0)
+            total -= os.path.getsize(p)
+            os.unlink(p)
+
+
+def gz_tail(path, n):
+    """The last n bytes of a gzip file that may end mid-stream (a crash): decompress up to the last flush point."""
+    d = zlib.decompressobj(31)
+    out = bytearray()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            try:
+                out += d.decompress(b)
+            except zlib.error:
+                break
+            if len(out) > 4 * n:
+                del out[:len(out) - n]
+    return bytes(out[-n:])
+
+
+def collect(d, crash, now_boot):
+    """Save the previous boot's last files when it did not stop cleanly."""
+    files = sorted((n for n in os.listdir(d) if n.endswith(".gz") and not n.startswith(now_boot[:8])),
+                   key=lambda n: os.path.getmtime(os.path.join(d, n))) if os.path.isdir(d) else []
+    if not files:
+        return None
+    prev = files[-1].split("-")[0]
+    mine = [n for n in files if n.startswith(prev + "-")]
+    last = os.path.join(d, mine[-1])
+    if CLEAN in gz_tail(last, 4096):
+        return None
+    dest = os.path.join(crash, "%s-%s" % (time.strftime("%Y%m%d-%H%M%S", time.localtime(os.path.getmtime(last))), prev))
+    if os.path.isdir(dest):
+        return None
+    os.makedirs(dest)
+    for n in mine[-2:]:
+        p = os.path.join(d, n)
+        try:
+            os.link(p, os.path.join(dest, n))     # the ring may prune the original; the link keeps the data
+        except OSError:
+            shutil.copy2(p, dest)
+    with open(os.path.join(dest, "last-60s.txt"), "wb") as f:
+        tail = gz_tail(last, 8 << 20)
+        try:
+            end = float(tail.rsplit(b"\n", 2)[-2].split(b": ", 1)[0].split()[-1])
+            keep = [l for l in tail.split(b"\n") if _ts(l) is None or _ts(l) >= end - 60]
+            f.write(b"\n".join(keep))
+        except (IndexError, ValueError):
+            f.write(tail)
+    full = prev_boot_id(os.path.join(d, mine[0]))
+    full = full.replace("-", "") if full else "-1"      # journalctl -b wants the 128-bit id without dashes
+    outs = {}
+    for name, cmd in (("journal-tail.txt", ["journalctl", "-b", full, "-n", "300", "--no-pager", "-o", "short-iso-precise"]),
+                      ("reset-reason.txt", ["journalctl", "-b", "0", "-u", "ovaltine-reset-reason", "--no-pager", "-o", "cat"])):
+        try:
+            outs[name] = subprocess.run(cmd, capture_output=True, timeout=30).stdout
+            open(os.path.join(dest, name), "wb").write(outs[name])
+        except (OSError, subprocess.SubprocessError):
+            outs[name] = b""
+    sleep = sleep_state(os.path.join(d, SLEEP_STATE), full)
+    if sleep:
+        open(os.path.join(dest, "sleep-state.txt"), "w").write(sleep[1])
+    try:
+        write_record(dest, full, now_boot, tail, outs, sleep[0] if sleep else None)
+    except Exception as e:     # the record is for the Diagnostics page; the evidence above matters more
+        print("record.json failed: %r" % e, flush=True)
+    crashes = sorted(n for n in os.listdir(crash) if n != "app")
+    for old in crashes[:-KEEP_CRASHES]:
+        shutil.rmtree(os.path.join(crash, old), ignore_errors=True)
+    return dest
+
+
+def sleep_state(path, boot):
+    """("suspend" | "awake", the line) when the hook's stamp belongs to boot (32 hex digits, no dashes), else None."""
+    try:
+        line = open(path).read().strip()
+        word, bid = line.split()[:2]
+    except (OSError, ValueError):
+        return None
+    if bid.replace("-", "") != boot or word not in ("pre", "post"):
+        return None
+    return ("suspend" if word == "pre" else "awake"), line + "\n"
+
+
+def prev_boot_id(first_file):
+    """The full boot id from the "FLIGHTD start <boot id> ..." line at the head of a boot's first file."""
+    try:
+        head = zlib.decompressobj(31).decompress(open(first_file, "rb").read(4096), 512)
+        for line in head.split(b"\n"):
+            if line.startswith(b"FLIGHTD start "):
+                return line.split()[2].decode()
+    except (OSError, zlib.error, IndexError):
+        pass
+    return None
+
+
+def classify(reason):
+    """class for the Diagnostics page (#120) from ovaltine-reset-reason's output."""
+    r = reason.decode(errors="replace")
+    xbl = r.split("xbl log, oldest first:", 1)[1].split("\n", 1)[0] if "xbl log, oldest first:" in r else ""
+    marks = [m.strip("[] ") for m in xbl.split("] [")] if xbl.strip() else []
+    pstore = r.split("pstore now:", 1)[1].split("\n", 1)[0] if "pstore now:" in r else ""
+    pon = r.split("pon log:", 1)[1].split("\n", 1)[0] if "pon log:" in r else ""
+    raw = " | ".join(x.strip() for x in ("xbl " + " ".join("[%s]" % m for m in marks[-3:]), "pon" + pon,
+                                         "pstore" + pstore) if x.strip())
+    if "dmesg" in pstore:
+        return "panic", raw
+    if len(marks) >= 2 and "Warm noABL" in marks[-2] and "Hard ABL" in marks[-1]:
+        return "watchdog", raw
+    if "SHUTDOWN" in pon or "UVLO" in r:
+        return "power", raw
+    if "HARD_RESET" in pon:
+        return "hard", raw
+    return "unknown", raw
+
+
+def iso(ts):
+    """2026-11-08T18:33:38.2-08:00 (RFC 3339 offset with a colon)"""
+    z = time.strftime("%z", time.localtime(ts))
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts)) + ".%d" % (int(ts * 10) % 10) + z[:3] + ":" + z[3:]
+
+
+def write_record(dest, boot, now_boot, tail, outs, sleep=None):
+    """record.json in passcode's #120 format (tmp/passcode/diag120/FORMAT.md)."""
+    import json
+    cls, raw = classify(outs.get("reset-reason.txt", b""))
+    jt = outs.get("journal-tail.txt", b"").strip().split(b"\n")
+    ended = jt[-1].split(b" ", 1)[0].decode(errors="replace") if jt and jt[-1] else None
+    env, env_t, end_t = {}, None, None
+    for line in tail.split(b"\n"):
+        t = _ts(line)
+        end_t = t if t is not None else end_t
+        if b"FLIGHTD env " in line:     # written through trace_marker: the trace's own timestamp
+            env = dict(kv.split("=", 1) for kv in line.split(b"FLIGHTD env ", 1)[1].decode().split() if "=" in kv)
+            env_t = t
+    num = lambda k: float(env[k]) if k in env and env[k] not in ("", "na") else None
+    # the trace runs past the journal's last flushed line: prefer the trace's end, placed on the wall clock through
+    # the last env line (wall time and trace time of the same moment)
+    if env.get("wall") and env_t is not None and end_t is not None:
+        ended = iso(float(env["wall"]) + (end_t - env_t))
+    rec = {"v": 1, "kind": "reboot", "boot": boot, "next": now_boot, "ended": ended,
+           "found": iso(time.time()), "class": cls, "reason": raw, "sleep": sleep,
+           "temps": {"cpu": num("cpu"), "gpu": num("gpu"), "batt": num("batt")}, "battery": int(num("cap")) if num("cap") is not None else None,
+           "env_age_s": round(end_t - env_t, 1) if env_t is not None and end_t is not None else None,
+           "power": {"mv": num("mv"), "ma": num("ma"), "mhz": {k[1:]: num(k) for k in sorted(env) if k[:1] == "f" and k[1:].isdigit()}},
+           "running": [], "files": sorted(os.listdir(dest)) + ["record.json"]}
+    with open(os.path.join(dest, "record.json"), "w") as f:
+        json.dump(rec, f, indent=1)
+
+
+def _ts(line):
+    try:
+        return float(line.split(b": ", 1)[0].split()[-1])
+    except (IndexError, ValueError):
+        return None
+
+
+def env_zones():
+    """Thermal zone paths for the env line: CPU and GPU zones (max of each), and the battery's supply."""
+    cpu, gpu = [], []
+    for z in sorted(os.listdir("/sys/class/thermal")):
+        if not z.startswith("thermal_zone"):
+            continue
+        try:
+            t = open("/sys/class/thermal/%s/type" % z).read().strip()
+        except OSError:
+            continue
+        p = "/sys/class/thermal/%s/temp" % z
+        if t.startswith(("cpu", "cpuss")):
+            cpu.append(p)
+        elif t.startswith("gpu"):
+            gpu.append(p)
+    bat = next((os.path.join("/sys/class/power_supply", b) for b in sorted(os.listdir("/sys/class/power_supply"))
+                if b.endswith("-bat") or b == "battery"), None) if os.path.isdir("/sys/class/power_supply") else None
+    return cpu, gpu, bat
+
+
+def env_line(zones):
+    def rd(p, div):
+        try:
+            return "%.1f" % (int(open(p).read()) / div)
+        except (OSError, ValueError):
+            return "na"
+    def mx(ps):
+        v = [x for x in (rd(p, 1000) for p in ps) if x != "na"]
+        return max(v, key=float) if v else "na"
+    cpu, gpu, bat = zones
+    def whole(p, div):
+        v = rd(p, div)
+        return v if v == "na" else "%d" % float(v)
+    # #159: battery voltage (mV) and current (mA, the supply's own sign), and each cpufreq policy's present clock (MHz)
+    pol = "/sys/devices/system/cpu/cpufreq"
+    try:
+        freqs = " ".join("f%s=%s" % (d[6:], whole("%s/%s/scaling_cur_freq" % (pol, d), 1000))
+                         for d in sorted(os.listdir(pol), key=lambda d: int(d[6:]) if d[6:].isdigit() else 99)
+                         if d.startswith("policy"))
+    except OSError:
+        freqs = ""
+    return "FLIGHTD env wall=%.3f cpu=%s gpu=%s batt=%s cap=%s mv=%s ma=%s %s" % (
+        time.time(), mx(cpu), mx(gpu), rd(bat + "/temp", 10) if bat else "na", rd(bat + "/capacity", 1) if bat else "na",
+        whole(bat + "/voltage_now", 1000) if bat else "na", whole(bat + "/current_now", 1000) if bat else "na", freqs)
+
+
+def tracefs_setup():
+    if os.path.isdir(INST):
+        tracefs_teardown()
+    os.mkdir(INST)
+    w = lambda p, v: open(os.path.join(INST, p), "w").write(v)
+    w("buffer_size_kb", "2048")
+    for e in EVENTS:
+        if os.path.isdir(os.path.join(INST, "events", e)):
+            if e in FILTERS:
+                w("events/%s/filter" % e, FILTERS[e])
+            w("events/%s/enable" % e, "1")
+    w("tracing_on", "1")
+
+
+def tracefs_teardown():
+    try:
+        open(os.path.join(INST, "tracing_on"), "w").write("0")
+        open(os.path.join(INST, "events/enable"), "w").write("0")
+    except OSError:
+        pass
+    try:
+        os.rmdir(INST)
+    except OSError:
+        pass
+
+
+def bark_setup():
+    """The kbark ring and the dump-on-panic switch. Any failure leaves the recorder as it was before #154."""
+    try:
+        if os.path.isdir(BARK):
+            bark_teardown()
+        os.mkdir(BARK)
+        w = lambda p, v: open(os.path.join(BARK, p), "w").write(v)
+        w("buffer_size_kb", str(BARK_KB))
+        for e in BARK_EVENTS:
+            w("events/%s/enable" % e, "1")
+        w("tracing_on", "1")
+        open(DUMP_SYSCTL, "w").write("kflightd,kbark")
+        return True
+    except OSError as e:
+        print("kbark not set up: %r" % e, flush=True)
+        return False
+
+
+def bark_teardown():
+    try:
+        open(DUMP_SYSCTL, "w").write("0")
+    except OSError:
+        pass
+    try:
+        open(os.path.join(BARK, "tracing_on"), "w").write("0")
+        open(os.path.join(BARK, "events/enable"), "w").write("0")
+    except OSError:
+        pass
+    try:
+        os.rmdir(BARK)
+    except OSError:
+        pass
+
+
+def psi_line():
+    """Run queue and stall totals: "FLIGHTD psi run=3/580 cpu=255621185 io=143635779/132437471 mem=0/0"."""
+    def tot(name):
+        try:
+            return "/".join(l.rsplit("total=", 1)[1].strip() for l in open("/proc/pressure/" + name))
+        except (OSError, IndexError):
+            return "na"
+    try:
+        run = open("/proc/loadavg").read().split()[3]
+    except (OSError, IndexError):
+        run = "na"
+    return "FLIGHTD psi run=%s cpu=%s io=%s mem=%s" % (run, tot("cpu"), tot("io"), tot("memory"))
+
+
+def pid1_line(late):
+    """What PID 1 is doing while a watchdog ping is overdue:
+    "FLIGHTD wdt-late 13.2 s pid1 state=D utime=1234 stime=567 stack=do_wait<..."."""
+    try:
+        st = open("/proc/1/stat").read().rsplit(")", 1)[1].split()
+        state, ut, stm = st[0], st[11], st[12]
+    except (OSError, IndexError):
+        state = ut = stm = "na"
+    try:
+        frames = [l.split("] ", 1)[1].split("+")[0] for l in open("/proc/1/stack") if "] " in l][:8]
+        stack = "<".join(frames) or "user"
+    except (OSError, IndexError):
+        stack = "na"
+    return "FLIGHTD wdt-late %.1f s pid1 state=%s utime=%s stime=%s stack=%s" % (late, state, ut, stm, stack)
+
+
+def stat_line(w, t0):
+    ru = resource.getrusage(resource.RUSAGE_SELF)
+    el = max(time.monotonic() - t0, 1e-6)
+    return ("FLIGHTD stat %d s: %d lines, raw %d B, gz %d B (x%.1f), cpu %.2f s (%.3f%% of a core), wall %s\n" % (
+        el, w.lines, w.raw, w.out, w.raw / max(w.out, 1), ru.ru_utime + ru.ru_stime,
+        100 * (ru.ru_utime + ru.ru_stime) / el, time.strftime("%Y-%m-%dT%H:%M:%S%z"))).encode()
+
+
+def replay(src, d):
+    """Harness: the same filter and writer over a saved text trace, as fast as it goes."""
+    w = Writer(d, "harness0")
+    t0 = time.monotonic()
+    first = last = None
+    n_in = 0
+    with open(src, "rb") as f:
+        buf = []
+        for line in f:
+            n_in += 1
+            if not any(k in line for k in KEEP) or any(x in line for x in DROP_IRQ):
+                continue
+            t = _ts(line)
+            if t is not None:
+                first = first if first is not None else t
+                last = t
+            buf.append(line)
+            if len(buf) >= 2000:
+                w.put(b"".join(buf), len(buf)); buf = []
+                if time.monotonic() - w.last_sync >= SYNC_S:
+                    w.sync()
+        if buf:
+            w.put(b"".join(buf), len(buf))
+    w.sync()
+    sys.stdout.write("input lines %d, kept %d, trace span %.0f s\n" % (n_in, w.lines, (last or 0) - (first or 0)))
+    sys.stdout.write(stat_line(w, t0).decode())
+    w.close(CLEAN + b"\n")
+
+
+class DisplayWatch:
+    """#194: decides from the dpu timeout events in each batch whether the display is wedged, and starts the helper.
+    No timers: it only looks when a batch with a display event arrives."""
+
+    def __init__(self, mark):
+        self.mark = mark            # writes a FLIGHTD line into the trace (the flight record keeps it)
+        self.episodes = []          # monotonic start of each recent episode
+        self.last_change = time.monotonic()   # daemon start counts as a change: boot brings the panel up
+        self.last_run = -DISP_GAP_S
+        self.runs = 0
+        self.child = None
+
+    @staticmethod
+    def screen_on():
+        try:
+            for n in os.listdir(DISP_DPMS):
+                if "-DSI-" in n:
+                    with open(os.path.join(DISP_DPMS, n, "dpms")) as f:
+                        if f.read().strip() == "On":
+                            return True
+        except OSError:
+            pass
+        return False
+
+    @staticmethod
+    def switch():
+        try:
+            with open(DISP_SWITCH) as f:
+                return f.read().strip() or "on"
+        except OSError:
+            return "on"
+
+    def batch(self, b, now):
+        if b" dpu_enc_enable:" in b or b" dpu_enc_disable:" in b:
+            self.last_change = now
+            self.episodes.clear()
+        if not any(e in b for e in DISP_ERR):
+            return
+        if self.child is not None and self.child.poll() is None:
+            return                  # a recovery is running: its own off and on log timeouts too
+        if not self.episodes or now - self.episodes[-1] >= DISP_EPISODE_S:
+            self.episodes.append(now)
+        self.episodes = [t for t in self.episodes if now - t <= DISP_WINDOW_S]
+        if len(self.episodes) < DISP_EPISODES or now - self.last_change < DISP_SETTLE_S:
+            return
+        if not self.screen_on():
+            return                  # screen off: the next screen on is a power cycle anyway
+        self.episodes.clear()
+        sw = self.switch()
+        why = "%d timeout episodes in %ds" % (DISP_EPISODES, DISP_WINDOW_S)
+        if sw == "off":
+            return
+        if self.runs >= DISP_MAX:
+            if self.runs == DISP_MAX:
+                self.mark("FLIGHTD display-recover gave up after %d this boot (%s)\n" % (DISP_MAX, why))
+                self.runs += 1
+            return
+        if now - self.last_run < DISP_GAP_S:
+            self.mark("FLIGHTD display-recover held: last one %ds ago (%s)\n" % (now - self.last_run, why))
+            return
+        if sw == "dry":
+            self.mark("FLIGHTD display-recover dry run (%s)\n" % why)
+            self.last_run = now
+            return
+        self.runs += 1
+        self.last_run = now
+        self.mark("FLIGHTD display-recover %d start (%s)\n" % (self.runs, why))
+        print("display wedged (%s): starting %s" % (why, DISP_HELPER), flush=True)
+        try:
+            self.child = subprocess.Popen([DISP_HELPER], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                          start_new_session=True)
+        except OSError as e:
+            self.mark("FLIGHTD display-recover failed to start: %r\n" % e)
+
+    def reap(self):
+        if self.child is not None and self.child.poll() is not None:
+            self.mark("FLIGHTD display-recover %d done rc=%d\n" % (self.runs, self.child.returncode))
+            self.child = None
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--replay":
+        d = sys.argv[sys.argv.index("--dir") + 1] if "--dir" in sys.argv else "/tmp/flightd-replay"
+        return replay(sys.argv[2], d)
+    boot = boot_id()
+    os.makedirs(CRASH, exist_ok=True)
+    try:
+        c = collect(DIR, CRASH, boot)
+        if c:
+            print("previous boot ended in a crash: saved %s" % c, flush=True)
+    except Exception as e:   # never let the collector stop the recorder
+        print("collector failed: %r" % e, flush=True)
+    w = Writer(DIR, boot)
+    w.put(("FLIGHTD start %s %s uptime %s\n" % (boot, os.uname().version.split()[0],
+                                                open("/proc/uptime").read().split()[0])).encode(), 1)
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+    signal.signal(signal.SIGINT, lambda *_: stop.append(1))
+    tracefs_setup()
+    bark_setup()
+    fresh = False       # events other than our own marker lines since the last psi line
+    last_ping = None    # monotonic time of the batch that held the last watchdog ping
+    last_late = 0.0
+    fd = os.open(os.path.join(INST, "trace_pipe"), os.O_RDONLY | os.O_NONBLOCK)
+    p = select.poll(); p.register(fd, select.POLLIN)
+    t0 = last_stat = time.monotonic()
+    last_env = 0.0
+    zones = env_zones()
+    mfd = os.open(os.path.join(INST, "trace_marker"), os.O_WRONLY)
+
+    def mark(line):
+        try:
+            os.write(mfd, line.encode())
+        except OSError:
+            pass             # read back with the next batch and synced with it
+    dw = DisplayWatch(mark)
+    print("recording to %s" % DIR, flush=True)
+    try:
+        while not stop:
+            try:
+                ev = p.poll(int(SYNC_S * 1000) if w.unsynced else None)
+            except InterruptedError:
+                continue
+            if ev:
+                # drain what is there, then let events pile up for BATCH_S: a few large reads a second instead of a
+                # wakeup per handful of events (the first phone run used 2.3% of a core reading small batches)
+                got = urgent = False
+                while True:
+                    try:
+                        b = os.read(fd, 1 << 17)
+                    except BlockingIOError:
+                        break
+                    if not b:
+                        break
+                    w.put(b, b.count(b"\n")); got = True
+                    if b.count(b"\n") > b.count(b"FLIGHTD "):
+                        fresh = True
+                    if PING in b:
+                        last_ping = time.monotonic()
+                    if any(u in b for u in URGENT):
+                        urgent = True
+                    if b" dpu_enc_" in b:
+                        dw.batch(b, time.monotonic())
+                dw.reap()
+                if urgent:
+                    w.sync()        # an audio power step: on disk now, the next step may be the one that hangs
+                elif got and not stop:
+                    time.sleep(BATCH_S)
+            now = time.monotonic()
+            if last_ping is not None and now - last_ping > WDT_LATE_S and now - last_late >= WDT_LATE_EVERY_S:
+                try:
+                    os.write(mfd, pid1_line(now - last_ping).encode())
+                except OSError:
+                    pass
+                last_late = now
+            if w.unsynced and now - w.last_sync >= SYNC_S:
+                w.sync()
+                if fresh:       # after the sync, and only when real events came: our own line must not keep us awake
+                    try:
+                        os.write(mfd, psi_line().encode())
+                    except OSError:
+                        pass
+                    fresh = False
+            if now - last_env >= ENV_S and w.unsynced:
+                try:
+                    os.write(mfd, env_line(zones).encode())
+                except OSError:
+                    pass
+                last_env = now
+            if now - last_stat >= STAT_S and w.unsynced:
+                w.put(stat_line(w, t0)); last_stat = now
+    finally:
+        try:
+            while True:
+                b = os.read(fd, 1 << 16)
+                if not b:
+                    break
+                w.put(b)
+        except OSError:
+            pass
+        w.put(stat_line(w, t0))
+        w.close(CLEAN + b"\n")
+        os.close(fd)
+        os.close(mfd)
+        bark_teardown()
+        tracefs_teardown()
+        print("stopped cleanly", flush=True)
+
+
+if __name__ == "__main__":
+    main()

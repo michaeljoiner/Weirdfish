@@ -1,0 +1,1332 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * OnePlus 10T 5G (ovaltine, project 21842, CPH2417)
+ *
+ * Stage 1 ("first light"): boot from slot B with the bootloader's splash
+ * framebuffer as the console and a USB gadget for a shell. UFS, display,
+ * touch, Wi-Fi and the remote processors come in later stages.
+ *
+ * Every value below was checked against the device tree of the running
+ * stock OxygenOS 12 kernel (/sys/firmware/fdt, CPH2417_11_A.09). Structure
+ * and the OPLUS bootloader quirks follow sm8475-realme-senna-b.dts, an OPLUS
+ * sibling on the same SoC and board id.
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/iio/qcom,spmi-adc7-pm8350.h>
+#include <dt-bindings/input/gpio-keys.h>
+#include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/leds/common.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+
+#include "sm8475.dtsi"
+#include "pm8350.dtsi"
+#include "pm8350b.dtsi"
+#include "pm8350c.dtsi"
+#include "pm8450.dtsi"
+#include "pmk8350.dtsi"
+#include "pmr735a.dtsi"
+
+/* Carve-outs that sit elsewhere on this board; redefined below. */
+/delete-node/ &adsp_mem;
+/delete-node/ &rmtfs_mem;
+/delete-node/ &video_mem;
+
+/ {
+	model = "OnePlus 10T 5G";
+	compatible = "oneplus,ovaltine", "qcom,sm8475";
+	chassis-type = "handset";
+
+	/*
+	 * Booted without the stock dtbo, ABL needs an exact board match.
+	 * Stock: qcom,msm-id = <0x213 0x10000 0x21c 0x10000 0x212 0x10000>,
+	 * qcom,board-id = <0x10008 0x00> (MTP, version 1.0, subtype 0).
+	 * No qcom,pmic-id, as on senna.
+	 */
+	qcom,msm-id = <0x212 0x10000>, <0x21c 0x10000>, <0x213 0x10000>;
+	qcom,board-id = <0x10008 0>;
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * The splash buffer ABL leaves scanned out (stock
+		 * splash_region, 0xb8000000). Panel 1080x2412.
+		 */
+		framebuffer0: framebuffer@b8000000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0xb8000000 0x0 0x2b00000>;
+			width = <1080>;
+			height = <2412>;
+			stride = <(1080 * 4)>;
+			format = "a8r8g8b8";
+		};
+	};
+
+	/*
+	 * The Gunyah hypervisor's watchdog for this VM (stock: qcom,gh-watchdog).
+	 * Firmware arms it at boot; without a driver petting it the phone
+	 * resets a few minutes after boot.
+	 * Bark interrupt as in stock (<0 0 1>): with resets/0003 the driver
+	 * barks at 3/4 of the timeout and panics with backtraces before the
+	 * bite (issue #417).
+	 */
+	gh-watchdog {
+		compatible = "qcom,gh-watchdog";
+		interrupts = <GIC_SPI 0 IRQ_TYPE_EDGE_RISING>;
+	};
+
+	/* battery rail, as on every sm8450 board */
+	vph_pwr: regulator-vph-pwr {
+		compatible = "regulator-fixed";
+		regulator-name = "vph_pwr";
+		regulator-min-microvolt = <3700000>;
+		regulator-max-microvolt = <3700000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		/*
+		 * Not gpio96 here: pcie0_default_state (sm8450.dtsi wake-pins) already muxes it as gpio with pull-up, and
+		 * strict msm pinctrl refused a second mux owner on #160 (gpio-keys failed, Volume Down lost). A GPIO
+		 * request on a pin muxed to "gpio" is allowed.
+		 */
+		pinctrl-0 = <&key_vol_down_n>;
+		pinctrl-names = "default";
+
+		key-volume-down {
+			label = "Volume Down";
+			linux,code = <KEY_VOLUMEDOWN>;
+			gpios = <&pm8350_gpios 6 GPIO_ACTIVE_LOW>;
+			debounce-interval = <15>;
+			linux,can-disable;
+			wakeup-source;
+		};
+
+		/*
+		 * #160 (radios dts-0008, issue #190): WCN6855 WAKE# (stock pcie0 wake-gpio tlmm 96, PDC 104) wakes the
+		 * phone from s2idle after a WoWLAN suspend. gpio-keys owns the line as a plain edge IRQ, armed for wake only
+		 * while suspending; #84 gave it to the PCI core as a level wake IRQ and hung the boot. The shell ignores
+		 * BTN_TRIGGER_HAPPY40.
+		 */
+		key-wlan-wake {
+			label = "WLAN wake";
+			linux,code = <BTN_TRIGGER_HAPPY40>;
+			gpios = <&tlmm 96 GPIO_ACTIVE_LOW>;
+			wakeup-event-action = <EV_ACT_ASSERTED>;
+			wakeup-source;
+		};
+	};
+
+	reserved-memory {
+		/*
+		 * Exactly where and how stock OxygenOS 12 keeps its ramoops
+		 * (dynamic on stock, measured: mem_address 0x97c1c0000,
+		 * mem_size 0x240000, console 0x40000, pmsg 0x200000, no dmesg
+		 * records, no ECC). After a crash and reset, stock Android finds
+		 * this kernel's console in /sys/fs/pstore/console-ramoops-0.
+		 * Here (resets lane, 2026-10-18): at the stock address nothing
+		 * survived even a warm reset (PMIC type 0x01) with error lines in
+		 * the console zone. That address is 62 MB below the top of RAM,
+		 * where the boot chain's top-down allocations land; test a base in
+		 * the middle of the second bank instead. Four 256 KB panic/oops
+		 * records (dmesg-ramoops-N) replace half the pmsg area, which
+		 * nothing here writes. Needs reboot=warm (PSCI SYSTEM_RESET2).
+		 */
+		ramoops@880000000 {
+			compatible = "ramoops";
+			reg = <0x8 0x80000000 0x0 0x240000>;
+			record-size = <0x40000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x100000>;
+			ftrace-size = <0>;
+			ecc-size = <0>;
+			no-map;
+		};
+
+		/* stock adsp_region */
+		adsp_mem: memory@85700000 {
+			reg = <0x0 0x85700000 0x0 0x2800000>;
+			no-map;
+		};
+
+		/* stock video_region */
+		video_mem: memory@9fd00000 {
+			reg = <0x0 0x9fd00000 0x0 0x700000>;
+			no-map;
+		};
+
+		/* OPLUS device_info and bootloader log, kept as on stock */
+		device_info_mem: memory@a4f00000 {
+			reg = <0x0 0xa4f00000 0x0 0x8000>;
+		};
+
+		bootloader_log_mem: memory@a7605000 {
+			reg = <0x0 0xa7605000 0x0 0x8000>;
+		};
+
+		/*
+		 * ABL powers the display down unless /reserved-memory has a
+		 * node it recognises as the splash region. Named and labelled
+		 * as on stock.
+		 */
+		splash_region {
+			reg = <0x0 0xb8000000 0x0 0x2b00000>;
+			label = "cont_splash_region";
+			no-map;
+		};
+	};
+};
+
+&apps_rsc {
+	/* Values: stock qcom,init-voltage and limits (same as senna). */
+	regulators-0 {
+		compatible = "qcom,pm8350-rpmh-regulators";
+		qcom,pmic-id = "b";
+
+		vdd-s10-supply = <&vph_pwr>;
+		vdd-s11-supply = <&vph_pwr>;
+		vdd-s12-supply = <&vph_pwr>;
+
+		vdd-l2-l7-supply = <&vreg_bob>;
+		vdd-l3-l5-supply = <&vreg_s11b_0p95>;
+		vdd-l6-l9-l10-supply = <&vreg_s12b_1p25>;
+
+		vreg_s10b_1p8: smps10 {
+			regulator-name = "vreg_s10b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		vreg_s11b_0p95: smps11 {
+			regulator-name = "vreg_s11b_0p95";
+			regulator-min-microvolt = <952000>;
+			regulator-max-microvolt = <1170000>;
+		};
+
+		vreg_s12b_1p25: smps12 {
+			regulator-name = "vreg_s12b_1p25";
+			regulator-min-microvolt = <1256000>;
+			regulator-max-microvolt = <2040000>;
+		};
+
+		vreg_l2b_3p07: ldo2 {
+			regulator-name = "vreg_l2b_3p07";
+			regulator-min-microvolt = <3072000>;
+			regulator-max-microvolt = <3300000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l5b_0p88: ldo5 {
+			regulator-name = "vreg_l5b_0p88";
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <958000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l7b_2p5: ldo7 {
+			regulator-name = "vreg_l7b_2p5";
+			regulator-min-microvolt = <2504000>;
+			regulator-max-microvolt = <2504000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l9b_1p2: ldo9 {
+			regulator-name = "vreg_l9b_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1304000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-1 {
+		compatible = "qcom,pm8350c-rpmh-regulators";
+		qcom,pmic-id = "c";
+
+		vdd-s1-supply = <&vph_pwr>;
+
+		vdd-l1-l12-supply = <&vreg_s1c_1p88>;
+		vdd-l3-l4-l5-l7-l13-supply = <&vreg_bob>;
+		vdd-l6-l9-l11-supply = <&vreg_bob>;
+		vdd-l10-supply = <&vreg_s12b_1p25>;
+
+		vdd-bob-supply = <&vph_pwr>;
+
+		vreg_s1c_1p88: smps1 {
+			regulator-name = "vreg_s1c_1p88";
+			regulator-min-microvolt = <1880000>;
+			regulator-max-microvolt = <2024000>;
+		};
+
+		/* touch vdd_2v8; stock vdd_2v8_volt 3008000 (as senna) */
+		vreg_l3c_3p0: ldo3 {
+			regulator-name = "vreg_l3c_3p0";
+			regulator-min-microvolt = <3008000>;
+			regulator-max-microvolt = <3008000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* panel vddio, display only (stock 1.8 V) */
+		vreg_l12c_1p8: ldo12 {
+			regulator-name = "vreg_l12c_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* panel vci: stock panel asks 3.1 V; 3.104 V is the PLDO step */
+		vreg_l13c_3p1: ldo13 {
+			regulator-name = "vreg_l13c_3p1";
+			regulator-min-microvolt = <3104000>;
+			regulator-max-microvolt = <3104000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/*
+		 * Fingerprint sensor (JIIOV JV0301) power: stock fingerprint_dev
+		 * ldo-supply = pm8350c L11, ldo-config 3.0 V / 150 mA (live.dts:6996,
+		 * 30994). Off until userspace turns it on through fingerprint-power.
+		 */
+		vreg_l11c_3p0: ldo11 {
+			regulator-name = "vreg_l11c_3p0";
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3000000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l10c_1p2: ldo10 {
+			regulator-name = "vreg_l10c_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1304000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_bob: bob {
+			regulator-name = "vreg_bob";
+			regulator-min-microvolt = <3008000>;
+			regulator-max-microvolt = <3960000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
+		};
+	};
+};
+
+/*
+ * PM8450 rails in their own block: if one is missing from cmd-db only this
+ * block fails to probe, not the USB rails above.
+ */
+&apps_rsc {
+	regulators-2 {
+		compatible = "qcom,pm8450-rpmh-regulators";
+		qcom,pmic-id = "h";
+
+		vdd-l4-supply = <&vreg_bob>;
+
+		/* touch vcc_1v8 (stock pm8450_l4, fixed 1.8 V) */
+		vreg_l4h_1p8: ldo4 {
+			regulator-name = "vreg_l4h_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+&gpi_dma0 {
+	status = "okay";
+};
+
+&gpi_dma1 {
+	status = "okay";
+};
+
+&gpi_dma2 {
+	status = "okay";
+};
+
+/* stock qupv3_se14_i2c (i2c@a98000) */
+&i2c14 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	/* stock "eusb2_repeater_oplus@4f" */
+	eusb2_repeater: redriver@4f {
+		compatible = "nxp,eusb2-repeater";
+		reg = <0x4f>;
+
+		vdd18-supply = <&vreg_s10b_1p8>;
+		vdd3-supply = <&vreg_l2b_3p07>;
+
+		reset-gpio = <&pm8350c_gpios 7 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&eusb2_reset_default>;
+		pinctrl-names = "default";
+
+		/* stock values; senna differs in the fifth byte (0x43) */
+		qcom,param-override-seq = <0x63 0x08 0x00 0x07 0x40 0x06 0x03 0x0a>;
+		qcom,param-override-seq-host = <0x62 0x08 0x00 0x07 0x40 0x06 0x03 0x0a>;
+
+		#phy-cells = <0>;
+	};
+};
+
+&pm8350_gpios {
+	key_vol_down_n: key-vol-down-n-state {
+		pins = "gpio6";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		input-enable;
+		bias-pull-up;
+		power-source = <1>;
+	};
+};
+
+&pm8350c_gpios {
+	eusb2_reset_default: eusb2-reset-default-state {
+		pins = "gpio7";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		input-enable;
+		output-enable;
+		bias-disable;
+		power-source = <1>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
+	};
+};
+
+&pon_pwrkey {
+	status = "okay";
+};
+
+/* stock pmk8350-resin: linux,code = <115> */
+&pon_resin {
+	linux,code = <KEY_VOLUMEUP>;
+	status = "okay";
+};
+
+&qupv3_id_0 {
+	status = "okay";
+};
+
+&qupv3_id_1 {
+	status = "okay";
+};
+
+&qupv3_id_2 {
+	status = "okay";
+};
+
+&tlmm {
+	/* stock qcom,gpios-reserved = <28 29 30 31 36 37 38 39> */
+	gpio-reserved-ranges = <28 4>, <36 4>;
+
+	pinctrl-names = "default";
+	pinctrl-0 = <&rf_cable_default>, <&fp_irq_default>, <&fp_reset_default>;
+
+	/*
+	 * Fingerprint sensor IRQ and reset (stock fingerprint_dev pinctrl,
+	 * live.dts:5232-5262). Plain GPIOs for userspace (libgpiod): 40 is the
+	 * sensor's interrupt, 41 holds the sensor in reset while low. The SPI
+	 * pins belong to TZ and stay reserved above.
+	 */
+	fp_irq_default: fp-irq-default-state {
+		pins = "gpio40";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		input-enable;
+	};
+
+	fp_reset_default: fp-reset-default-state {
+		pins = "gpio41";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
+
+	/*
+	 * RF test-cable detect, read by the modem (stock oplus_rf_cable,
+	 * rf_cable0_active, live.dts:5214): input with pull-up. Left at the
+	 * reset pull-down the line reads "cable present".
+	 */
+	rf_cable_default: rf-cable-default-state {
+		pins = "gpio89";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+};
+
+/*
+ * USB 2.0 only. Role from UCSI over pmic-glink (connector in
+ * sm8475-oneplus-ovaltine-battery.dtsi); without a role (no cable, ADSP not
+ * up yet) dwc3 stays a peripheral.
+ */
+&usb_1 {
+	dr_mode = "otg";
+	role-switch-default-mode = "peripheral";
+	qcom,select-utmi-as-pipe-clk;
+	maximum-speed = "high-speed";
+	phys = <&usb_1_hsphy>;
+	phy-names = "usb2-phy";
+	status = "okay";
+};
+
+&usb_1_dwc3_hs {
+	remote-endpoint = <&pmic_glink_hs_in>;
+};
+
+&usb_1_hsphy {
+	vdd-supply = <&vreg_l5b_0p88>;
+	vdda12-supply = <&vreg_l10c_1p2>;
+
+	phys = <&eusb2_repeater>;
+
+	status = "okay";
+};
+
+/*
+ * UFS 3.1 (stock ufshc@1d84000 / ufsphy_mem@1d80000; values identical to
+ * senna). Stage 2: enumerate and read the partition tables only; nothing
+ * mounts or writes.
+ */
+&ufs_mem_hc {
+	reset-gpios = <&tlmm 210 GPIO_ACTIVE_LOW>;
+
+	vcc-supply = <&vreg_l7b_2p5>;
+	vcc-max-microamp = <1100000>;
+	vccq-supply = <&vreg_l9b_1p2>;
+	vccq-max-microamp = <1200000>;
+
+	status = "okay";
+};
+
+&ufs_mem_phy {
+	vdda-phy-supply = <&vreg_l5b_0p88>;
+	vdda-pll-supply = <&vreg_l10c_1p2>;
+
+	status = "okay";
+};
+
+/* Touchscreen: Synaptics S3910 (TouchComm) on SPI4, from the stock DT; see drafts/board/touch.dtsi */
+/ {
+	/*
+	 * Touch 1.8 V: stock "enable1v8_gpio" = tlmm 97, flag 1 (live.dts:13847)
+	 * in front of vcc_1v8 = pm8450 L4 (live.dts:13849). Same as senna.
+	 */
+	ts_vcc_1p8: regulator-ts-vcc {
+		compatible = "regulator-fixed";
+		regulator-name = "ts_vcc_1p8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+
+		gpio = <&tlmm 97 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&vreg_l4h_1p8>;
+
+		pinctrl-0 = <&ts_vcc_en_default>;
+		pinctrl-names = "default";
+	};
+
+	/*
+	 * Fingerprint sensor power switch for userspace (regulator-output,
+	 * CONFIG_REGULATOR_USERSPACE_CONSUMER): write "enabled" or "disabled" to
+	 * /sys/devices/platform/fingerprint-power/state. It probes with L11C off.
+	 */
+	fingerprint-power {
+		compatible = "regulator-output";
+		vout-supply = <&vreg_l11c_3p0>;
+	};
+};
+
+&spi4 {
+	status = "okay";
+
+	touchscreen@0 {
+		compatible = "syna,s3910";
+		reg = <0>;
+		/*
+		 * Double tap wakes the phone from suspend: the driver switches the controller to its
+		 * wake-gesture mode in syna_suspend() and reports KEY_WAKEUP (stock: black_gesture_support,
+		 * live.dts:13895). phone-shell's TapWake handles the key. gpio21 wake capability is
+		 * unverified (kernel/drafts/touch/NOTES.md).
+		 */
+		wakeup-source;
+		/* stock spi-max-frequency 0xb71b00 = 12 MHz (live.dts:13844) */
+		spi-max-frequency = <12000000>;
+
+		/*
+		 * stock interrupts = <0x15 0x2008> on tlmm (live.dts:13846):
+		 * gpio 21, IRQ_TYPE_LEVEL_LOW (the 0x2000 bit is a downstream flag)
+		 */
+		interrupts-extended = <&tlmm 21 IRQ_TYPE_LEVEL_LOW>;
+
+		/* stock reset-gpio = <tlmm 0x14 1> (live.dts:13852): gpio 20, active low */
+		reset-gpios = <&tlmm 20 GPIO_ACTIVE_LOW>;
+
+		/* stock vdd_2v8-supply = pm8350c L3 (live.dts:13848), 3.008 V */
+		vdd-supply = <&vreg_l3c_3p0>;
+		/* stock vcc_1v8-supply = pm8450 L4 via enable1v8_gpio (live.dts:13849) */
+		vcc-supply = <&ts_vcc_1p8>;
+
+		pinctrl-0 = <&ts_int_default>, <&ts_reset_default>;
+		pinctrl-names = "default";
+
+		/*
+		 * Not set on purpose:
+		 *  - touchscreen-size-x/y: the driver takes max_x/max_y from the
+		 *    firmware (APP_INFO). Stock lists touchpanel,panel-coords =
+		 *    <0x21c0 0x4b60> (8640 x 19296, live.dts:13858) and
+		 *    touchpanel,display-coords = <0x438 0x96c> (1080 x 2412,
+		 *    live.dts:13859). If the firmware reports the 8x panel grid,
+		 *    libinput scales it from the ABS range, so nothing is needed.
+		 *    If it turns out wrong, add touchscreen-size-x = <8640> and
+		 *    touchscreen-size-y = <19296> (or 1080 / 2412 for scaled output).
+		 *  - touchscreen-inverted-x/y, touchscreen-swapped-x-y: stock has no
+		 *    inversion or swap property (touchpanel,tx-rx-num = <16 36>,
+		 *    live.dts:13856); check orientation on the first touch test.
+		 *  - firmware: stock firmware_name = "SS", "SS" (live.dts:13891),
+		 *    panel_type/platform lists select an OPLUS vendor image. The
+		 *    mainline driver does not load firmware; it relies on the
+		 *    controller booting its own flash image (as on senna).
+		 *  - wakeup-source: set above (double tap to wake from suspend).
+		 */
+	};
+};
+
+&tlmm {
+	/*
+	 * Stock pmx_ts_int_active (live.dts:5146-5163): gpio21, drive 8,
+	 * bias-disable, input-enable. Senna uses drive 2 / pull-up; the stock
+	 * values are kept here.
+	 */
+	ts_int_default: ts-int-default-state {
+		pins = "gpio21";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+		input-enable;
+	};
+
+	/*
+	 * Stock pmx_ts_reset_active (live.dts:5165-5182): gpio20, drive 8,
+	 * output-low, bias-disable. The level is left to the reset GPIO.
+	 */
+	ts_reset_default: ts-reset-default-state {
+		pins = "gpio20";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	/* No stock pinctrl for gpio97; same state as senna. */
+	ts_vcc_en_default: ts-vcc-en-default-state {
+		pins = "gpio97";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+/*
+ * Wi-Fi/Bluetooth: QCA6490 (WCN6855 family) on PCIe0 + UART SE20, wired
+ * like senna and the Nothing Phone (2): wlan-en tlmm 80, bt-en tlmm 81,
+ * PERST# tlmm 94 (stock cnss-qca6490 / bt_qca6490 nodes match).
+ */
+/ {
+	wcn6855-pmu {
+		compatible = "qcom,wcn6855-pmu";
+
+		pinctrl-0 = <&bt_en_default>;
+		pinctrl-names = "default";
+
+		wlan-enable-gpios = <&tlmm 80 GPIO_ACTIVE_HIGH>;
+		bt-enable-gpios = <&tlmm 81 GPIO_ACTIVE_HIGH>;
+
+		vddio-supply = <&vreg_s10b_1p8>;
+		vddaon-supply = <&vreg_s2e_0p85>;
+		vddpmu-supply = <&vreg_s11b_0p95>;
+		vddrfa0p95-supply = <&vreg_s11b_0p95>;
+		vddrfa1p3-supply = <&vreg_s12b_1p25>;
+		vddrfa1p9-supply = <&vreg_s1c_1p88>;
+		vddpcie1p3-supply = <&vreg_s12b_1p25>;
+		vddpcie1p9-supply = <&vreg_s1c_1p88>;
+
+		regulators {
+			vreg_pmu_rfa_cmn_0p8: ldo0 { regulator-name = "vreg_pmu_rfa_cmn_0p8"; };
+			vreg_pmu_aon_0p8: ldo1 { regulator-name = "vreg_pmu_aon_0p8"; };
+			vreg_pmu_wlcx_0p8: ldo2 { regulator-name = "vreg_pmu_wlcx_0p8"; };
+			vreg_pmu_wlmx_0p8: ldo3 { regulator-name = "vreg_pmu_wlmx_0p8"; };
+			vreg_pmu_btcmx_0p8: ldo4 { regulator-name = "vreg_pmu_btcmx_0p8"; };
+			vreg_pmu_pcie_1p8: ldo5 { regulator-name = "vreg_pmu_pcie_1p8"; };
+			vreg_pmu_pcie_0p9: ldo6 { regulator-name = "vreg_pmu_pcie_0p9"; };
+			vreg_pmu_rfa_0p8: ldo7 { regulator-name = "vreg_pmu_rfa_0p8"; };
+			vreg_pmu_rfa_1p2: ldo8 { regulator-name = "vreg_pmu_rfa_1p2"; };
+			vreg_pmu_rfa_1p7: ldo9 { regulator-name = "vreg_pmu_rfa_1p7"; };
+		};
+	};
+};
+
+/* PMR735A rails for WLAN/BT, in their own block (as senna) */
+&apps_rsc {
+	regulators-3 {
+		compatible = "qcom,pmr735a-rpmh-regulators";
+		qcom,pmic-id = "e";
+
+		vdd-s2-supply = <&vph_pwr>;
+		vdd-l7-bob-supply = <&vreg_bob>;
+
+		/* WLAN/BT aon: on before the PCIe link trains */
+		vreg_s2e_0p85: smps2 {
+			regulator-name = "vreg_s2e_0p85";
+			regulator-min-microvolt = <500000>;
+			regulator-max-microvolt = <1040000>;
+			regulator-always-on;
+		};
+
+		/* WLAN/BT antenna switch, 2.8 V, no mainline consumer */
+		vreg_l7e_2p8: ldo7 {
+			regulator-name = "vreg_l7e_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-always-on;
+		};
+	};
+};
+
+/* wlan-enable must be high before link training (pwrseq-qcom-wcn FIXME) */
+&pcie0 {
+	pinctrl-0 = <&pcie0_default_state>, <&wlan_en_default>;
+	pinctrl-names = "default";
+	/* #160: gpio96 (WAKE#) belongs to gpio-keys key-wlan-wake */
+	/delete-property/ wake-gpios;
+	/delete-property/ perst-gpio;
+	perst-gpios = <&tlmm 94 GPIO_ACTIVE_LOW>;
+	/*
+	 * hwpower: the sm8450.dtsi regions plus "mhi" (PARF + 0x3000, as on sm8550 and on this
+	 * SoC's pcie1 endpoint node). Only the debugfs counters read it:
+	 * /sys/kernel/debug/pcie@1c00000/link_transition_count (L1, L1.1, L1.2 entries).
+	 */
+	reg = <0 0x01c00000 0 0x3000>,
+	      <0 0x60000000 0 0xf1d>,
+	      <0 0x60000f20 0 0xa8>,
+	      <0 0x60001000 0 0x1000>,
+	      <0 0x60100000 0 0x100000>,
+	      <0 0x01c03000 0 0x1000>;
+	reg-names = "parf", "dbi", "elbi", "atu", "config", "mhi";
+	status = "okay";
+};
+
+&pcieport0 {
+	/*
+	 * hwpower: ASPM L1 and L1 substates on the Wi-Fi link (qcom-pcie enables them once
+	 * pcie_aspm=off is gone), but no L0s: stock marks pcie0 "qcom,no-l0s-supported", and
+	 * mainline turns L0s off on sc8280xp (WCN6855 laptops) after correctable AER errors.
+	 */
+	aspm-no-l0s;
+	/*
+	 * power2 (#291): both ends of the link report L1SubCtl2 T_PwrOn = 0 us (lspci on #114), so a
+	 * substate exit is allowed no time for the reference clock and PHY to come back; the
+	 * L1.2 attempt of #112 ended in "Link Down" after 475 entries. qcom-pcie programs the
+	 * root port's T_POWER_ON from this property (dw_pcie_program_t_power_on) and the PCI core
+	 * then tells the endpoint. Harmless while the substates stay off.
+	 */
+	t-power-on-us = <150>;
+
+	wifi@0 {
+		compatible = "pci17cb,1103";
+		reg = <0x10000 0x0 0x0 0x0 0x0>;
+
+		vddrfacmn-supply = <&vreg_pmu_rfa_cmn_0p8>;
+		vddaon-supply = <&vreg_pmu_aon_0p8>;
+		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
+		vddwlmx-supply = <&vreg_pmu_wlmx_0p8>;
+		vddpcie1p8-supply = <&vreg_pmu_pcie_1p8>;
+		vddpcie0p9-supply = <&vreg_pmu_pcie_0p9>;
+		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
+		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
+		vddrfa1p8-supply = <&vreg_pmu_rfa_1p7>;
+	};
+};
+
+&pcie0_phy {
+	vdda-phy-supply = <&vreg_l5b_0p88>;
+	vdda-pll-supply = <&vreg_l10c_1p2>;
+	status = "okay";
+};
+
+&tlmm {
+	wlan_en_default: wlan-en-default-state {
+		pins = "gpio80";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-pull-up;
+		output-high;
+	};
+
+	bt_en_default: bt-en-default-state {
+		pins = "gpio81";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	/*
+	 * Bluetooth UART (QUP SE20, gpio76-79) while the port is off or the
+	 * phone sleeps, as on the sc7280 and sm7325 boards upstream. RX
+	 * (gpio79, stock qupv3_se20_rx_wake, PDC pin 74) becomes a plain input
+	 * so the controller's wake byte (stock qcom,wakeup-byte = 0xfd, the
+	 * HCI_IBS_WAKE_IND) raises the wakeup interrupt in &uart20.
+	 */
+	bt_uart_sleep_cts: bt-uart-sleep-cts-state {
+		pins = "gpio76";
+		function = "gpio";
+		/* holds whatever level the controller leaves, powered or not */
+		bias-bus-hold;
+	};
+
+	bt_uart_sleep_rts: bt-uart-sleep-rts-state {
+		pins = "gpio77";
+		function = "gpio";
+		/* RTS is active low: low tells the controller it may send (wake) */
+		bias-pull-down;
+	};
+
+	bt_uart_sleep_txd: bt-uart-sleep-txd-state {
+		pins = "gpio78";
+		function = "gpio";
+		/* idle level, so the controller sees no garbage while we sleep */
+		bias-pull-up;
+	};
+
+	bt_uart_sleep_rxd: bt-uart-sleep-rxd-state {
+		pins = "gpio79";
+		function = "gpio";
+		/* no falling edge (no wake) while the controller is unpowered */
+		bias-pull-up;
+	};
+};
+
+
+/ {
+	aliases {
+		hsuart0 = &uart20;
+	};
+};
+
+/* Bluetooth half of the QCA6490 (stock bt_qca6490 on QUP SE20, as senna) */
+&uart20 {
+	/*
+	 * Second interrupt: RX (gpio79) as the wakeup line, the stock
+	 * interrupts-extended of qupv3_se20_4uart. qcom_geni_serial makes it a
+	 * dedicated wake IRQ, so Bluetooth traffic can wake the phone from
+	 * s2idle. Falling edge (start bit) as upstream for the same driver;
+	 * stock's level-high belongs to its own msm-geni-serial-hs driver.
+	 */
+	/delete-property/ interrupts;
+	interrupts-extended = <&intc GIC_SPI 587 IRQ_TYPE_LEVEL_HIGH>,
+			      <&tlmm 79 IRQ_TYPE_EDGE_FALLING>;
+
+	pinctrl-1 = <&bt_uart_sleep_cts>, <&bt_uart_sleep_rts>,
+		    <&bt_uart_sleep_txd>, <&bt_uart_sleep_rxd>;
+	pinctrl-names = "default", "sleep";
+
+	status = "okay";
+
+	bluetooth {
+		compatible = "qcom,wcn6855-bt";
+
+		vddrfacmn-supply = <&vreg_pmu_rfa_cmn_0p8>;
+		vddaon-supply = <&vreg_pmu_aon_0p8>;
+		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
+		vddwlmx-supply = <&vreg_pmu_wlmx_0p8>;
+		vddbtcmx-supply = <&vreg_pmu_btcmx_0p8>;
+		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
+		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
+		vddrfa1p8-supply = <&vreg_pmu_rfa_1p7>;
+
+		max-speed = <3200000>;
+	};
+};
+
+/* Display: BOE panel on a Raydium RM692E5 (DSC command mode), see drafts/panel/NOTES.md */
+/*
+ * #245: vote the display's memory bandwidth on the normal MDP path, not the "_DISP" one that sm8450.dtsi uses.
+ * The _DISP nodes belong to the display's own RSC, which this kernel has no voter for, so their BCMs (MM0, MM1,
+ * SH0, MC0, ACV) are sent through the application processors' RSC under the same addresses as the normal ones.
+ * Two BCM objects then own one hardware vote. The display's vote only ever went into the active set; the normal
+ * MM0 object, which no one else votes for, wrote "0" into the sleep set and "1" into the wake set. So each time
+ * every CPU went into cluster power collapse with the screen on, the multimedia NoC was turned off, and after the
+ * wake it ran at the lowest level until the display next changed its vote. A frame in flight at that moment gave
+ * DPU frame-done timeouts or stopped the whole SoC with no log (the release image's first-boot reset loop; the
+ * development phone had CPU power collapse turned off since 11-15, which hid it).
+ * On the normal nodes the display's vote is part of MM0/MM1/SH0/MC0 in all three sets while the display is
+ * powered, and msm_mdss drops it to 0 at runtime suspend, so system suspend is unchanged.
+ * Evidence: tmp/diag-245/fable/trace-t3.log (MM0 is address 0x50030).
+ */
+&mdss {
+	interconnects = <&mmss_noc MASTER_MDP QCOM_ICC_TAG_ALWAYS
+			 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,
+			<&mmss_noc MASTER_MDP QCOM_ICC_TAG_ALWAYS
+			 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,
+			<&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+			 &config_noc SLAVE_DISPLAY_CFG QCOM_ICC_TAG_ACTIVE_ONLY>;
+	interconnect-names = "mdp0-mem", "mdp1-mem", "cpu-cfg";
+	status = "okay";
+};
+&mdss_dsi0 {
+	vdda-supply = <&vreg_l10c_1p2>;	/* stock ctrl vdda-1p2 = pm8350c L10 (live.dts:6265, ctrl supply live.dts:30400), 1.2 V */
+	status = "okay";
+
+	panel@0 {
+		compatible = "oneplus,ovaltine-boe-rm692e5";
+		reg = <0>;
+
+		reset-gpios = <&tlmm 3 GPIO_ACTIVE_LOW>;
+		/* qcom,platform-panel-vout-gpio, function unconfirmed; drop if the panel works without it */
+		vout-gpios = <&tlmm 90 GPIO_ACTIVE_HIGH>;
+
+		vddio-supply = <&vreg_l12c_1p8>;	/* pm8350c L12, 1.8 V */
+		vci-supply = <&vreg_l13c_3p1>;		/* pm8350c L13, stock asks 3.1 V, see NOTES.md */
+
+		pinctrl-0 = <&lcd_reset_n_active>, <&mdp_vsync_active>, <&lcd_vout_active>;
+		pinctrl-1 = <&lcd_reset_n_suspend>, <&mdp_vsync_suspend>, <&lcd_vout_suspend>;
+		pinctrl-names = "default", "sleep";
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+&mdss_dsi0_out {
+	remote-endpoint = <&panel_in>;
+	data-lanes = <0 1 2 3>;
+};
+&mdss_dsi0_phy {
+	vdds-supply = <&vreg_l5b_0p88>;
+	status = "okay";
+};
+&tlmm {
+	/* sde_dsi_active / sde_dsi_suspend, gpio3 */
+	lcd_reset_n_active: lcd-reset-n-active-state {
+		pins = "gpio3";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	lcd_reset_n_suspend: lcd-reset-n-suspend-state {
+		pins = "gpio3";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	/* sde_te_active / sde_te_suspend, gpio86 */
+	mdp_vsync_active: mdp-vsync-active-state {
+		pins = "gpio86";
+		function = "mdp_vsync";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	mdp_vsync_suspend: mdp-vsync-suspend-state {
+		pins = "gpio86";
+		function = "mdp_vsync";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	/*
+	 * gpio90 (qcom,platform-panel-vout-gpio). No stock pinctrl state was
+	 * checked for it, plain gpio defaults here are a guess.
+	 */
+	lcd_vout_active: lcd-vout-active-state {
+		pins = "gpio90";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	lcd_vout_suspend: lcd-vout-suspend-state {
+		pins = "gpio90";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+};
+
+/*
+ * Adreno 730: zap shader split image from this phone's /vendor/firmware.
+ *
+ * The a730 GMU has no bandwidth table in drm/msm, so a6xx_gmu_set_freq()
+ * votes DDR from the AP through the OPP's opp-peak-kBps, as on sc8280xp and
+ * sm8550. sm8450.dtsi gives the GPU no path, which left the GPU fed only by
+ * the bootloader's interconnect votes. Values: stock kgsl bus-table-ddr
+ * (kBps) at the bus-freq of the nearest stock power level at or above each
+ * frequency.
+ */
+&gpu {
+	compatible = "qcom,adreno-730.2", "qcom,adreno";
+	interconnects = <&gem_noc MASTER_GFX3D QCOM_ICC_TAG_ALWAYS
+			 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
+	interconnect-names = "gfx-mem";
+	status = "okay";
+
+	zap-shader {
+		firmware-name = "qcom/sm8475/oneplus/ovaltine/a730_zap.mdt";
+	};
+};
+
+/*
+ * Adreno 730v3 (SM8475) operating points: the 13 levels stock kgsl runs on this phone
+ * (qcom,gpu-pwrlevels of qcom,adreno-gpu-gen7-4-0, 220 to 900 MHz) in place of the SM8450 table
+ * that sm8450.dtsi gives every SM8450 and SM8475 board. Each level keeps stock's frequency and
+ * its GX corner. From SVS up that is 4 to 11% more clock for the same corner, the lowest level
+ * drops one corner (MIN_SVS), and the two clocks that mainline ran above stock's frequency for
+ * a corner (350 and 421 MHz) are gone. 900 MHz (TURBO_L1) is new.
+ *
+ * opp-peak-kBps: stock's DDR level for the GPU level, the qcom,bus-table-ddr row its
+ * qcom,bus-freq names (1762742 kBps at 220 to 324 MHz up to 13086961 kBps from 815 MHz). The
+ * GMU votes it (the A730 BCM list in drm/msm), never the "off" row while the GPU is powered,
+ * and the vote goes away when the GPU suspends. Stock's bus governor also moves inside a
+ * window around that level under load; mainline has no bus governor, so this is stock's
+ * default vote per level.
+ *
+ * qcom,opp-acd-level: stock's ACD (adaptive clock distribution) setting for the level, the
+ * qcom,acd-level of the same frequency in the stock DT. ACD lowers the voltage margin the clock
+ * tree needs, so the same clock runs at a lower corner power. a6xx_gmu_acd_probe() sends the
+ * table to the GMU and tells AOSS. Off again with msm.disable_acd=1 on the kernel command line.
+ *
+ * qcom,opp-cx-level: stock's qcom,cx-level for the same level, the CX corner the GMU votes
+ * together with the GX one (0x1a0 to 0x40 in the stock DT, TURBO_L1 down to LOW_SVS).
+ */
+&gpu_opp_table {
+	/delete-node/ opp-818000000;
+	/delete-node/ opp-791000000;
+	/delete-node/ opp-734000000;
+	/delete-node/ opp-640000000;
+	/delete-node/ opp-599000000;
+	/delete-node/ opp-545000000;
+	/delete-node/ opp-492000000;
+	/delete-node/ opp-421000000;
+	/delete-node/ opp-350000000;
+	/delete-node/ opp-317000000;
+	/delete-node/ opp-285000000;
+	/delete-node/ opp-220000000;
+
+	opp-900000000 {
+		opp-hz = /bits/ 64 <900000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_TURBO_L1>;
+		opp-peak-kBps = <13086961>;
+		qcom,opp-acd-level = <0x882b5ffd>;
+		qcom,opp-cx-level = <RPMH_REGULATOR_LEVEL_TURBO_L1>;
+	};
+
+	opp-862000000 {
+		opp-hz = /bits/ 64 <862000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
+		opp-peak-kBps = <13086961>;
+		qcom,opp-acd-level = <0x882b5ffd>;
+		qcom,opp-cx-level = <RPMH_REGULATOR_LEVEL_TURBO>;
+	};
+
+	opp-815000000 {
+		opp-hz = /bits/ 64 <815000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_NOM_L1>;
+		opp-peak-kBps = <13086961>;
+		qcom,opp-acd-level = <0x882b5ffd>;
+		qcom,opp-cx-level = <RPMH_REGULATOR_LEVEL_NOM_L1>;
+	};
+
+	opp-765000000 {
+		opp-hz = /bits/ 64 <765000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_NOM>;
+		opp-peak-kBps = <12484375>;
+		qcom,opp-acd-level = <0x882c5ffd>;
+		qcom,opp-cx-level = <RPMH_REGULATOR_LEVEL_NOM>;
+	};
+
+	opp-710000000 {
+		opp-hz = /bits/ 64 <710000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_SVS_L2>;
+		opp-peak-kBps = <12484375>;
+		qcom,opp-acd-level = <0x882c5ffd>;
+		qcom,opp-cx-level = <RPMH_REGULATOR_LEVEL_NOM>;
+	};
+
+	opp-645000000 {
+		opp-hz = /bits/ 64 <645000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
+		opp-peak-kBps = <8171875>;
+		qcom,opp-acd-level = <0x882d5ffd>;
+		qcom,opp-cx-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
+	};
+
+	opp-580000000 {
+		opp-hz = /bits/ 64 <580000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_SVS_L0>;
+		opp-peak-kBps = <8171875>;
+		qcom,opp-acd-level = <0x882e5ffd>;
+		qcom,opp-cx-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
+	};
+
+	opp-515000000 {
+		opp-hz = /bits/ 64 <515000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_SVS>;
+		opp-peak-kBps = <6074218>;
+		qcom,opp-acd-level = <0x882e5ffd>;
+		qcom,opp-cx-level = <RPMH_REGULATOR_LEVEL_SVS>;
+	};
+
+	opp-439000000 {
+		opp-hz = /bits/ 64 <439000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_L2>;
+		opp-peak-kBps = <6074218>;
+		qcom,opp-acd-level = <0xc0285ffd>;
+		qcom,opp-cx-level = <RPMH_REGULATOR_LEVEL_SVS>;
+	};
+
+	opp-364000000 {
+		opp-hz = /bits/ 64 <364000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_L1>;
+		opp-peak-kBps = <2136718>;
+		qcom,opp-acd-level = <0xc0285ffd>;
+		qcom,opp-cx-level = <RPMH_REGULATOR_LEVEL_SVS>;
+	};
+
+	opp-324000000 {
+		opp-hz = /bits/ 64 <324000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS>;
+		opp-peak-kBps = <1762742>;
+		qcom,opp-acd-level = <0xc02a5ffd>;
+		qcom,opp-cx-level = <RPMH_REGULATOR_LEVEL_LOW_SVS>;
+	};
+
+	opp-285000000 {
+		opp-hz = /bits/ 64 <285000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D1>;
+		opp-peak-kBps = <1762742>;
+		qcom,opp-acd-level = <0xc02c5ffd>;
+		qcom,opp-cx-level = <RPMH_REGULATOR_LEVEL_LOW_SVS>;
+	};
+
+	opp-220000000 {
+		opp-hz = /bits/ 64 <220000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_MIN_SVS>;
+		opp-peak-kBps = <1762742>;
+		qcom,opp-acd-level = <0xc8285ffd>;
+		qcom,opp-cx-level = <RPMH_REGULATOR_LEVEL_LOW_SVS>;
+	};
+};
+
+/*
+ * Video codec (iris, VPU 2.0 with 4 pipes): H.264, HEVC and VP9 decode, H.264 and HEVC
+ * encode, through V4L2 stateful mem2mem (/dev/video-dec0, /dev/video-enc0 by udev). Stock
+ * runs the same block (qcom,vidc@aa00000, compatible qcom,msm-vidc-waipio): same reg, IRQ
+ * 174, SMMU streams 0x2180/0x2187 and 0x2184 (VMID 11), clock plan 240/338/366/444 MHz and
+ * video_region at 0x9fd00000 (redefined above, 7 MiB). Firmware: this phone's signed
+ * /vendor/firmware/vpu20_4v.mbn (video-firmware.2.4, HFI gen2, single ELF, load span
+ * 0x6ff020). As on sm8475-realme-senna-b. The firmware loads on the first open, and the
+ * core powers off 1.5 s after the last use (runtime PM).
+ */
+&iris {
+	firmware-name = "qcom/sm8475/oneplus/ovaltine/vpu20_4v.mbn";
+	status = "okay";
+};
+
+/*
+ * CPU (CPU to LLCC) and LLCC (LLCC to DDR) bandwidth monitors, ported from
+ * sm8550: the stock DT has them at the same offsets with the same
+ * interrupts (bwmon-llcc, bwmon-ddr). They scale the CPU's memory vote with
+ * load, which nothing else does once interconnect sync_state drops the
+ * bootloader's votes. Tables: stock llcc-freq-table x 16 B and
+ * ddr-freq-table x 4 B, in the MiB-based kBps units sm8550 uses.
+ */
+&soc {
+	pmu@19091000 {
+		compatible = "qcom,sm8450-llcc-bwmon", "qcom,sc7280-llcc-bwmon";
+		reg = <0 0x19091000 0 0x1000>;
+		interrupts = <GIC_SPI 81 IRQ_TYPE_LEVEL_HIGH>;
+		interconnects = <&mc_virt MASTER_LLCC QCOM_ICC_TAG_ACTIVE_ONLY
+				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ACTIVE_ONLY>;
+		operating-points-v2 = <&llcc_bwmon_opp_table>;
+
+		llcc_bwmon_opp_table: opp-table {
+			compatible = "operating-points-v2";
+
+			opp-0 { opp-peak-kBps = <2086000>; };
+			opp-1 { opp-peak-kBps = <2929000>; };
+			opp-2 { opp-peak-kBps = <5931000>; };
+			opp-3 { opp-peak-kBps = <6515000>; };
+			opp-4 { opp-peak-kBps = <7980000>; };
+			opp-5 { opp-peak-kBps = <10437000>; };
+			opp-6 { opp-peak-kBps = <12191000>; };
+		};
+	};
+
+	pmu@190b6400 {
+		compatible = "qcom,sm8450-cpu-bwmon", "qcom,sdm845-bwmon";
+		reg = <0 0x190b6400 0 0x600>;
+		interrupts = <GIC_SPI 581 IRQ_TYPE_LEVEL_HIGH>;
+		interconnects = <&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+				 &gem_noc SLAVE_LLCC QCOM_ICC_TAG_ACTIVE_ONLY>;
+		operating-points-v2 = <&cpu_bwmon_opp_table>;
+
+		cpu_bwmon_opp_table: opp-table {
+			compatible = "operating-points-v2";
+
+			opp-0 { opp-peak-kBps = <4577000>; };
+			opp-1 { opp-peak-kBps = <7110000>; };
+			opp-2 { opp-peak-kBps = <9155000>; };
+			opp-3 { opp-peak-kBps = <12298000>; };
+			opp-4 { opp-peak-kBps = <14236000>; };
+			opp-5 { opp-peak-kBps = <16265000>; };
+		};
+	};
+};
+
+/*
+ * Compute DSP. As on senna: without a DDR vote the CDSP never signals ready
+ * once interconnect sync_state drops the boot votes.
+ */
+&remoteproc_cdsp {
+	firmware-name = "qcom/sm8475/oneplus/ovaltine/cdsp.mdt";
+	interconnects = <&nsp_noc MASTER_CDSP_PROC QCOM_ICC_TAG_ALWAYS
+			 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
+	status = "okay";
+};
+
+/*
+ * PMIC RTC: wake alarms for suspend (rtcwake). Read-only time as on senna;
+ * systemd-timesyncd keeps the wall clock.
+ */
+&pmk8350_rtc {
+	status = "okay";
+};
+
+/*
+ * Sensor DSP (SSC): accelerometer, gyro, compass, light and proximity all
+ * sit behind it (no sensor on an AP bus). slpi_mem matches stock.
+ */
+&remoteproc_slpi {
+	firmware-name = "qcom/sm8475/oneplus/ovaltine/slpi.mdt";
+	status = "okay";
+};
+
+/* ADSP, pmic_glink (battery, USB-C) and the charger NTCs */
+#include "sm8475-oneplus-ovaltine-battery.dtsi"
+
+/* Speakers (TFA9874 x2) and microphones (WCD9385) */
+#include "sm8475-oneplus-ovaltine-audio.dtsi"
+
+/* OnePlus sensor description for the sensor DSP (SMEM item 130) */
+#include "sm8475-oneplus-ovaltine-sensors.dtsi"
+
+/* Modem DSP and its remote filesystem memory */
+#include "sm8475-oneplus-ovaltine-modem.dtsi"
+
+/* NFC controller (NXP SN110T) */
+#include "sm8475-oneplus-ovaltine-nfc.dtsi"
+
+/*
+ * Vibration motor: PM8350B HV haptics (HAP520), stock qcom,hv-haptics@f000.
+ * Driven by kernel/src/qcom-hv-haptics-mini.c (v2, built in since #159): direct play
+ * with the closed-loop brake, FIFO effects (fifo-empty IRQ), boot and factory LRA calibration.
+ */
+&pm8350b {
+	pm8350b_haptics: haptics@f000 {
+		compatible = "qcom,pm8350b-haptics";
+		/* HAP_CFG, HAP_PTN, HAP_HBST (stock reg = <0xf000 0xf100 0xf200>) */
+		reg = <0xf000>, <0xf100>, <0xf200>;
+		interrupts = <0x3 0xf0 0x1 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "fifo-empty";
+		qcom,lra-period-us = <5882>;		/* stock 0x16fa, about 170 Hz */
+		qcom,vmax-mv = <1280>;			/* stock direct-play 0x500 */
+		qcom,fifo-vmax-mv = <9100>;		/* stock 0x238c, FIFO full scale */
+		qcom,drv-sig-shape = <1>;		/* sine */
+		qcom,brake-mode = <1>;			/* closed loop */
+		qcom,brake-sig-shape = <1>;		/* sine */
+		qcom,brake-pattern = [ff 3f 1f];
+		/* PMK8350 SDAM 0x9d00: PBS hBoost trigger and the boot calibration */
+		nvmem = <&pmk8350_sdam_46>;
+		nvmem-names = "hap_cfg_sdam";
+		/* PMK8350 SDAM 0x7100 offset 0x7c: RNAT/RCAL store for the PBS closed-loop brake */
+		nvmem-cells = <&hap_cl_brake>;
+		nvmem-cell-names = "hap_cl_brake";
+	};
+};
+
+&pmk8350_sdam_2 {
+	hap_cl_brake: cl-brake@7c {
+		reg = <0x7c 0x1>;
+	};
+};
+
+/*
+ * Rear flash and torch: PM8350C flash LED controller, one LED on all four
+ * channels. Stock's camera flash (live.dts:31063) sets the torch current
+ * on torch_0/torch_1 and switches it with led_switch_2 (live.dts:11222),
+ * whose led-mask is 0x0f with qcom,symmetry-en: all four channels, the
+ * current split evenly. Until 2026-11-17 this node drove channels 1 and
+ * 2 only (two LEDs); the PMIC reported them enabled at 155 mA each with
+ * no fault, but the battery current did not move and nothing lit.
+ * Torch total 1000 mA (stock's two 500 mA torch sources), flash total
+ * capped by the driver at 2000 mA.
+ */
+&pm8350c_flash {
+	status = "okay";
+
+	led-0 {
+		function = LED_FUNCTION_FLASH;
+		function-enumerator = <0>;
+		color = <LED_COLOR_ID_WHITE>;
+		led-sources = <1>, <2>, <3>, <4>;
+		led-max-microamp = <1000000>;
+		flash-max-microamp = <2000000>;
+		flash-max-timeout-us = <1280000>;
+	};
+};
+
+/* Cameras, stage 0: ultrawide sensor probe over CCI (no capture yet) */
+#include "sm8475-oneplus-ovaltine-camera.dtsi"
+#include "sm8475-oneplus-ovaltine-camss.dtsi"
+#include "sm8475-oneplus-ovaltine-front-camera.dtsi"
+/* Main camera (IMX766, C-PHY), streaming test from build #73 (drafts/camera/main) */
+#include "sm8475-oneplus-ovaltine-main-camera.dtsi"
+/* Macro camera (OV02B10): linked to CSIPHY0, streams through CSID lite 0 / VFE lite 0 */
+#include "sm8475-oneplus-ovaltine-macro-camera.dtsi"
+
+/* Board thermistors as thermal zones, xo zone cooling */
+#include "sm8475-oneplus-ovaltine-thermal-sensors.dtsi"
+
+/* CPU cooling maps on the mainline CPU thermal zones */
+#include "sm8475-oneplus-ovaltine-cpu-cooling.dtsi"
+
+/* Stock's kernel thermal numbers: xo, PMIC and DDR maps, GPU junction 95 C, sub board and PA3 NTCs */
+#include "sm8475-oneplus-ovaltine-thermal-stock.dtsi"
+
+/* USB connector thermistors on ADC_TM 6 and 7 (battmgr; qcom_battmgr usbtemp_idle_watch) */
+#include "sm8475-oneplus-ovaltine-usb-therm.dtsi"
+
+/* PMIC battery current limit levels (VBAT on pm8350b, VPH on pm8350c): CPU and GPU caps on a supply droop */
+#include "sm8475-oneplus-ovaltine-bcl.dtsi"
+
+/*
+ * The Qualcomm crypto engine (qce, 1dfa000) has no usable driver: CRYPTO_DEV_QCE depends on BROKEN
+ * ("does not have exclusive access to the hardware, causing races with the secure world, slower than the
+ * CPU"). With the node enabled, fw_devlink waits for a consumer that never binds, so the interconnect
+ * providers aggre2_noc (1700000) and mc_virt (interconnect-1) never get sync_state() and the bootloader's
+ * DDR votes stay forever. The inline crypto engine for UFS (ice, 1d88000) is a separate node and stays.
+ */
+&crypto {
+	status = "disabled";
+};

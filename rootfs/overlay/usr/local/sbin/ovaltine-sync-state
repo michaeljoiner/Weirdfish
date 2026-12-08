@@ -1,0 +1,22 @@
+#!/bin/sh
+# Release bootloader-era clock and bandwidth votes that the kernel keeps
+# because a consumer device never got a driver (fw_devlink sync_state).
+# Forcing all of them (fw_devlink.sync_state=timeout) broke the GPU: gcc and
+# gpucc wait on the GMU, which the Adreno driver runs without binding, and
+# dropping their votes made the GMU stop answering. So only providers on the
+# allow list are released, and only when they are still pending.
+#
+# The four interconnects are safe once the A730 GMU keeps its own bandwidth
+# votes across frequency changes (kernel patch 0008, mode 1) and the host no
+# longer misses its replies (patch 0010): 7 min of GPU load, 919 frequency
+# changes, no HFI timeout, about 180 mW less with the screen on. Mode 1 is set
+# first, because releasing with mainline's mode 0 made the GMU stop answering.
+MODE=/sys/module/msm/parameters/a730_bw_mode
+[ -w "$MODE" ] && printf 1 > "$MODE" && echo "a730_bw_mode $(cat "$MODE")"
+[ "$(cat "$MODE" 2>/dev/null)" = 1 ] || { echo "a730_bw_mode not 1, keeping votes"; exit 0; }
+ALLOW="1500000.interconnect 19100000.interconnect 1700000.interconnect interconnect-1"
+for d in $ALLOW; do
+  f=/sys/bus/platform/devices/$d/state_synced
+  [ -r "$f" ] && [ "$(cat "$f")" = 0 ] && printf 1 > "$f" && echo "released $d"
+done
+exit 0

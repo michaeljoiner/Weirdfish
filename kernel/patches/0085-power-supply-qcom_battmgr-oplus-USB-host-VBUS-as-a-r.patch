@@ -1,0 +1,372 @@
+From b31f591be269880ae33717ad135ced27090c02f8 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 18:05:06 -0700
+Subject: [PATCH 6/9] power: supply: qcom_battmgr: oplus: USB host VBUS as a
+ regulator
+
+The OnePlus charger firmware only powers a USB device (host mode) when the
+host asks: at init OEM USB property 14 (USB_OTG_AP_ENABLE) = 1; it then
+reports a device with notification 0x50 and its removal with 0x51, and the
+host switches the PMIC boost with property 21 (USB_OTG_VBUS_REGULATOR_ENABLE).
+
+Register that boost as a regulator (the usb-vbus-regulator child of the
+pmic-glink node) and take the connector's vbus-supply as its consumer, so
+0x50/0x51 switch it through the regulator API and its state shows in the
+regulator core. Stock's battery check runs every second while VBUS is on
+(two hits in a row of: discharge above 3 A; battery above 54 C; discharge
+above 1.7 A with the battery above 45 C, below 0 C or under 10 percent turn
+VBUS off until the device is unplugged), and a connector overheat turns it
+off. Without the regulator node or the vbus-supply, host mode stays off.
+
+Replaces port patch 0052; its module parameters oplus_otg and otg_vbus are
+gone (the state is the regulator's).
+---
+ drivers/power/supply/qcom_battmgr.c | 269 +++++++++++++++++++++++++++-
+ 1 file changed, 268 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 97cbda3..86c5910 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -15,6 +15,10 @@
+ #include <linux/of_device.h>
+ #include <linux/power_supply.h>
+ #include <linux/property.h>
++#include <linux/regulator/consumer.h>
++#include <linux/regulator/driver.h>
++#include <linux/regulator/machine.h>
++#include <linux/regulator/of_regulator.h>
+ #include <linux/soc/qcom/pdr.h>
+ #include <linux/soc/qcom/pmic_glink.h>
+ #include <linux/math.h>
+@@ -303,6 +307,35 @@ static bool oplus_pd_9v;
+ module_param(oplus_pd_9v, bool, 0644);
+ MODULE_PARM_DESC(oplus_pd_9v, "OnePlus ADSP firmware: request the 9 V fixed PDO from USB PD chargers (stock behaviour)");
+ 
++/*
++ * USB host mode (OTG) VBUS, as stock oplus_chg with the PMIC as the boost
++ * source (qcom,otg_boost_src = 0, oplus_battery_sm8450.c): at init it writes
++ * USB_OTG_AP_ENABLE = 1; the firmware then reports an attached USB device
++ * with BC_OTG_ENABLE (0x50) and its removal with BC_OTG_DISABLE (0x51), and
++ * the AP turns the PMIC VBUS boost on and off with
++ * USB_OTG_VBUS_REGULATOR_ENABLE. Without these writes a USB device gets no
++ * VBUS.
++ *
++ * The boost is a regulator here ("usb-vbus-regulator" child of the
++ * pmic-glink node), and the connector names it as its vbus-supply. The
++ * firmware's 0x50/0x51 requests switch that supply through the regulator
++ * API, so the regulator core sees its state. While VBUS is on, stock checks
++ * every second and turns it off after two hits in a row of: battery
++ * discharge above 3 A; skin above 54 C; or discharge above 1.7 A with the
++ * skin above 45 C or below 0 C, or the battery under 10 percent
++ * (oplus_otg_status_check_work). This driver has no skin sensor and uses the
++ * battery temperature for the skin.
++ */
++#define OPLUS_USB_OTG_AP_ENABLE		14	/* OEM USB property */
++#define OPLUS_USB_OTG_VBUS_EN		21	/* OEM USB property, USB_OTG_VBUS_REGULATOR_ENABLE */
++#define OPLUS_NOTIF_OTG_ENABLE		0x50
++#define OPLUS_NOTIF_OTG_DISABLE		0x51
++#define OPLUS_OTG_CHECK_MS		1000
++#define OPLUS_OTG_IBAT_HIGH_UA		1700000
++#define OPLUS_OTG_IBAT_MAX_UA		3000000
++#define OPLUS_OTG_TEMP_HIGH		450	/* 0.1 C */
++#define OPLUS_OTG_TEMP_MAX		540
++#define OPLUS_OTG_LOW_SOC		10
+ 
+ /*
+  * Stock applies the 35 and 37 C input caps only while the screen is on
+@@ -628,6 +661,17 @@ struct qcom_battmgr {
+ 	bool usbtemp_armed;	/* an ADC_TM trip says the connector is warm */
+ 	bool usbtemp_hw;	/* the ADC_TM trips are wired to the cooling device */
+ 
++	/* OnePlus USB host mode: VBUS for an attached USB device */
++	struct regulator_dev *otg_rdev;	/* the PMIC boost, switched through the firmware */
++	struct regulator *otg_vbus;	/* the connector's vbus-supply (that boost) */
++	struct delayed_work otg_work;
++	bool otg_ap_enabled;	/* USB_OTG_AP_ENABLE written since the service came up */
++	bool otg_wanted;	/* the firmware reported a USB device (0x50) */
++	bool otg_on;		/* PMIC VBUS boost on (regulator state) */
++	bool otg_enabled;	/* this driver holds an enable on otg_vbus */
++	bool otg_refused;	/* turned off by the battery check until the device goes */
++	int otg_hits;
++	unsigned int otg_fails;
+ 
+ 
+ 	/* jiffies of the last answer per power_supply property, 0 = none */
+@@ -1663,6 +1707,12 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
+ 		    notification == OPLUS_NOTIF_PLUGIN_IRQ ||
+ 		    notification == OPLUS_NOTIF_APSD_DONE)
+ 			qcom_battmgr_oplus_kick(battmgr, 1000);
++		if ((notification == OPLUS_NOTIF_OTG_ENABLE ||
++		     notification == OPLUS_NOTIF_OTG_DISABLE) && battmgr->otg_vbus) {
++			WRITE_ONCE(battmgr->otg_wanted,
++				   notification == OPLUS_NOTIF_OTG_ENABLE);
++			mod_delayed_work(system_freezable_wq, &battmgr->otg_work, 0);
++		}
+ 		power_supply_changed(battmgr->usb_psy);
+ 		break;
+ 	default:
+@@ -2533,6 +2583,9 @@ static void qcom_battmgr_usbtemp_trip(struct qcom_battmgr *battmgr, int t[2], in
+ 		gpiod_set_value_cansleep(battmgr->usb_dischg, 1);
+ 	battmgr->oplus_icl_ua = 0;
+ 	usb_overheat = state;
++	/* host mode: the OTG worker turns the VBUS boost off while tripped */
++	if (battmgr->otg_vbus)
++		mod_delayed_work(system_freezable_wq, &battmgr->otg_work, 0);
+ 
+ 	dev_crit(battmgr->dev,
+ 		 "usbtemp: USB connector overheat (%d C / %d C, battery %d C): input off, Type-C port off, VBUS discharge on%s\n",
+@@ -2561,6 +2614,8 @@ static void qcom_battmgr_usbtemp_recover(struct qcom_battmgr *battmgr, int t[2])
+ 		 t[0], t[1]);
+ 	qcom_battmgr_oplus_set_icl(battmgr, OPLUS_ICL_SDP_UA);
+ 	qcom_battmgr_oplus_kick(battmgr, 2000);
++	if (battmgr->otg_vbus)
++		mod_delayed_work(system_freezable_wq, &battmgr->otg_work, 0);
+ 	power_supply_changed(battmgr->usb_psy);
+ }
+ 
+@@ -2577,7 +2632,8 @@ static void qcom_battmgr_usbtemp_worker(struct work_struct *work)
+ 	if (!battmgr->service_up)
+ 		return;
+ 
+-	if (!state && !battmgr->usb.online) {
++	if (!state && !battmgr->usb.online &&
++	    !READ_ONCE(battmgr->otg_on)) {
+ 		battmgr->usbtemp_base_at = 0;
+ 		if (battmgr->usbtemp_limited) {
+ 			battmgr->usbtemp_limited = false;
+@@ -2730,6 +2786,204 @@ static const struct thermal_cooling_device_ops qcom_battmgr_usbtemp_cdev_ops = {
+ 	.set_cur_state = qcom_battmgr_usbtemp_set_cur_state,
+ };
+ 
++/* Regulator side: the PMIC VBUS boost, switched through the firmware */
++static int qcom_battmgr_otg_vbus_set(struct regulator_dev *rdev, bool on)
++{
++	struct qcom_battmgr *battmgr = rdev_get_drvdata(rdev);
++	int ret;
++
++	ret = qcom_battmgr_oplus_req(battmgr, BATTMGR_USB_PROPERTY_SET,
++				     OPLUS_USB_OTG_VBUS_EN, on);
++	if (ret) {
++		dev_warn(battmgr->dev, "otg: VBUS %s failed: %d\n", on ? "on" : "off", ret);
++		return ret;
++	}
++	WRITE_ONCE(battmgr->otg_on, on);
++
++	return 0;
++}
++
++static int qcom_battmgr_otg_vbus_enable(struct regulator_dev *rdev)
++{
++	return qcom_battmgr_otg_vbus_set(rdev, true);
++}
++
++static int qcom_battmgr_otg_vbus_disable(struct regulator_dev *rdev)
++{
++	return qcom_battmgr_otg_vbus_set(rdev, false);
++}
++
++static int qcom_battmgr_otg_vbus_is_enabled(struct regulator_dev *rdev)
++{
++	struct qcom_battmgr *battmgr = rdev_get_drvdata(rdev);
++
++	return READ_ONCE(battmgr->otg_on);
++}
++
++static const struct regulator_ops qcom_battmgr_otg_vbus_ops = {
++	.enable = qcom_battmgr_otg_vbus_enable,
++	.disable = qcom_battmgr_otg_vbus_disable,
++	.is_enabled = qcom_battmgr_otg_vbus_is_enabled,
++};
++
++static const struct regulator_desc qcom_battmgr_otg_vbus_desc = {
++	.name = "usb-otg-vbus",
++	.ops = &qcom_battmgr_otg_vbus_ops,
++	.type = REGULATOR_VOLTAGE,
++	.owner = THIS_MODULE,
++	.fixed_uV = 5000000,
++	.n_voltages = 1,
++};
++
++/* Consumer side: the connector's supply, switched on the firmware's requests */
++static int qcom_battmgr_otg_switch(struct qcom_battmgr *battmgr, bool on)
++{
++	int ret;
++
++	if (battmgr->otg_enabled == on)
++		return 0;
++
++	ret = on ? regulator_enable(battmgr->otg_vbus) : regulator_disable(battmgr->otg_vbus);
++	if (!ret)
++		battmgr->otg_enabled = on;
++
++	return ret;
++}
++
++/*
++ * One work item for the whole OTG state: the 0x50/0x51 notifications, the
++ * connector protection and the battery check all kick it, so it never runs
++ * twice at once. It polls only while VBUS is on (freezable, so not in suspend).
++ */
++static void qcom_battmgr_otg_worker(struct work_struct *work)
++{
++	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
++						    struct qcom_battmgr, otg_work);
++	bool want;
++	int temp, ibat;
++	unsigned int soc;
++
++	if (!battmgr->service_up)
++		return;
++
++	if (!READ_ONCE(battmgr->otg_ap_enabled)) {
++		/* as stock's otg_init_work: let the firmware report USB devices */
++		if (qcom_battmgr_oplus_req(battmgr, BATTMGR_USB_PROPERTY_SET,
++					   OPLUS_USB_OTG_AP_ENABLE, 1)) {
++			dev_warn(battmgr->dev, "otg: host mode enable failed\n");
++		} else {
++			WRITE_ONCE(battmgr->otg_ap_enabled, true);
++			/* boot or ADSP restart: the firmware starts with VBUS off */
++			qcom_battmgr_otg_switch(battmgr, false);
++			battmgr->otg_refused = false;
++		}
++	}
++
++	want = READ_ONCE(battmgr->otg_wanted) &&
++	       !READ_ONCE(battmgr->usbtemp_state);
++
++	if (!want) {
++		if (battmgr->otg_enabled && !qcom_battmgr_otg_switch(battmgr, false))
++			dev_info(battmgr->dev, "otg: VBUS off\n");
++		if (!READ_ONCE(battmgr->otg_wanted))
++			battmgr->otg_refused = false;
++		battmgr->otg_hits = 0;
++		battmgr->otg_fails = 0;
++		return;
++	}
++
++	if (battmgr->otg_refused)
++		return;		/* until the device is unplugged (0x51) */
++
++	if (!battmgr->otg_enabled) {
++		if (qcom_battmgr_otg_switch(battmgr, true)) {
++			if (++battmgr->otg_fails < 3)
++				goto again;
++			return;
++		}
++		battmgr->otg_fails = 0;
++		battmgr->otg_hits = 0;
++		dev_info(battmgr->dev, "otg: USB device attached, VBUS on\n");
++		/* the connector protection also watches the plug while we supply it */
++		if (battmgr->usbtemp_chan[0] && !delayed_work_pending(&battmgr->usbtemp_work))
++			mod_delayed_work(system_freezable_wq, &battmgr->usbtemp_work, 0);
++	}
++
++	/* stock's battery check while VBUS is on */
++	if (qcom_battmgr_oplus_req(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_TEMP, 0) ||
++	    qcom_battmgr_oplus_req(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_CURR_NOW, 0) ||
++	    qcom_battmgr_oplus_req(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_CAPACITY, 0))
++		goto again;
++	temp = (int)battmgr->status.temperature;	/* 0.1 C */
++	ibat = battmgr->status.current_now;		/* uA, positive while discharging */
++	soc = battmgr->status.percent;
++
++	if (ibat > OPLUS_OTG_IBAT_MAX_UA || temp > OPLUS_OTG_TEMP_MAX ||
++	    (ibat > OPLUS_OTG_IBAT_HIGH_UA &&
++	     (temp > OPLUS_OTG_TEMP_HIGH || temp < 0 || soc < OPLUS_OTG_LOW_SOC)))
++		battmgr->otg_hits++;
++	else
++		battmgr->otg_hits = 0;
++
++	if (battmgr->otg_hits >= 2 && !qcom_battmgr_otg_switch(battmgr, false)) {
++		battmgr->otg_refused = true;
++		dev_warn(battmgr->dev,
++			 "otg: VBUS off (battery temp %d, %d mA, %u%%) until the USB device is unplugged\n",
++			 temp, ibat / 1000, soc);
++		return;
++	}
++again:
++	mod_delayed_work(system_freezable_wq, &battmgr->otg_work,
++			 msecs_to_jiffies(OPLUS_OTG_CHECK_MS));
++}
++
++/* The boost regulator and the connector's vbus-supply; without them no host mode VBUS */
++static int qcom_battmgr_otg_init(struct qcom_battmgr *battmgr)
++{
++	struct device *dev = battmgr->dev;
++	struct regulator_config cfg = {};
++	struct device_node *np, *conn;
++	int ret;
++
++	np = of_get_child_by_name(dev->of_node, "usb-vbus-regulator");
++	if (!np) {
++		dev_warn(dev, "otg: no usb-vbus-regulator node, no VBUS for USB devices\n");
++		return 0;
++	}
++
++	cfg.dev = dev;
++	cfg.driver_data = battmgr;
++	cfg.of_node = np;
++	cfg.init_data = of_get_regulator_init_data(dev, np, &qcom_battmgr_otg_vbus_desc);
++	if (cfg.init_data) {
++		struct regulator_init_data *init = (struct regulator_init_data *)cfg.init_data;
++
++		init->constraints.valid_ops_mask |= REGULATOR_CHANGE_STATUS;
++	}
++	battmgr->otg_rdev = devm_regulator_register(dev, &qcom_battmgr_otg_vbus_desc, &cfg);
++	of_node_put(np);
++	if (IS_ERR(battmgr->otg_rdev))
++		return dev_err_probe(dev, PTR_ERR(battmgr->otg_rdev),
++				     "otg: failed to register the VBUS regulator\n");
++
++	conn = of_get_child_by_name(dev->of_node, "connector");
++	if (!conn) {
++		dev_warn(dev, "otg: no connector node, no VBUS for USB devices\n");
++		return 0;
++	}
++	battmgr->otg_vbus = devm_of_regulator_get_optional(dev, conn, "vbus");
++	of_node_put(conn);
++	if (IS_ERR(battmgr->otg_vbus)) {
++		ret = PTR_ERR(battmgr->otg_vbus);
++		battmgr->otg_vbus = NULL;
++		if (ret == -EPROBE_DEFER)
++			return ret;
++		dev_warn(dev, "otg: no vbus-supply on the connector (%d), no VBUS for USB devices\n", ret);
++	}
++
++	return 0;
++}
++
+ static void qcom_battmgr_oplus_forget(void *data)
+ {
+ 	if (READ_ONCE(oplus_battmgr) == data)
+@@ -2753,6 +3007,11 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
+ 	/* a charger may already be attached at boot or after an ADSP restart */
+ 	if (battmgr->oplus) {
+ 		qcom_battmgr_oplus_kick(battmgr, 5000);
++		/* host mode: (re)enable it at boot and after an ADSP restart */
++		if (battmgr->otg_vbus) {
++			WRITE_ONCE(battmgr->otg_ap_enabled, false);
++			mod_delayed_work(system_freezable_wq, &battmgr->otg_work, 0);
++		}
+ 	}
+ }
+ 
+@@ -2954,6 +3213,14 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 				battmgr->usbtemp_hw = true;
+ 		}
+ 
++		ret = devm_delayed_work_autocancel(dev, &battmgr->otg_work,
++						   qcom_battmgr_otg_worker);
++		if (ret)
++			return ret;
++
++		ret = qcom_battmgr_otg_init(battmgr);
++		if (ret)
++			return ret;
+ 
+ 		ret = devm_add_action_or_reset(dev, qcom_battmgr_oplus_forget, battmgr);
+ 		if (ret)
+-- 
+2.50.1 (Apple Git-155)
+

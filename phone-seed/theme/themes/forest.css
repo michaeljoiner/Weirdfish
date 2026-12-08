@@ -1,0 +1,45 @@
+/* name: Forest, mode: dark, accent: #B6F24A */
+:root {
+  --bg: #0C120F;
+  --bg-outer: #070B09;
+  --surface: #131B16;
+  --surface-2: #1D2922;
+  --surface-3: #141C17;
+  --card: #101712;
+  --border: #1F2B24;
+  --border-2: #27362D;
+  --track: #1F2B24;
+  --dot-off: #34463B;
+  --text: #E7EFE9;
+  --text-dim: #86978C;
+  --text-dim-2: #A2B3A8;
+  --text-dim-3: #83918A;
+  --text-dim-4: #839289;
+  --text-dim-5: #829188;
+  --text-label: #C3D1C8;
+  --accent: #B6F24A;
+  --accent-text: #0B1405;
+  --danger: #FF7360;
+  --ok: #6FD98A;
+  --tile-from: #2A3A30;
+  --tile-to: #16201A;
+  --tile-border: rgba(255, 255, 255, 0.07);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --wallpaper: linear-gradient(var(--bg), var(--bg));
+}

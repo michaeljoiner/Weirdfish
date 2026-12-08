@@ -1,0 +1,138 @@
+#!/bin/sh
+# phone-waydroid VERB: run Android apps through Waydroid, as the phone user (not root).
+#   start                 container (needs sudo once, see below) + session in multi-window mode
+#   stop                  stop the session and the Android container
+#   status                one-line state plus the Android windows Hyprland knows
+#   density N|auto        set the Android screen density (dpi) and keep it; auto: follow Display size again
+#   fit [TEXT]            density from Settings > Display size (160 x scale), font scale from Text size (or TEXT)
+#   install-apk FILE      install an apk
+#   install-fdroid        download F-Droid (about 12 MB) and install it
+#   open FILE             copy FILE into Android's Download folder and open it in an Android app
+#   remove PKG            uninstall an Android app (its grid entry goes with it)
+#   grant PKG             give an app all-files access (skips its storage permission dialog)
+#   idle-check            used by phone-waydroid-idle.timer: stop Android after 10 min with no window
+#
+# The container is not started at boot (#143, 2026-11-09): `start` starts it, and a grid launch (waydroid app launch)
+# gets it through D-Bus activation (id.waydro.Container). idle-check stops it together with the session, and while
+# it is stopped the timer's check is one systemctl call (no waydroid status, which is Python).
+#
+# The session runs as the user unit phone-waydroid-session.service in session.slice, so
+# phone-memd (which only freezes scopes under app.slice) never touches it. The container is a
+# system service in system.slice, also outside phone-memd. Android suspends itself when no app is
+# visible (persist.waydroid.suspend, default on).
+verb=${1:-status}; [ $# -gt 0 ] && shift
+run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+export XDG_RUNTIME_DIR=$run
+[ -n "${WAYLAND_DISPLAY:-}" ] || export WAYLAND_DISPLAY=$(ls "$run" 2>/dev/null | grep -E '^wayland-[0-9]+$' | head -1)
+if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+  export HYPRLAND_INSTANCE_SIGNATURE=$(ls -t "$run/hypr" 2>/dev/null | head -1)
+fi
+
+windows() { hyprctl -j clients 2>/dev/null | jq -r '.[] | select(.class | startswith("waydroid.") or . == "Waydroid") | .class' 2>/dev/null; }
+session_up() { [ "$(waydroid status 2>/dev/null | sed -n 's/^Session:[[:space:]]*//p')" = RUNNING ]; }
+
+case "$verb" in
+  start)
+    systemctl is-active --quiet waydroid-container.service || /usr/bin/sudo -n /usr/local/sbin/phone-core waydroid start \
+      || { echo "container is not running; as root: systemctl start waydroid-container" >&2; exit 1; }
+    if ! session_up; then
+      # Waydroid writes debug.stagefright.ccodec=0 into waydroid_base.prop (init and upgrade), which turns
+      # Codec2 off and leaves Android without audio decoders. Drop it before the container starts.
+      grep -q '^debug.stagefright.ccodec' /var/lib/waydroid/waydroid_base.prop 2>/dev/null &&
+        /usr/bin/sudo -n /usr/local/sbin/phone-core waydroid prop-fix
+      # multi_windows is only read at session start: set it first (works while stopped, too).
+      waydroid prop set persist.waydroid.multi_windows true >/dev/null 2>&1
+      systemctl --user import-environment WAYLAND_DISPLAY XDG_RUNTIME_DIR HYPRLAND_INSTANCE_SIGNATURE 2>/dev/null
+      systemctl --user start phone-waydroid-session.service || waydroid session start >/dev/null 2>&1 &
+      i=0
+      while [ $i -lt 90 ]; do session_up && break; sleep 2; i=$((i+1)); done
+    fi
+    session_up || { echo "waydroid: session did not come up (journalctl --user -u phone-waydroid-session)" >&2; exit 1; }
+    # Starting the session can leave the screen on an empty workspace: the container's first
+    # surface comes and goes a few seconds after the session reports RUNNING. Watch for 15 s and
+    # go back home whenever the screen sits on an empty workspace with no Android window open.
+    i=0
+    while [ $i -lt 15 ]; do
+      [ -n "$(windows)" ] && break
+      # "ID WINDOWS" of the workspace on screen; home is workspace 1
+      case "$(hyprctl -j activeworkspace 2>/dev/null | jq -r '"\(.id) \(.windows)"')" in
+        "1 "*) ;;
+        *" 0") "$HOME/phone/bin/hypr" workspace 1 >/dev/null 2>&1 ;;
+      esac
+      sleep 1; i=$((i+1))
+    done
+    : > "$run/phone-waydroid-lastwin"   # a fresh session counts as activity for the idle stop
+    "$0" fit >/dev/null 2>&1 &          # Android's density and font scale follow Display size and Text size
+    echo "waydroid: session running" ;;
+  stop)
+    waydroid session stop 2>/dev/null
+    systemctl --user stop phone-waydroid-session.service 2>/dev/null
+    /usr/bin/sudo -n /usr/local/sbin/phone-core waydroid stop 2>/dev/null || echo "container still running (stop it as root to free its memory)" ;;
+  status)
+    waydroid status 2>/dev/null
+    echo "windows: $(windows | tr '\n' ' ')" ;;
+  density)
+    [ -n "${1:-}" ] || { echo "usage: phone-waydroid density 320|auto" >&2; exit 2; }
+    mkdir -p "$HOME/.config/phone"
+    if [ "$1" = auto ]; then rm -f "$HOME/.config/phone/waydroid-density"; exec "$0" fit; fi
+    case "$1" in *[!0-9]*) echo "density: a number of dpi or auto" >&2; exit 2 ;; esac
+    echo "$1" > "$HOME/.config/phone/waydroid-density"
+    /usr/bin/sudo -n /usr/local/sbin/phone-core waydroid density "$1" ;;
+  fit)
+    # Android's size follows the phone's (scale2 2026-11-18): density = 160 x the Display size scale, so an Android dp is
+    # one logical px of the shell (Small 2.0 = 320 dpi, Default 2.4 = 384, Large 2.7 = 432, Larger 3.0 = 480, Largest
+    # 3.375 = 540; Android's own range on a 1080 px phone is about 320 to 560), and font_scale = Text size (0.9 to 2).
+    # A density set by hand (density N) wins. Quiet no-op while Android is not running; the server runs it after a
+    # Display size or Text size change, `start` after the session comes up.
+    systemctl is-active --quiet waydroid-container.service || exit 0
+    session_up || exit 0
+    dpi=$(cat "$HOME/.config/phone/waydroid-density" 2>/dev/null)
+    if [ -z "$dpi" ]; then
+      sc=$(hyprctl -j monitors 2>/dev/null | jq -r '.[0].scale // empty')
+      [ -n "$sc" ] && dpi=$(awk -v s="$sc" 'BEGIN { printf "%d", s * 160 + 0.5 }')
+    fi
+    txt=${1:-$(jq -r '.appearance.text // 1' "$HOME/.local/share/phone/settings.json" 2>/dev/null)}
+    case "$txt" in ''|null|*[!0-9.]*) txt=1 ;; esac
+    [ -n "$dpi" ] && /usr/bin/sudo -n /usr/local/sbin/phone-core waydroid density "$dpi" >/dev/null
+    /usr/bin/sudo -n /usr/local/sbin/phone-core waydroid font-scale "$txt" >/dev/null
+    echo "waydroid: density ${dpi:-unchanged}, font scale $txt" ;;
+  install-apk)
+    [ -f "${1:-}" ] || { echo "usage: phone-waydroid install-apk FILE.apk" >&2; exit 2; }
+    "$0" start && waydroid app install "$1" ;;
+  install-fdroid)
+    tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+    curl -fL -o "$tmp/F-Droid.apk" https://f-droid.org/F-Droid.apk || exit 1
+    "$0" start && waydroid app install "$tmp/F-Droid.apk" ;;
+  open)
+    [ -f "${1:-}" ] || { echo "usage: phone-waydroid open FILE" >&2; exit 2; }
+    "$0" start >/dev/null || exit 1
+    # The name goes into a root shell command inside Android: keep only safe characters.
+    f=$(realpath "$1"); name=$(basename "$f" | tr -c 'A-Za-z0-9._-' '_' | sed 's/_*$//')
+    mime=$(file -b --mime-type "$f" 2>/dev/null || echo '*/*')
+    # /sdcard is root-only on the host side, so stream the file in through the container shell (root's phone-core
+    # checks the name and the type: letters, digits, dot, dash, underscore)
+    cat "$f" | /usr/bin/sudo -n /usr/local/sbin/phone-core waydroid put "$name" || exit 1
+    /usr/bin/sudo -n /usr/local/sbin/phone-core waydroid view "$name" "$mime" >/dev/null ;;
+  remove)
+    [ -n "${1:-}" ] || { echo "usage: phone-waydroid remove PACKAGE" >&2; exit 2; }
+    "$0" start >/dev/null && waydroid app remove "$1" ;;
+  grant)
+    [ -n "${1:-}" ] || { echo "usage: phone-waydroid grant PACKAGE" >&2; exit 2; }
+    # appops MANAGE_EXTERNAL_STORAGE and the two storage permissions, in root's phone-core
+    /usr/bin/sudo -n /usr/local/sbin/phone-core waydroid grant "$1" 2>/dev/null
+    echo "granted; close and reopen the app (force-stop leaves a dead window, so it is not done here)" ;;
+  idle-check)
+    systemctl is-active --quiet waydroid-container.service || exit 0
+    session_up || { /usr/bin/sudo -n /usr/local/sbin/phone-core waydroid stop 2>/dev/null; exit 0; }
+    stamp=$run/phone-waydroid-lastwin
+    if [ -n "$(windows)" ]; then : > "$stamp"; exit 0; fi
+    [ -f "$stamp" ] || { : > "$stamp"; exit 0; }
+    # stamp older than 10 minutes and no window: stop the session (frees about 1 to 1.5 GB)
+    if [ -n "$(find "$stamp" -mmin +10 2>/dev/null)" ]; then
+      logger -t phone-waydroid "no Android window for 10 min, stopping the session and the container"
+      waydroid session stop; rm -f "$stamp"
+      systemctl --user stop phone-waydroid-session.service 2>/dev/null
+      /usr/bin/sudo -n /usr/local/sbin/phone-core waydroid stop 2>/dev/null
+    fi ;;
+  *) sed -n 2,13p "$0"; exit 2 ;;
+esac

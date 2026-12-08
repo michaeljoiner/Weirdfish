@@ -1,0 +1,10 @@
+#
+# This file is parsed by pam_env module
+#
+# Syntax: simple "KEY=VAL" pairs on separate lines
+#
+# glibc 2.43 malloc on AArch64 madvises heaps and thread arenas for huge pages (the greetd session:
+# Hyprland and every app it starts). With /etc/tmpfiles.d/phone-memory.conf those regions get 64 KB folios
+# (hugepages-64kB madvise), never 2 MB ones (hugepages-2048kB never). issue #416. Same line in
+# /etc/systemd/{system,user}.conf.d/90-phone-malloc.conf.
+GLIBC_TUNABLES=glibc.malloc.hugetlb=1

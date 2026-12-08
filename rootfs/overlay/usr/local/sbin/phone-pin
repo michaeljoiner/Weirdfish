@@ -1,0 +1,717 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""phone-pin: the lock screen passcode, checked by PAM, with rate limiting and the lock policy.
+
+The passcode is the password of a system account `phonepin` (no shell, no home, never logs in). It lives in
+/etc/shadow as a yescrypt hash like any password and is checked by pam_unix through the PAM service
+`phone-lock` (/etc/pam.d/phone-lock). Nothing else on the phone sees it or a hash of it.
+
+State (2026-11-04, task #45, docs/SECURITY.md "Passcode"): counters, times, the kind and a copy of the shadow hash
+live in /home/.phone-lock/state.json, a nested btrfs subvolume (root, 0700). The boot rollback (Volume Up, three
+failed boots) swaps @ only, and snapshots of @home do not descend into nested subvolumes, so neither can bring back
+an old /etc/shadow entry or an old wrong-passcode count: every run of this program first puts /etc/shadow and the
+world-readable flag /var/lib/phone-lock/pin-set back in line with that state (reconcile()). /var/lib/phone-lock/
+state.json is the pre-2026-11-04 copy, still written as a mirror and read only for the first migration.
+
+  phone-pin serve     one request on stdin, one reply on stdout (phone-pin@.service, socket /run/phone-pin.sock,
+                      group phoneuser). JSON lines, see handle().
+  phone-pin sync      reconcile at boot (phone-pin-sync.service, before the session)
+  phone-pin status    state as JSON (root)
+  phone-pin clear     remove the passcode and the counters (root; the recovery path: `ssh root@phone phone-pin clear`)
+  phone-pin check PIN verify a passcode from the command line (root; for tests, same rate limit)
+
+Kinds: "digits" (4 to 6 digits; the keypad submits at the last one, so the length is public) and "text"
+(4 to 64 printable ASCII characters; the length is not public).
+
+Policy (modelled on Android and iOS): the passcode, not a biometric, is required after a boot, after 72 h without a
+passcode entry, after 4 h without any unlock, and after 5 failed biometric tries. strong() says which. The windows
+are measured on CLOCK_BOOTTIME (counts suspend, cannot be set), so a changed wall clock moves nothing; a new boot
+always asks for the passcode.
+Wrong passcodes: none for the first 4, then 30 s, 1, 2, 5, 10, 15, 30 min (6th to 11th wait), 1 h from the 16th
+failure and 3 h from the 26th on. A failure is
+counted before PAM runs, so a check killed half way still counts. A wait is measured on the boot clock; after a
+reboot the current wait starts again in full (time with the phone off does not count).
+
+Fingerprints (with the fingerprint lane, task #44): fpjvd (root) reports results with op "bio"; a match leaves a
+single-use ticket that op "unlock" {method:"fingerprint"} needs within 10 s; op "confirm" (the "Confirm it's you"
+prompt) uses the same ticket or a counted passcode and never unlocks. op "grant" opens a 5 minute window
+(after a counted passcode check) that fpjvd asks for with "granted" before enrolling or deleting prints.
+"""
+import ctypes
+import ctypes.util
+import fcntl
+import json
+import os
+import hashlib
+import hmac
+import base64
+import re
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+DIR = "/var/lib/phone-lock"
+LEGACY = DIR + "/state.json"     # before 2026-11-04; now a mirror (inside @, so a rollback can change it: never trusted)
+FLAG = DIR + "/pin-set"          # world readable, empty: a passcode is set (read by the session at start)
+SDIR = "/home/.phone-lock"       # the state that counts: nested subvolume, outside rollbacks and @home snapshots
+STATE = SDIR + "/state.json"
+USER = "phonepin"
+SERVICE = "phone-lock"
+SHADOW = "/etc/shadow"
+DIGITS_MIN, DIGITS_MAX = 4, 6
+TEXT_MIN, TEXT_MAX = 4, 64
+YESCRYPT_COST = 8                # about 200 ms per check on the phone (5, the default, is 27 ms; 9 is 420 ms)
+PIN_EVERY_MS = 72 * 3600 * 1000
+IDLE_MS = 4 * 3600 * 1000
+BIO_FAILS = 5
+TICKET_MS = 10 * 1000
+GRANT_MS = 5 * 60 * 1000
+GRANT_PURPOSES = ("fingerprints",)
+FREE_FAILS = 4
+DELAYS = [30, 60, 120, 300, 600, 900, 1800, 1800, 1800, 1800, 1800] + [3600] * 10 + [3 * 3600]   # s, 5th wrong on;
+# 3 h from the 26th on (review R8): at 3 h a try, half of the 10,000 four-digit passcodes take about 1.7 years.
+
+
+def log(*a):
+    print("phone-pin:", *a, file=sys.stderr, flush=True)
+
+
+def wall_ms():
+    return int(time.time() * 1000)
+
+
+def boot_ms():
+    return int(time.clock_gettime(time.CLOCK_BOOTTIME) * 1000)
+
+
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+DEFAULTS = {"v": 2, "pinSet": False, "kind": "", "len": 0, "hash": "", "fails": 0,
+            "waitMs": 0, "waitBoot": "", "waitFrom": 0,          # the current wait: length, boot, boot-clock start
+            "pinBoot": "", "pinAt": 0, "unlockAt": 0,            # boot-clock times of the last passcode and unlock
+            "lastPinAt": 0, "lastUnlockAt": 0,                   # wall clock, for display only
+            "bioFails": 0, "ticket": None, "grants": {},
+            "mark": ""}                                          # the confirm mark (op "mark"): a word the owner chose
+
+
+# ---- /etc/shadow (read directly: Python 3.13 has no spwd) ----
+def shadow_hash():
+    """The phonepin field 2 of /etc/shadow, or None when the account is missing."""
+    try:
+        with open(SHADOW) as f:
+            for line in f:
+                p = line.rstrip("\n").split(":")
+                if p[0] == USER and len(p) > 1:
+                    return p[1]
+    except OSError as e:
+        log("cannot read", SHADOW, e)
+    return None
+
+
+def usable(h):
+    return bool(h) and h[0] not in "!*" and h.startswith("$")
+
+
+def chpasswd_e(h):
+    # The hash goes on stdin, never in argv (a process list would show it).
+    r = subprocess.run(["/usr/bin/chpasswd", "-e"], input=f"{USER}:{h}\n".encode(), capture_output=True, timeout=20)
+    if r.returncode != 0:
+        log("chpasswd -e failed:", r.stderr.decode(errors="replace").strip()[:200])
+    return r.returncode == 0
+
+
+def lock_account():
+    subprocess.run(["/usr/bin/passwd", "-l", USER], capture_output=True, timeout=20)
+
+
+# ---- state ----
+def fsync_dir(d):
+    try:
+        fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def write_json(path, obj, mode=0o600):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        json.dump(obj, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+    fsync_dir(os.path.dirname(path))
+
+
+def ensure_sdir():
+    """The state's own subvolume. Created once; a plain directory where /home is not btrfs (or no btrfs tool)."""
+    if os.path.isdir(SDIR):
+        return False
+    made = False
+    if os.path.exists("/usr/bin/btrfs"):
+        r = subprocess.run(["/usr/bin/btrfs", "-q", "subvolume", "create", SDIR], capture_output=True, timeout=20)
+        made = r.returncode == 0
+        if not made:
+            log("btrfs subvolume create failed:", r.stderr.decode(errors="replace").strip()[:200])
+    if not made:
+        os.makedirs(SDIR, exist_ok=True)
+    os.chown(SDIR, 0, 0)
+    os.chmod(SDIR, 0o700)
+    log("created", SDIR, "(subvolume)" if made else "(directory)")
+    return True
+
+
+def load():
+    """The state that counts. Missing directory: first migration (from the old copy and /etc/shadow). Directory there
+    but the file missing or unreadable: never weaken anything; rebuild from /etc/shadow as it is, passcode kind text
+    (the lock page's text field takes digits too) and a full wait armed."""
+    fresh = ensure_sdir()
+    try:
+        with open(STATE) as f:
+            s = json.load(f)
+        if not isinstance(s, dict):
+            raise ValueError("not an object")
+        for k, v in DEFAULTS.items():
+            s.setdefault(k, v if not isinstance(v, dict) else {})
+        return s
+    except FileNotFoundError:
+        if not fresh:
+            log("state missing in", SDIR, "(not a first start): rebuilding from /etc/shadow, nothing weakened")
+            return rebuild(strict=True)
+        log("first start with", SDIR, ": migrating from", LEGACY, "and /etc/shadow")
+        return rebuild(strict=False)
+    except (OSError, ValueError) as e:
+        log("state unreadable (%s): rebuilding from /etc/shadow, nothing weakened" % e)
+        return rebuild(strict=True)
+
+
+def rebuild(strict):
+    s = json.loads(json.dumps(DEFAULTS))
+    h = shadow_hash()
+    old = {}
+    try:
+        with open(LEGACY) as f:
+            old = json.load(f)
+    except (OSError, ValueError):
+        pass
+    if usable(h):
+        s.update(pinSet=True, hash=h)
+        if not strict and old.get("pinSet") and 4 <= int(old.get("len") or 0) <= 6:
+            s.update(kind="digits", len=int(old["len"]))
+        else:
+            s.update(kind="text", len=0)
+        s["fails"] = max(int(old.get("fails") or 0), FREE_FAILS if strict else 0)
+        if strict:
+            s.update(waitMs=delay_for(max(s["fails"], FREE_FAILS + 1)) * 1000, waitBoot=boot_id(), waitFrom=boot_ms())
+    save(s, sync_shadow=False)
+    return s
+
+
+def save(s, sync_shadow=True):
+    """/home state first (fsync, rename, fsync dir), then shadow and the flag follow it."""
+    s.pop("_dirty", None)
+    ensure_sdir()
+    write_json(STATE, s)
+    try:
+        os.makedirs(DIR, mode=0o755, exist_ok=True)
+        mirror = {k: s[k] for k in ("pinSet", "len", "fails", "bioFails")}
+        mirror.update(kind=s["kind"], note="mirror only; the state is in " + STATE)
+        write_json(LEGACY, mirror)
+    except OSError as e:
+        log("mirror:", e)
+    if sync_shadow:
+        reconcile(s)
+
+
+def reconcile(s):
+    """/etc/shadow and the pin-set flag follow the /home state (a rolled back @ or a hand edit is put right)."""
+    h = shadow_hash()
+    if s["pinSet"]:
+        if s["hash"] and h != s["hash"]:
+            log("shadow entry differs from the state (rollback or edit): restoring it")
+            chpasswd_e(s["hash"])
+        if not os.path.exists(FLAG):
+            open(FLAG, "a").close()
+            os.chmod(FLAG, 0o644)
+            log("pin-set flag restored")
+    else:
+        if usable(h):
+            log("shadow has a passcode the state does not: locking the account")
+            lock_account()
+        if os.path.exists(FLAG):
+            os.unlink(FLAG)
+
+
+def delay_for(fails):
+    if fails <= FREE_FAILS:
+        return 0
+    return DELAYS[min(fails - FREE_FAILS - 1, len(DELAYS) - 1)]
+
+
+def retry_ms(s):
+    """Time left in the current wait. A wait from an earlier boot starts again now, in full."""
+    if not s["waitMs"]:
+        return 0
+    if s["waitBoot"] != boot_id():
+        s.update(waitBoot=boot_id(), waitFrom=boot_ms())
+        s["_dirty"] = True
+    return max(0, s["waitFrom"] + s["waitMs"] - boot_ms())
+
+
+def strong(s):
+    """Why the passcode (and not a biometric) is needed now, or None."""
+    if not s["pinSet"]:
+        return None
+    if s["pinBoot"] != boot_id():
+        return "boot"
+    n = boot_ms()
+    if n - s["pinAt"] > PIN_EVERY_MS:
+        return "72h"
+    if n - s["unlockAt"] > IDLE_MS:
+        return "4h"
+    if s["bioFails"] >= BIO_FAILS:
+        return "biometric"
+    return None
+
+
+# ---- PAM through libpam (ctypes): the passcode is checked by pam_unix, service "phone-lock" ----
+_pam = ctypes.CDLL(ctypes.util.find_library("pam") or "libpam.so.0")
+_libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
+_libc.calloc.restype = ctypes.c_void_p
+_libc.calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+_libc.strdup.restype = ctypes.c_void_p
+_libc.strdup.argtypes = [ctypes.c_char_p]
+
+
+class _Msg(ctypes.Structure):
+    _fields_ = [("msg_style", ctypes.c_int), ("msg", ctypes.c_char_p)]
+
+
+class _Resp(ctypes.Structure):
+    _fields_ = [("resp", ctypes.c_void_p), ("resp_retcode", ctypes.c_int)]
+
+
+_CONV = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.POINTER(_Msg)),
+                         ctypes.POINTER(ctypes.POINTER(_Resp)), ctypes.c_void_p)
+
+
+class _Conv(ctypes.Structure):
+    _fields_ = [("conv", _CONV), ("appdata_ptr", ctypes.c_void_p)]
+
+
+_pam.pam_start.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(_Conv), ctypes.POINTER(ctypes.c_void_p)]
+_pam.pam_authenticate.argtypes = [ctypes.c_void_p, ctypes.c_int]
+_pam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+
+
+def pam_check(pin):
+    secret = pin.encode()
+
+    def talk(n, msgs, resp, _data):
+        arr = _libc.calloc(n, ctypes.sizeof(_Resp))
+        if not arr:
+            return 5    # PAM_BUF_ERR
+        for i in range(n):
+            if msgs[i].contents.msg_style in (1, 2):      # PAM_PROMPT_ECHO_OFF / ON
+                r = ctypes.cast(arr + i * ctypes.sizeof(_Resp), ctypes.POINTER(_Resp))
+                r.contents.resp = _libc.strdup(secret)
+        resp[0] = ctypes.cast(arr, ctypes.POINTER(_Resp))
+        return 0
+
+    cb = _CONV(talk)
+    conv = _Conv(cb, None)
+    h = ctypes.c_void_p()
+    rc = _pam.pam_start(SERVICE.encode(), USER.encode(), ctypes.byref(conv), ctypes.byref(h))
+    if rc != 0:
+        return False
+    rc = _pam.pam_authenticate(h, 0)
+    _pam.pam_end(h, rc)
+    return rc == 0
+
+
+# ---- yescrypt through libcrypt (the library pam_unix uses), cost above the default ----
+_crypt = ctypes.CDLL(ctypes.util.find_library("crypt") or "libcrypt.so.2")
+_crypt.crypt_gensalt.restype = ctypes.c_char_p
+_crypt.crypt_gensalt.argtypes = [ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p, ctypes.c_int]
+_crypt.crypt.restype = ctypes.c_char_p
+_crypt.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+
+
+def make_hash(pin):
+    salt = _crypt.crypt_gensalt(b"$y$", YESCRYPT_COST, None, 0)
+    if not salt:
+        return None
+    h = _crypt.crypt(pin.encode(), salt)
+    h = h.decode() if h else ""
+    return h if h.startswith("$y$") else None
+
+
+# ---- operations ----
+def public(s):
+    return {"ok": True, "pinSet": s["pinSet"], "markSet": bool(s["pinSet"] and s.get("mark")), "kind": s["kind"] if s["pinSet"] else "",
+            "len": s["len"] if s["pinSet"] and s["kind"] == "digits" else 0, "fails": s["fails"],
+            "retryMs": retry_ms(s), "strong": strong(s), "bioFails": s["bioFails"],
+            "lastPinAt": s["lastPinAt"], "lastUnlockAt": s["lastUnlockAt"]}
+
+
+def valid(pin, kind):
+    """None when fine, else the reason."""
+    if not isinstance(pin, str) or not pin.isascii():
+        return "the passcode is plain letters, digits and symbols"
+    if kind == "digits":
+        if pin.isdigit() and DIGITS_MIN <= len(pin) <= DIGITS_MAX:
+            return None
+        return f"the passcode is {DIGITS_MIN} to {DIGITS_MAX} digits"
+    if kind == "text":
+        if not (TEXT_MIN <= len(pin) <= TEXT_MAX):
+            return f"the passcode is {TEXT_MIN} to {TEXT_MAX} characters"
+        if any(not (0x20 <= ord(c) <= 0x7e) for c in pin):
+            return "the passcode is plain letters, digits and symbols"
+        if pin.strip() != pin:
+            return "the passcode cannot start or end with a space"
+        return None
+    return "kind: digits or text"
+
+
+def passed(s, unlock=True):
+    """A right passcode: the counters start again. unlock=False (op "confirm"): the phone is not unlocked by it, so
+    the 4 h unlock window and lastUnlockAt stay as they are."""
+    n = boot_ms()
+    s.update(fails=0, waitMs=0, waitBoot="", waitFrom=0, bioFails=0, pinBoot=boot_id(), pinAt=n, lastPinAt=wall_ms(),
+             ticket=None)
+    if unlock:
+        s.update(unlockAt=n, lastUnlockAt=wall_ms())
+
+
+def verify(s, pin, unlock=True):
+    """Rate limited passcode check. Returns (ok, reply). The failure is counted and saved before PAM runs."""
+    if not s["pinSet"]:
+        return False, {"ok": False, "code": "nopin", "error": "no passcode is set"}
+    left = retry_ms(s)
+    if left > 0:
+        return False, {"ok": False, "code": "wait", "retryMs": left, "fails": s["fails"], "error": "too many wrong passcodes"}
+    if not isinstance(pin, str) or not pin:
+        # Nothing typed: not a guess, so not counted (it tells nothing about the passcode).
+        return False, {"ok": False, "code": "pin", "retryMs": 0, "fails": s["fails"], "error": "passcode required"}
+    s["fails"] += 1
+    d = delay_for(s["fails"])
+    s.update(waitMs=d * 1000, waitBoot=boot_id(), waitFrom=boot_ms())
+    save(s, sync_shadow=False)          # counted now: a check killed during PAM stays a failure
+    ok = isinstance(pin, str) and 0 < len(pin) <= TEXT_MAX and pam_check(pin)
+    if ok:
+        passed(s, unlock)
+        return True, None
+    return False, {"ok": False, "code": "pin", "retryMs": d * 1000, "fails": s["fails"], "error": "wrong passcode"}
+
+
+# The confirm mark (docs/SECURITY.md "Confirm it's you", C1): a word the owner picks with the passcode, shown on the
+# real "Confirm it's you" sheet and the lock screen's passcode keys, so a look-alike drawn by an app cannot show it.
+# Plain text, 1 to 24 characters, no control or direction characters. Never in status: only op "mark-get" gives it.
+MARK_MAX = 24
+MARK_BAD = re.compile("[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+
+
+def clean_mark(w):
+    if not isinstance(w, str):
+        return None
+    w = " ".join(MARK_BAD.sub(" ", w).split())
+    return w if len(w) <= MARK_MAX else None
+
+
+
+# Passwords vault (passcode lane, #996, docs/SECURITY.md "Passwords"): a root-only pepper mixed into the vault's key
+# encryption key, so a copy of ~/.local/share/phone/vault.json alone cannot be guessed against without root.
+VAULT_PEPPER = os.path.join(SDIR, "vault-pepper")
+
+
+def vault_pepper():
+    try:
+        with open(VAULT_PEPPER, "rb") as f:
+            p = f.read()
+        if len(p) == 32:
+            return p
+        # Review #68: a damaged pepper is an error, never silently replaced (that would lose every vault key for good).
+        raise RuntimeError("vault pepper is damaged")
+    except FileNotFoundError:
+        pass
+    ensure_sdir()
+    p = os.urandom(32)
+    tmp = VAULT_PEPPER + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, p)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, VAULT_PEPPER)
+    fsync_dir(SDIR)
+    return p
+
+
+def handle(req):
+    """op: status | verify {pin} | set {pin, kind?, old?} | remove {pin} | unlock {method} |
+    confirm {method: fingerprint | passcode, pin?} (never unlocks) | mark {pin, word} | mark-get | bio {result} (root) |
+    biofail | grant {pin, purpose} | granted {purpose} (root) | clear (root).
+    set with a passcode already set needs `old` (the current one); remove needs `pin`."""
+    op = req.get("op")
+    root = req.get("_uid") == 0
+    s = load()
+    reconcile(s)                        # before every check: a rollback without a reboot cannot desync
+    if op == "status":
+        rep = public(s)
+        if s.pop("_dirty", False):
+            save(s, sync_shadow=False)
+        return rep
+    if op == "vault-kek":
+        ok, rep = verify(s, req.get("pin"), unlock=False)   # counted, waits apply, as the lock; never an unlock
+        save(s, sync_shadow=False)
+        if not ok:
+            return rep
+        try:
+            salt = base64.b64decode(req.get("salt") or "", validate=True)
+        except Exception:
+            salt = b""
+        if len(salt) < 16:
+            return {"ok": False, "code": "salt"}
+        st = hashlib.scrypt(req["pin"].encode(), salt=salt, n=1 << 15, r=8, p=1, maxmem=64 << 20, dklen=32)
+        try:
+            pepper = vault_pepper()
+        except Exception:
+            return {"ok": False, "code": "pepper", "error": "the vault pepper is damaged"}
+        kek = hmac.new(pepper, st, hashlib.sha256).digest()
+        return {"ok": True, "kek": base64.b64encode(kek).decode()}
+    if op == "verify":
+        ok, rep = verify(s, req.get("pin"))
+        save(s)
+        return {**public(s), "ok": True} if ok else rep
+    if op == "set":
+        pin = req.get("pin")
+        kind = req.get("kind") or ("digits" if isinstance(pin, str) and pin.isdigit() and len(pin) <= DIGITS_MAX else "text")
+        bad = valid(pin, kind)
+        if bad:
+            return {"ok": False, "code": "format", "error": bad}
+        if s["pinSet"]:
+            ok, rep = verify(s, req.get("old"))
+            save(s)
+            if not ok:
+                return rep
+        h = make_hash(pin)
+        if not h:
+            return {"ok": False, "code": "system", "error": "could not hash the passcode"}
+        old_state = dict(s)
+        s.update(pinSet=True, kind=kind, len=len(pin) if kind == "digits" else 0, hash=h, grants={})
+        passed(s)
+        save(s, sync_shadow=False)      # the /home state first, then shadow
+        if not chpasswd_e(h):
+            save(old_state)
+            return {"ok": False, "code": "system", "error": "could not store the passcode"}
+        reconcile(s)
+        if not pam_check(pin):          # what PAM will check from now on
+            log("PAM does not accept the new passcode: put back")
+            save(old_state)
+            return {"ok": False, "code": "system", "error": "could not store the passcode"}
+        return public(s)
+    if op == "remove":
+        ok, rep = verify(s, req.get("pin"))
+        if not ok:
+            save(s)
+            return rep
+        s.update(pinSet=False, kind="", len=0, hash="", ticket=None, grants={}, mark="")
+        save(s)
+        return {**public(s), "fingerprintsWipe": True}
+    if op == "unlock":
+        # A way in that is not the passcode: a fingerprint, with a fresh ticket left by fpjvd (op "bio").
+        if req.get("method") != "fingerprint":
+            return {"ok": False, "code": "method", "error": "unlock is for fingerprints; the passcode uses verify"}
+        if not s["pinSet"]:
+            return {"ok": False, "code": "nopin", "error": "no passcode is set"}
+        why = strong(s)
+        if why:
+            return {"ok": False, "code": "strong", "reason": why, "error": "the passcode is required: " + why}
+        t = s.get("ticket")
+        s["ticket"] = None
+        if not t or t.get("boot") != boot_id() or not (0 <= boot_ms() - int(t.get("at", -10**12)) <= TICKET_MS):
+            save(s, sync_shadow=False)
+            return {"ok": False, "code": "ticket", "error": "no fresh fingerprint match"}
+        n = boot_ms()
+        s.update(unlockAt=n, lastUnlockAt=wall_ms())
+        save(s)
+        return public(s)
+    if op == "confirm":
+        # "Confirm it's you" (docs/SECURITY.md C1 to C9): the owner agrees to one action while the phone is unlocked.
+        # Never an unlock: no unlockAt, no lastUnlockAt, no flag, no shadow write. Passcode tries use the same counter
+        # and waits as verify (a wrong one is counted before PAM, a failed confirm resets nothing). A fingerprint needs
+        # the same fresh single-use ticket from fpjvd as unlock, and is refused while the policy wants the passcode.
+        method = req.get("method")
+        if not s["pinSet"]:
+            return {"ok": False, "code": "nopin", "error": "no passcode is set"}
+        if method == "passcode":
+            ok, rep = verify(s, req.get("pin"), unlock=False)
+            save(s, sync_shadow=False)
+            return {**public(s), "ok": True, "confirmed": True, "method": "passcode"} if ok else rep
+        if method != "fingerprint":
+            return {"ok": False, "code": "method", "error": "method: fingerprint or passcode"}
+        why = strong(s)
+        if why:
+            return {"ok": False, "code": "strong", "reason": why, "error": "the passcode is required: " + why}
+        t = s.get("ticket")
+        s["ticket"] = None
+        save(s, sync_shadow=False)
+        if not t or t.get("boot") != boot_id() or not (0 <= boot_ms() - int(t.get("at", -10**12)) <= TICKET_MS):
+            return {"ok": False, "code": "ticket", "error": "no fresh fingerprint match"}
+        return {**public(s), "ok": True, "confirmed": True, "method": "fingerprint"}
+    if op == "bio":
+        if not root:
+            return {"ok": False, "code": "denied", "error": "root only"}
+        if req.get("result") == "match":
+            s["ticket"] = {"boot": boot_id(), "at": boot_ms()}
+        elif req.get("result") == "nomatch":
+            s["bioFails"] += 1
+            s["ticket"] = None
+        else:
+            return {"ok": False, "code": "op", "error": "result: match or nomatch"}
+        save(s, sync_shadow=False)
+        return public(s)
+    if op == "biofail":
+        # Counted by fpjvd now (op "bio"); a miss reported from the session does nothing.
+        if root:
+            s["bioFails"] += 1
+            save(s, sync_shadow=False)
+        return public(s)
+    if op == "grant":
+        purpose = req.get("purpose")
+        if purpose not in GRANT_PURPOSES:
+            return {"ok": False, "code": "op", "error": "purpose: " + ", ".join(GRANT_PURPOSES)}
+        ok, rep = verify(s, req.get("pin"))
+        if not ok:
+            save(s)
+            return rep
+        s["grants"] = {**(s.get("grants") or {}), purpose: {"boot": boot_id(), "until": boot_ms() + GRANT_MS}}
+        save(s)
+        return {**public(s), "grantMs": GRANT_MS}
+    if op == "granted":
+        if not root:
+            return {"ok": False, "code": "denied", "error": "root only"}
+        g = (s.get("grants") or {}).get(req.get("purpose"))
+        left = g["until"] - boot_ms() if g and g.get("boot") == boot_id() else 0
+        if left > 0 and req.get("consume") is True:
+            # One passcode, one use (fpjvd consumes on EnrollStart; deletes only look).
+            s["grants"] = {k: v for k, v in (s.get("grants") or {}).items() if k != req.get("purpose")}
+            save(s, sync_shadow=False)
+        return {"ok": True, "granted": left > 0, "leftMs": max(0, left)}
+    if op == "mark":
+        # Set or remove ("" ) the confirm mark: a counted passcode check that never unlocks, as op "confirm".
+        if not s["pinSet"]:
+            return {"ok": False, "code": "nopin", "error": "no passcode is set"}
+        word = clean_mark(req.get("word"))
+        if word is None:
+            return {"ok": False, "code": "format", "error": "the mark is up to %d characters of plain text" % MARK_MAX}
+        ok, rep = verify(s, req.get("pin"), unlock=False)
+        if not ok:
+            save(s, sync_shadow=False)
+            return rep
+        s["mark"] = word
+        save(s, sync_shadow=False)
+        return {**public(s), "ok": True}
+    if op == "mark-get":
+        return {"ok": True, "mark": s.get("mark", "") if s["pinSet"] else ""}
+    if op == "clear":
+        if not root:
+            return {"ok": False, "code": "denied", "error": "root only"}
+        s = json.loads(json.dumps(DEFAULTS))
+        save(s)
+        lock_account()
+        return {**public(s), "fingerprintsWipe": True}
+    return {"ok": False, "code": "op", "error": "unknown op"}
+
+
+def session_uid():
+    try:
+        with open("/proc/self/loginuid") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return -1
+
+
+def session_locked():
+    if os.path.exists("/run/user/1000/phone-locked"):
+        return True
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            try:
+                with open("/proc/%s/cmdline" % pid, "rb") as f:
+                    if b"phone-locker.py" in f.read():
+                        return True
+            except OSError:
+                pass
+    return False
+
+
+def locked_handle(req):
+    os.makedirs(DIR, mode=0o755, exist_ok=True)
+    fd = os.open(DIR + "/.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return handle(req)
+    finally:
+        os.close(fd)
+
+
+def serve():
+    try:
+        creds = socket.socket(fileno=os.dup(0)).getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        uid = struct.unpack("3i", creds)[1]
+    except OSError:
+        uid = -1
+    line = sys.stdin.buffer.readline(4096)
+    try:
+        req = json.loads(line)
+        if not isinstance(req, dict):
+            raise ValueError
+    except ValueError:
+        rep = {"ok": False, "code": "json", "error": "bad request"}
+    else:
+        req["_uid"] = uid
+        if uid not in (0, 1000):
+            rep = {"ok": False, "code": "denied", "error": "not allowed"}
+        else:
+            rep = locked_handle(req)
+    sys.stdout.write(json.dumps(rep) + "\n")
+    sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "serve":
+        serve()
+    elif os.geteuid() != 0:
+        sys.exit("phone-pin: run as root")
+    elif cmd == "status":
+        print(json.dumps(locked_handle({"op": "status", "_uid": 0})))
+    elif cmd == "sync":
+        r = locked_handle({"op": "status", "_uid": 0})
+        print(json.dumps({"ok": r.get("ok"), "pinSet": r.get("pinSet"), "kind": r.get("kind")}))
+    elif cmd == "clear":
+        # Through the agents' sudo (loginuid 1000: a process of the owner's session) and the phone locked: refused,
+        # whatever path or interpreter started this file (review R7: `sudo python3 /usr/local/sbin/phone-pin clear`
+        # passed phone-sudo's name check). Root over SSH (loginuid 0) keeps the recovery path.
+        if session_uid() == 1000 and session_locked():
+            sys.exit("phone-pin: refused: the phone is locked; clear it as root over SSH, or unlock first")
+        print(json.dumps(locked_handle({"op": "clear", "_uid": 0})))
+    elif cmd == "check" and len(sys.argv) > 2:
+        print(json.dumps(locked_handle({"op": "verify", "pin": sys.argv[2], "_uid": 0})))
+    else:
+        sys.exit(__doc__)

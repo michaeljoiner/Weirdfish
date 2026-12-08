@@ -1,0 +1,1 @@
+{"name": "Chromium", "iconName": "chromium", "color": "#4285F4", "description": "Google's open source browser, set up for this phone (config/chromium-flags.conf).", "exec": "chromium", "class": "chromium"}

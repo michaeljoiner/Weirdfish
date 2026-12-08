@@ -1,0 +1,45 @@
+/* name: Solitude, mode: dark, accent: #798186 */
+:root {
+  --bg: #101315;
+  --bg-outer: #090A0C;
+  --surface: #1C1F21;
+  --surface-2: #2A2D2F;
+  --surface-3: #202224;
+  --card: #171A1C;
+  --border: #282B2C;
+  --border-2: #313436;
+  --track: #282B2C;
+  --dot-off: #454748;
+  --text: #CACCCC;
+  --text-dim: #949797;
+  --text-dim-2: #9DA0A0;
+  --text-dim-3: #949596;
+  --text-dim-4: #949596;
+  --text-dim-5: #949697;
+  --text-label: #AEB0B1;
+  --accent: #798186;
+  --accent-text: #101315;
+  --danger: #E3775F;
+  --ok: #9FA5A9;
+  --tile-from: #313436;
+  --tile-to: #1C1F21;
+  --tile-border: rgba(255, 255, 255, 0.07);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --wallpaper: radial-gradient(120% 55% at 50% 110%, #303437 0%, transparent 60%), linear-gradient(var(--bg), var(--bg));
+}

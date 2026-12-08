@@ -1,0 +1,39 @@
+From: video lane <draft>
+Subject: [PATCH] media: iris: leave buffers queued when STREAMON fails in the error state
+
+vb2_start_streaming() passes the queued buffers to buf_queue() and only then calls start_streaming(). When
+the instance is already in IRIS_INST_ERROR, iris_vb2_buf_queue() completes each of them with
+VB2_BUF_STATE_ERROR, which puts them on the done list. start_streaming() then fails with -EBUSY, and vb2
+warns (videobuf2-core.c:1821 on #152, WARN_ON(!list_empty(&q->done_list)), "driver isn't cleaning up properly
+after a failed start_streaming()"). Seen four times on 2026-10-21 from Showtime (GstPlay and multiqueue0:src
+threads, x19 = -16) and twice per run of seektest.py since.
+
+In the error state, before start_streaming() is called, keep the buffer on the m2m list instead; the error
+path of iris_vb2_start_streaming() hands it back with VB2_BUF_STATE_QUEUED as the vb2 contract asks. A buffer
+queued while streaming in the error state is still completed with an error as before.
+
+This only removes the WARN; the error state itself comes from 0135 (draft 0002). Built in batch A (#155), not yet run.
+Check: after a failing seektest.py run (without 0002) the kernel log has no videobuf2-core WARN.
+---
+--- a/drivers/media/platform/qcom/iris/iris_vb2.c
++++ b/drivers/media/platform/qcom/iris/iris_vb2.c
+@@ -296,6 +296,19 @@
+ 
+ 	mutex_lock(&inst->lock);
+ 	if (inst->state == IRIS_INST_ERROR) {
++		/*
++		 * vb2 passes the queued buffers to the driver right before
++		 * start_streaming(). Completing them here with an error puts
++		 * them on the done list, and vb2 warns when start_streaming()
++		 * then fails (videobuf2-core.c, "driver isn't cleaning up").
++		 * Keep them on the m2m list; start_streaming() fails with
++		 * -EBUSY and hands them back as QUEUED.
++		 */
++		if (!vb2_start_streaming_called(vb2->vb2_queue)) {
++			v4l2_m2m_buf_queue(inst->m2m_ctx, vbuf);
++			mutex_unlock(&inst->lock);
++			return;
++		}
+ 		ret = -EBUSY;
+ 		goto exit;
+ 	}

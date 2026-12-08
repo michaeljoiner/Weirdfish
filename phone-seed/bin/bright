@@ -1,0 +1,33 @@
+#!/bin/sh
+# Change the screen brightness and show the brightness HUD on the overlay.
+#   bright up [step]   bright down [step]   bright set PERCENT
+# Step defaults to 5 (percent). Never below 1% (0 would black out the touch screen).
+# Percent is of the panel's normal maximum, DBV 3515 (#376): levels above it are the
+# panel's high brightness range, which only autobright enters (outdoors), so 100% here
+# is 3515 whether the kernel exposes max_brightness 3515 or 4095 (panel 0004).
+ptok=@${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-api-header; [ -r "${ptok#@}" ] || ptok="X-Phone-Token:"   # phone-server's token (docs/API.md "Token")
+NORMAL_MAX=3515
+step=${2:-5}
+info=$(brightnessctl -m -c backlight 2>/dev/null)
+raw=$(echo "$info" | cut -d, -f3); max=$(echo "$info" | cut -d, -f5)
+n=$NORMAL_MAX
+case "$max" in ''|*[!0-9]*) ;; *) [ "$max" -gt 0 ] && [ "$max" -lt "$n" ] && n=$max ;; esac
+case "$raw" in ''|*[!0-9]*) cur=50 ;; *) cur=$(( (raw * 100 + n / 2) / n )) ;; esac
+[ "$cur" -gt 100 ] && cur=100
+case "$1" in
+  up)   new=$((cur + step)) ;;
+  down) new=$((cur - step)) ;;
+  set)  new=${2:-50} ;;
+  *)    echo "usage: bright up|down [step] | set PERCENT" >&2; exit 2 ;;
+esac
+[ "$new" -gt 100 ] && new=100
+[ "$new" -lt 1 ] && new=1
+# "up" while autobright holds a high brightness level: keep it rather than dim to 100%.
+if ! { [ "$1" = up ] && [ "${raw:-0}" -gt "$n" ]; }; then
+  lvl=$(( (new * n + 50) / 100 )); [ "$lvl" -lt 1 ] && lvl=1
+  brightnessctl -q -c backlight set "$lvl"
+fi
+curl -H "$ptok" -s -m 1 -X POST -H 'Content-Type: application/json' \
+  -d "{\"kind\":\"brightness\",\"value\":$new}" \
+  "${PHONE_API:-http://127.0.0.1:7777}/api/hud" >/dev/null 2>&1
+exit 0

@@ -1,0 +1,21 @@
+[Unit]
+StartLimitIntervalSec=0
+Description=Notification server (org.freedesktop.Notifications) with shade, history and Do Not Disturb
+PartOf=graphical-session.target
+Before=phone-server.service phone-shell.service phone-overlay.service
+
+[Service]
+# Type=dbus: the unit counts as started once it owns the bus name, so apps
+# started after it can send notifications at once.
+Type=dbus
+BusName=org.freedesktop.Notifications
+ExecStart=/usr/bin/python3 %h/phone/shell/notifyd.py
+Restart=always
+RestartSec=2
+# Never give up after a crash loop (no start limit: the default 5 starts in 10 s would leave it dead until
+# reboot, #80), but back off to 30 s between tries while it keeps failing.
+RestartSteps=5
+RestartMaxDelaySec=30
+
+[Install]
+WantedBy=graphical-session.target

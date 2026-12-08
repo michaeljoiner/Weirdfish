@@ -1,0 +1,13 @@
+[Unit]
+Description=Touch boost: shell uclamp and CPU floors while a finger is on the screen (issue #193, #572)
+
+[Service]
+ExecStart=/usr/local/bin/phone-boostd
+# Puts back what a crashed or killed instance left raised (it keeps that in /run/phone-boostd.json while boosted).
+ExecStopPost=/usr/local/bin/phone-boostd reset
+Restart=on-failure
+RestartSec=2
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

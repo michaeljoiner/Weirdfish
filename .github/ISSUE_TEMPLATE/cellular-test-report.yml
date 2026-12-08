@@ -1,0 +1,71 @@
+name: Cellular test report
+description: You put a SIM card in a Weirdfish phone. Tell us what happened (docs/SIM-TESTING.md).
+title: "Cellular: <model>, <country>, <carrier>"
+labels: ["cellular", "test report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. Follow docs/SIM-TESTING.md in this repository first. Known gaps, no need to report them:
+        no call audio, no emergency calls (never dial one to test), no MMS, one SIM at a time.
+
+        **Do not post your IMEI, IMSI, ICCID, EID or phone number**, or screenshots that show them.
+        `sudo phone-cellular report` removes them, but read it before you paste it.
+  - type: dropdown
+    id: model
+    attributes:
+      label: Model
+      options: [CPH2417 (North America), CPH2415 (EU, UK, rest of world), CPH2413 (India), Not sure]
+    validations: {required: true}
+  - type: input
+    id: country
+    attributes: {label: Country, placeholder: "e.g. Germany"}
+    validations: {required: true}
+  - type: input
+    id: carrier
+    attributes:
+      label: Carrier
+      description: The network on the SIM, and the host network if it is an MVNO (e.g. "Mint, on T-Mobile").
+    validations: {required: true}
+  - type: input
+    id: build
+    attributes:
+      label: Weirdfish build
+      description: Output of `uname -v`, and the OxygenOS build you installed from.
+  - type: dropdown
+    id: insert
+    attributes:
+      label: How the SIM went in
+      options: [Phone off, then powered on, Inserted with the phone on (hot insert), Second slot only (two-slot phones)]
+    validations: {required: true}
+  - type: checkboxes
+    id: results
+    attributes:
+      label: What worked
+      description: Tick what you saw work. Leave the rest unticked and describe it below.
+      options:
+        - label: "SIM seen (Settings > Mobile network says Ready or asks for the PIN)"
+        - label: "Registered on the network (operator name shown, bars)"
+        - label: "Carrier profile named your carrier (`sudo phone-carrier-profile status`)"
+        - label: "Mobile data with Wi-Fi off (ping, a web page)"
+        - label: "IPv6 address on the mobile connection"
+        - label: "Text sent"
+        - label: "Text received"
+        - label: "Long text (over 160 characters) and emoji"
+        - label: "Texts with Wi-Fi off"
+        - label: "Incoming call rang and showed the caller"
+        - label: "Mobile data off and on, 4G and 5G switch"
+        - label: "Cellular came back after airplane mode"
+  - type: textarea
+    id: notes
+    attributes:
+      label: What you saw
+      description: Step by step from docs/SIM-TESTING.md, especially where something stopped. Battery drain from step 10 if you measured it.
+    validations: {required: true}
+  - type: textarea
+    id: report
+    attributes:
+      label: phone-cellular report
+      description: Paste the contents of `sudo phone-cellular report > ~/cellular-report.txt`, after reading it.
+      render: text
+    validations: {required: true}

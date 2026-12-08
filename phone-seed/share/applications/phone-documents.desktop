@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Documents
+Comment=Read PDFs
+Exec=/home/phoneuser/phone/bin/phone-documents %f
+Icon=/home/phoneuser/phone/apps/documents/icon.png
+MimeType=application/pdf;
+NoDisplay=true
+Terminal=false

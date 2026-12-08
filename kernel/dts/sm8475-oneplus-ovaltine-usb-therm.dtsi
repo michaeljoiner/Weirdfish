@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * OnePlus 10T (ovaltine): the two USB-C connector thermistors on the PMK8350
+ * ADC_TM, so the PMIC watches them in hardware and the charger driver does
+ * not have to poll (with qcom_battmgr usbtemp_idle_watch=1). battmgr lane draft (kernel/drafts/battmgr/README.md).
+ * Goes to kernel/dts/, included after sm8475-oneplus-ovaltine-thermal-sensors.dtsi
+ * (board-include.patch, after T7's include); needs battery-dtsi.patch (pmic_glink label and
+ * #cooling-cells) and battmgr series 0005.
+ *
+ * Channels: the same VADC channels stock and patch 0040 read (live.dts:10516,
+ * usb_temp_adc 0x14a = PM8350 GPIO2 = "usbtemp_l"; usb_supplementary_temp_adc
+ * 0x14b = PM8350 GPIO3 = "usbtemp_r"). Stock never put them on the ADC_TM, it
+ * polled them; stock's ADC_TM holds 8 other thermistors.
+ *
+ * ADC_TM gen2 has 8 channels (reg 0-7): thermal-sensors.dtsi uses 0-3,
+ * thermal2's T7 (thermal-stock.dtsi) 4 (sub board) and 5 (pa3); this file
+ * takes 6 and 7, the last two. cp1/cp2 stay off the ADC_TM (issue #384).
+ *
+ * Units: these zones read through the PM7 100k table (adcmap7_100k), which is
+ * in 1/1024 C, so trip temperatures are written as real C x 1.024.
+ *
+ * Trip: 34 C real (34816), 2 C hysteresis (2048), type active, bound to the
+ * qcom_battmgr "usb-connector" cooling device (cooling cells <lower upper>).
+ * Crossing it starts stock-rate connector checks (500 ms, 100 ms from 40 C)
+ * within the ADC_TM's 1 s measurement period. No polling-delay: the zones
+ * update on threshold interrupts only.
+ */
+
+&pmk8350_adc_tm {
+	usb-conn-l-therm@6 {
+		reg = <6>;
+		io-channels = <&pmk8350_vadc PM8350_ADC7_GPIO1_100K_PU(1)>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+
+	usb-conn-r-therm@7 {
+		reg = <7>;
+		io-channels = <&pmk8350_vadc PM8350_ADC7_GPIO2_100K_PU(1)>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+};
+
+&{/thermal-zones} {
+	usb-conn-l-thermal {
+		thermal-sensors = <&pmk8350_adc_tm 6>;
+
+		trips {
+			usb_conn_l_watch: trip-point0 {
+				temperature = <34816>;
+				hysteresis = <2048>;
+				type = "active";
+			};
+		};
+
+		cooling-maps {
+			map0 {
+				trip = <&usb_conn_l_watch>;
+				cooling-device = <&pmic_glink 1 1>;
+			};
+		};
+	};
+
+	usb-conn-r-thermal {
+		thermal-sensors = <&pmk8350_adc_tm 7>;
+
+		trips {
+			usb_conn_r_watch: trip-point0 {
+				temperature = <34816>;
+				hysteresis = <2048>;
+				type = "active";
+			};
+		};
+
+		cooling-maps {
+			map0 {
+				trip = <&usb_conn_r_watch>;
+				cooling-device = <&pmic_glink 1 1>;
+			};
+		};
+	};
+};

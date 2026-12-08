@@ -1,0 +1,43 @@
+From: Agent 30 (kernel #106) <draft>
+Subject: [PATCH] media: iris: tear the secure-ARP child down with of_platform_device_destroy()
+
+iris_secure_arp_init() creates the secure-arp child with of_platform_device_create(), which sets OF_POPULATED on
+its node, and the devm action removed it with platform_device_unregister(), which leaves the flag set. After an
+rmmod, the next probe's of_platform_device_create() returned NULL for the still "populated" node and the probe
+failed with -ENODEV without a word: on kernel #177, rmmod + modprobe qcom_iris left no /dev/video* until a reboot
+(camera lane, 2026-11-07 22:4x). Use the matching of_platform_device_destroy(), which clears the flag, and log the
+failure if creation still fails.
+---
+--- a/drivers/media/platform/qcom/iris/iris_secure_arp.c
++++ b/drivers/media/platform/qcom/iris/iris_secure_arp.c
+@@ -272,9 +272,17 @@
+ 	},
+ };
+ 
++/*
++ * The child was made by of_platform_device_create(), which marks its node OF_POPULATED. Undo it with the matching
++ * of_platform_device_destroy(): a plain platform_device_unregister() left the flag set, so the next probe's
++ * of_platform_device_create() returned NULL and qcom_iris could never be loaded again without a reboot
++ * (rmmod + modprobe left no /dev/video* and logged nothing, 2026-11-07).
++ */
+ static void iris_secure_unregister(void *data)
+ {
+-	platform_device_unregister(data);
++	struct platform_device *pdev = data;
++
++	of_platform_device_destroy(&pdev->dev, NULL);
+ }
+ 
+ int iris_secure_arp_init(struct iris_core *core)
+@@ -287,8 +295,10 @@
+ 		return 0;
+ 	pdev = of_platform_device_create(np, NULL, core->dev);
+ 	of_node_put(np);
+-	if (!pdev)
++	if (!pdev) {
++		dev_err(core->dev, "secure-arp: cannot create the child device (node still populated?)\n");
+ 		return -ENODEV;
++	}
+ 	core->secure_arp_dev = &pdev->dev;
+ 	return devm_add_action_or_reset(core->dev, iris_secure_unregister, pdev);
+ }

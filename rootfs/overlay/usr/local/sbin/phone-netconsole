@@ -1,0 +1,40 @@
+#!/bin/sh
+# phone-netconsole (board #158 step 1, agent30 2026-11-09): send the kernel log to a UDP listener on the Mac
+# (tools/netconsole-listen) while Wi-Fi is up, so a freeze that ends in a reset still leaves its last kernel lines
+# somewhere: RAM does not survive the reset, and journald is frozen during suspend callbacks, which is exactly when
+# the DPM watchdog prints its 4 s warning and stack.
+#
+# Development phones only. It does nothing unless /etc/ovaltine/netconsole.conf names a target, and that file is not
+# in the overlay or the release image (a kernel log sent in clear to a LAN address is not for owners' phones):
+#   TARGET=<address of the listening computer>   # the Mac's IPv4 address
+#   PORT=6666              # optional
+#   DEV=wlp1s0             # optional
+# The target's MAC address is resolved now (a unicast frame; broadcast over Wi-Fi goes at the lowest rate and is
+# not retried). Runs at boot and from the NetworkManager dispatcher whenever the Wi-Fi link comes up again.
+# Sets the console log level to 5 so warnings (level 4, the DPM watchdog's first report) reach netconsole; about 6
+# such lines an hour on this phone. --off removes the target and restores level 4.
+set -u
+CONF=${PHONE_NETCONSOLE_CONF:-/etc/ovaltine/netconsole.conf}
+NC=/sys/kernel/config/netconsole
+T=$NC/mac
+off() {
+  [ -d "$T" ] && { echo 0 > "$T/enabled" 2>/dev/null; rmdir "$T" 2>/dev/null; }
+  dmesg -n 4 2>/dev/null
+}
+if [ "${1:-}" = "--off" ]; then off; echo "phone-netconsole: off"; exit 0; fi
+TARGET=; PORT=6666; DEV=wlp1s0
+[ -r "$CONF" ] && . "$CONF"
+[ -n "$TARGET" ] || { echo "phone-netconsole: no TARGET in $CONF, nothing to do"; exit 0; }
+modprobe netconsole 2>/dev/null || { echo "phone-netconsole: this kernel has no netconsole module"; exit 0; }
+mountpoint -q /sys/kernel/config || mount -t configfs configfs /sys/kernel/config || exit 1
+[ -d "$NC" ] || { echo "phone-netconsole: no $NC (CONFIG_NETCONSOLE_DYNAMIC off?)"; exit 1; }
+ip -4 addr show dev "$DEV" 2>/dev/null | grep -q "inet " || { echo "phone-netconsole: $DEV has no address yet"; exit 0; }
+ping -c 1 -W 2 -I "$DEV" "$TARGET" >/dev/null 2>&1
+MAC=$(ip neigh show "$TARGET" dev "$DEV" | awk '{for (i = 1; i < NF; i++) if ($i == "lladdr") print $(i + 1)}' | head -1)
+[ -n "$MAC" ] || { echo "phone-netconsole: $TARGET does not answer on $DEV"; exit 0; }
+[ -d "$T" ] && echo 0 > "$T/enabled" 2>/dev/null
+mkdir -p "$T" || exit 1
+echo "$DEV" > "$T/dev_name" && echo "$TARGET" > "$T/remote_ip" && echo "$PORT" > "$T/remote_port" &&
+  echo "$MAC" > "$T/remote_mac" && echo 1 > "$T/enabled" || { echo "phone-netconsole: enabling failed (dmesg says why)"; exit 1; }
+dmesg -n 5
+echo "phone-netconsole: kernel log to $TARGET:$PORT ($MAC) via $DEV" | tee /dev/kmsg

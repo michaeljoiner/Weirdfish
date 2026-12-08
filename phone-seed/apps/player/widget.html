@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<!-- Player's home widget (#206): what is playing, with a play/pause button (small or medium, docs/WIDGETS.md). The shell reads the player (source
+     "media.now", live while the card is on screen) and posts it with the card's colours. This page takes no touches:
+     it tells the shell where the button is ("widget-hot") and the shell runs the manifest's action for a tap there. -->
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; font-family: var(--font); color: var(--ink); }
+  body { display: flex; align-items: center; gap: 10px; padding: 8px 12px 8px 16px; box-sizing: border-box; -webkit-user-select: none; user-select: none; }
+  .txt { flex: 1; min-width: 0; }
+  .kind { line-height: 1.2; font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--accent, var(--ink)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .title { margin-top: 3px; font-size: 16px; font-weight: 600; line-height: 1.25; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+  .artist { margin-top: 3px; font-size: 13px; line-height: 1.3; color: var(--ink-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .btn { flex: none; width: 44px; height: 44px; border-radius: 50%; display: none; align-items: center; justify-content: center; border: 1.5px solid currentColor; box-sizing: border-box; }
+  .btn.on { display: flex; }
+  .btn svg { width: 20px; height: 20px; fill: currentColor; }
+  /* the small card: the text over the button */
+  body[data-size="small"] { flex-direction: column; align-items: flex-start; justify-content: center; gap: 8px; }
+  body[data-size="small"] .txt { flex: none; width: 100%; }
+</style></head><body data-size="medium">
+<div class="txt"><div class="kind" id="kind"></div><div class="title" id="title"></div><div class="artist" id="artist"></div></div>
+<div class="btn" id="btn"><svg viewBox="0 0 24 24" id="glyph"><path id="shape" d=""/></svg></div>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const PLAY = "M8 5v14l11-7z", PAUSE = "M7 5h4v14H7zM13 5h4v14h-4z";
+  function hot() {
+    const b = $("btn"), r = b.getBoundingClientRect();
+    parent.postMessage({ type: "widget-hot", rects: b.classList.contains("on") ? [{ id: "toggle", x: r.left, y: r.top, w: r.width, h: r.height }] : [] }, "*");
+  }
+  function paint(m) {
+    if (m === undefined) { $("kind").textContent = "Player"; $("title").textContent = ""; $("artist").textContent = ""; $("btn").classList.remove("on"); hot(); return; }
+    if (!m) { $("kind").textContent = "Player"; $("title").textContent = "Nothing playing"; $("artist").textContent = ""; $("btn").classList.remove("on"); hot(); return; }
+    $("kind").textContent = m.playing ? "Now playing" : "Paused";
+    $("title").textContent = m.title || "Unknown";
+    $("artist").textContent = m.artist || m.player || "";
+    $("shape").setAttribute("d", m.playing ? PAUSE : PLAY);
+    $("btn").classList.add("on");
+    hot();
+  }
+  addEventListener("message", (e) => {
+    const m = e.data;
+    if (!m || m.type !== "widget-data") return;
+    window.__last = m;
+    const s = document.documentElement.style, k = m.ink || {};
+    if (k.text) s.setProperty("--ink", k.text);
+    if (k.dim) s.setProperty("--ink-dim", k.dim);
+    if (k.accent) s.setProperty("--accent", k.accent);
+    if (k.font) s.setProperty("--font", k.font);
+    document.body.dataset.size = m.size || (innerWidth > 200 ? "medium" : "small");
+    paint(m.data ? m.data.now : undefined);
+  });
+  addEventListener("resize", hot);
+  paint(undefined);
+  parent.postMessage({ type: "widget-ready" }, "*");
+</script>
+</body></html>

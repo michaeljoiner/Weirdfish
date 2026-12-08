@@ -1,0 +1,48 @@
+/* name: Paper, mode: light, accent: #2C64ED */
+:root {
+  --bg: #F6F4EF;
+  --bg-outer: #EAE7E0;
+  --surface: #FFFFFF;
+  --surface-2: #ECE9E2;
+  --surface-3: #FFFFFF;
+  --card: #FFFFFF;
+  --border: #D2CEC6;
+  --border-2: #BFBBB2;
+  --track: #DDD9D0;
+  --dot-off: #CFCBC2;
+  --text: #1B1B1A;
+  --text-dim: #686863;
+  --text-dim-2: #55554F;
+  --text-dim-3: #676762;
+  --text-dim-4: #686863;
+  --text-dim-5: #696961;
+  --text-label: #3A3A36;
+  --accent: #2C64ED;
+  --accent-text: #FFFFFF;
+  --danger: #BE3232;
+  --ok: #227544;
+  --tile-from: #FFFFFF;
+  --tile-to: #ECE9E2;
+  --tile-border: rgba(0, 0, 0, 0.08);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 1px 2px rgba(40, 32, 20, 0.08), 0 12px 32px rgba(40, 32, 20, 0.14);
+  --shadow-card: 0 1px 2px rgba(40, 32, 20, 0.08), 0 8px 24px rgba(40, 32, 20, 0.12);
+  --scrim: rgba(30, 24, 14, 0.35);
+  --wallpaper: linear-gradient(var(--bg), var(--bg));
+  --elev: 0 1px 2px rgba(40, 32, 20, 0.06);
+  --seg-track: var(--surface-2);
+  --seg-thumb: var(--surface);
+}

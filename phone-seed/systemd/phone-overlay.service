@@ -1,0 +1,13 @@
+[Unit]
+Description=Overlay surfaces (now hosted by phone-shell; this unit only checks and exits)
+After=phone-shell.service
+
+[Service]
+# The overlay (top strip, banners, notification center, control center, HUDs) lives inside
+# phone-shell.py since the two WebKit stacks were merged. Nothing to run here.
+# Remove it from startup with: systemctl --user disable phone-overlay
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/phone/shell/phone-overlay.py
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,1076 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""fpjvd: the phone's fingerprint daemon. Owns net.reactivated.Fprint on the system bus and speaks fprintd's
+Manager and Device API, so shell/fprint-helper.py and pam_fprintd work unchanged. The sensor itself sits behind
+the backend (/usr/local/libexec/fpjv-backend), a private root program that fpjvd starts on demand and talks to
+over stdin and stdout (docs/FINGERPRINT-BACKEND.md is the contract). Nothing here knows the sensor.
+
+What fpjvd does:
+  - Manager.GetDevices / GetDefaultDevice: one device, /net/reactivated/Fprint/Device/0 (NoSuchDevice when the
+    backend binary is not installed).
+  - Device: Claim, Release, EnrollStart/Stop (+ EnrollStatus), VerifyStart/Stop (+ VerifyStatus, VerifyFingerSelected),
+    ListEnrolledFingers, DeleteEnrolledFingers, DeleteEnrolledFingers2, DeleteEnrolledFinger, properties name,
+    num-enroll-stages, scan-type, finger-present, finger-needed (same XML as fprintd 1.94).
+  - Its own interface org.phone.Fpjvd at /org/phone/Fpjvd: Finger() and FingerAt(x, y) = "finger down, spot lit"
+    (step 2 of the touch sequence, x and y in panel pixels for the TA); both answer once the frame is captured, so
+    the caller can turn HBM off at once. Property MaxPrints.
+  - Policy, root to root through phone-pin (/run/phone-pin.sock, docs/SECURITY.md "Fingerprint threat model"):
+    EnrollStart needs a fresh PIN grant ("granted", consumed), deleting needs one too unless no PIN is set; every
+    match and miss of the TA is reported ("bio"), so the unlock ticket and the 5-miss count do not depend on the
+    server or the helper. With no PIN set nothing verifies or enrolls, and stored prints are wiped at the next open.
+  - Maps fprintd finger names to backend template ids in /var/lib/fp-jv/fingers.json (the backend knows ids only).
+  - Closes the backend FPJVD_IDLE seconds after the last operation, which powers the sensor off. Exits after
+    FPJVD_EXIT_IDLE seconds with nothing to do; D-Bus activation starts it again.
+  - Callers: only root and the phone user (FPJVD_USER). Prints belong to the phone user: a username argument
+    must be empty or that user. The backend group is the phone user's uid.
+
+Settings through the environment (the systemd unit or a drop-in sets them; tests use them too):
+  FPJVD_BUS=system|session  FPJVD_BACKEND=path  FPJVD_DIR=/var/lib/fp-jv  FPJVD_USER=phoneuser
+  FPJVD_IDLE=15  FPJVD_EXIT_IDLE=180  FPJVD_OP_TIMEOUT=120
+  FPJVD_POLICY=phone-pin|none (none: no PIN checks, for the private-bus tests only)  FPJVD_PIN_SOCK=/run/phone-pin.sock
+"""
+import json
+import os
+import pwd
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+try:
+    from gi.repository import GLibUnix
+    unix_signal_add = GLibUnix.signal_add
+except ImportError:       # older PyGObject
+    unix_signal_add = GLib.unix_signal_add
+
+BUS_NAME = "net.reactivated.Fprint"
+MGR_PATH = "/net/reactivated/Fprint/Manager"
+DEV_PATH = "/net/reactivated/Fprint/Device/0"
+OWN_PATH = "/org/phone/Fpjvd"
+ERR = "net.reactivated.Fprint.Error."
+DEV_IFACE = "net.reactivated.Fprint.Device"
+OWN_IFACE = "org.phone.Fpjvd"
+FINGERS = ["left-thumb", "left-index-finger", "left-middle-finger", "left-ring-finger", "left-little-finger",
+           "right-thumb", "right-index-finger", "right-middle-finger", "right-ring-finger", "right-little-finger"]
+DEFAULT_STAGES = 6
+DEFAULT_MAX = 5
+ENROLL_DONE = {"enroll-completed", "enroll-failed", "enroll-data-full", "enroll-unknown-error"}
+ENROLL_RETRY = {"enroll-stage-passed", "enroll-retry-scan", "enroll-remove-and-retry"}
+VERIFY_RETRY = {"verify-retry-scan", "verify-remove-and-retry"}
+VERIFY_END = {"verify-match", "verify-no-match", "verify-unknown-error"}
+
+MANAGER_XML = """<node><interface name="net.reactivated.Fprint.Manager">
+<method name="GetDevices"><arg type="ao" name="devices" direction="out"/></method>
+<method name="GetDefaultDevice"><arg type="o" name="device" direction="out"/></method>
+</interface></node>"""
+DEVICE_XML = """<node><interface name="net.reactivated.Fprint.Device">
+<method name="ListEnrolledFingers"><arg type="s" name="username" direction="in"/><arg type="as" name="enrolled_fingers" direction="out"/></method>
+<method name="DeleteEnrolledFingers"><arg type="s" name="username" direction="in"/></method>
+<method name="DeleteEnrolledFingers2"/>
+<method name="DeleteEnrolledFinger"><arg type="s" name="finger_name" direction="in"/></method>
+<method name="Claim"><arg type="s" name="username" direction="in"/></method>
+<method name="Release"/>
+<method name="VerifyStart"><arg type="s" name="finger_name" direction="in"/></method>
+<method name="VerifyStop"/>
+<signal name="VerifyFingerSelected"><arg type="s" name="finger_name"/></signal>
+<signal name="VerifyStatus"><arg type="s" name="result"/><arg type="b" name="done"/></signal>
+<method name="EnrollStart"><arg type="s" name="finger_name" direction="in"/></method>
+<method name="EnrollStop"/>
+<signal name="EnrollStatus"><arg type="s" name="result"/><arg type="b" name="done"/></signal>
+<property name="name" type="s" access="read"/>
+<property name="num-enroll-stages" type="i" access="read"/>
+<property name="scan-type" type="s" access="read"/>
+<property name="finger-present" type="b" access="read"/>
+<property name="finger-needed" type="b" access="read"/>
+</interface></node>"""
+OWN_XML = """<node><interface name="org.phone.Fpjvd">
+<method name="Finger"><arg type="b" name="sent" direction="out"/></method>
+<method name="FingerAt"><arg type="q" name="x" direction="in"/><arg type="q" name="y" direction="in"/><arg type="b" name="sent" direction="out"/></method>
+<property name="MaxPrints" type="i" access="read"/>
+<property name="Backend" type="s" access="read"/>
+</interface></node>"""
+
+
+def log(*a):
+    print("fpjvd:", *a, file=sys.stderr, flush=True)
+
+
+class Fail(Exception):
+    def __init__(self, name, msg=""):
+        super().__init__(msg or name)
+        self.name = name if "." in name else ERR + name
+        self.msg = msg or name
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The backend process: one command per line in, one JSON object per line out (docs/FINGERPRINT-BACKEND.md).
+
+class Backend:
+    def __init__(self, path, on_event, on_exit):
+        self.on_event, self.on_exit = on_event, on_exit
+        self.proc = Gio.Subprocess.new([path], Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE)
+        self.stdin = self.proc.get_stdin_pipe()
+        self.reader = Gio.DataInputStream.new(self.proc.get_stdout_pipe())
+        self.eof = self.exited = self.dead = False
+        self.status = None
+        self._read()
+        self.proc.wait_async(None, self._waited)
+
+    def send(self, line):
+        if self.dead:
+            return False
+        try:
+            self.stdin.write_all((line + "\n").encode(), None)
+            self.stdin.flush(None)
+            return True
+        except GLib.Error as e:
+            log("write to the backend failed:", e.message)
+            return False
+
+    def _read(self):
+        self.reader.read_line_async(GLib.PRIORITY_DEFAULT, None, self._line)
+
+    def _line(self, src, res):
+        try:
+            line, _n = src.read_line_finish_utf8(res)
+        except GLib.Error:
+            line = None
+        if line is None:
+            self.eof = True
+            self._maybe_done()
+            return
+        try:
+            ev = json.loads(line)
+            if not isinstance(ev, dict) or "ev" not in ev:
+                raise ValueError
+        except ValueError:
+            log("unreadable backend line (%d bytes)" % len(line))
+            self._read()
+            return
+        if not self.dead:
+            self.on_event(self, ev)
+        self._read()
+
+    def _waited(self, proc, res):
+        try:
+            proc.wait_finish(res)
+            self.status = proc.get_status() if proc.get_if_exited() else -1
+        except GLib.Error:
+            self.status = -1
+        self.exited = True
+        self._maybe_done()
+
+    def _maybe_done(self):
+        if self.exited and self.eof and not self.dead:
+            self.dead = True
+            self.on_exit(self, self.status)
+
+    def kill(self):
+        try:
+            self.proc.force_exit()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The lock policy lives in phone-pin (root). fpjvd asks it as uid 0, so a caller on the bus cannot fake a grant, a
+# match or a miss. One JSON line each way; every failure is "no" (fail closed).
+
+class Policy:
+    def __init__(self, mode, sock):
+        self.mode, self.sock = mode, sock
+
+    def ask(self, req, timeout=4.0):
+        if self.mode == "none":
+            return {"ok": True, "granted": True, "pinSet": True}
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                c.settimeout(timeout)
+                c.connect(self.sock)
+                c.sendall((json.dumps(req) + "\n").encode())
+                buf = b""
+                while b"\n" not in buf and len(buf) < 65536:
+                    d = c.recv(4096)
+                    if not d:
+                        break
+                    buf += d
+            r = json.loads(buf.split(b"\n")[0] or b"{}")
+            return r if isinstance(r, dict) else {"ok": False}
+        except (OSError, ValueError) as e:
+            log("phone-pin did not answer:", type(e).__name__)
+            return {"ok": False, "code": "down"}
+
+    def pin_set(self):
+        """True, False, or None when phone-pin cannot say (callers fail closed on None)."""
+        r = self.ask({"op": "status"})
+        return bool(r.get("pinSet")) if r.get("ok") else None
+
+    def granted(self, consume):
+        r = self.ask({"op": "granted", "purpose": "fingerprints", "consume": bool(consume)})
+        return bool(r.get("ok") and r.get("granted"))
+
+    def bio(self, matched):
+        r = self.ask({"op": "bio", "result": "match" if matched else "nomatch"})
+        if not r.get("ok"):
+            log("phone-pin refused the", "match" if matched else "miss", "report:", str(r.get("code") or r.get("error"))[:60])
+        return bool(r.get("ok"))
+
+
+class Op:
+    """One enroll or verify. `finished` stays set until the client calls the matching Stop."""
+
+    def __init__(self, kind, finger, sender, uid):
+        self.kind, self.finger, self.sender, self.uid = kind, finger, sender, uid
+        self.sent = False           # the backend has been told to enroll or verify
+        self.waiting = False        # the backend sent need-finger and has not got `finger` yet
+        self.finger_pending = False  # `finger` arrived before need-finger: send it as soon as the backend asks
+        self.touch_at = None         # (x, y) in panel pixels for the TA, or None
+        self.finished = False
+        self.cancelled = False
+        self.deadline = time.monotonic()
+
+
+class Fpjvd:
+    def __init__(self):
+        e = os.environ.get
+        self.bus_type = Gio.BusType.SESSION if e("FPJVD_BUS", "system") == "session" else Gio.BusType.SYSTEM
+        self.backend_path = e("FPJVD_BACKEND", "/usr/local/libexec/fpjv-backend")
+        self.dir = e("FPJVD_DIR", "/var/lib/fp-jv")
+        self.user = e("FPJVD_USER", "phoneuser")
+        self.idle_s = int(e("FPJVD_IDLE", "15"))
+        self.exit_idle_s = int(e("FPJVD_EXIT_IDLE", "180"))
+        self.op_timeout = int(e("FPJVD_OP_TIMEOUT", "120"))
+        self.policy = Policy(e("FPJVD_POLICY", "phone-pin"), e("FPJVD_PIN_SOCK", "/run/phone-pin.sock"))
+        self.finger_invs = []        # Finger/FingerAt calls waiting for the capture
+        try:
+            self.phone_uid = pwd.getpwnam(self.user).pw_uid
+        except KeyError:
+            log("no such user:", self.user)
+            sys.exit(1)
+        self.loop = GLib.MainLoop()
+        self.conn = None
+        self.ensure_store()
+        self.state = self.load()
+        self.be = None
+        self.be_uid = None
+        self.ready = False
+        self.ready_cbs = []
+        self.expect = None           # {"ev": "list", "cb": fn}: one reply the daemon waits for
+        self.deleting = False        # a Delete* call is removing templates (one at a time: they share self.expect)
+        self.claim = None            # {"sender", "uid"}
+        self.op = None
+        self.stop_cbs = []           # called when the backend says `cancelled`
+        self.finger_needed = False
+        self.finger_present = False
+        self.timers = {}
+        self.closing = None
+        self.quitting = False
+        self.reload_pending = False      # a failed enrol: reopen the backend before the next operation
+
+    # -- persistent state ------------------------------------------------------------------------------------
+    def path(self):
+        return os.path.join(self.dir, "fingers.json")
+
+    def load(self):
+        try:
+            with open(self.path()) as f:
+                s = json.load(f)
+            if not isinstance(s, dict):
+                raise ValueError
+        except (OSError, ValueError):
+            s = {}
+        s.setdefault("version", 1)
+        s.setdefault("users", {})
+        return s
+
+    def ensure_store(self):
+        """/var/lib/fp-jv is its own btrfs subvolume, so no snapshot (per-turn undo, rollback) holds a print. A rollback of
+        / leaves an empty plain directory in its place: make it a subvolume again while it is still empty."""
+        if os.environ.get("FPJVD_HW", "1") != "1" or self.dir != "/var/lib/fp-jv":
+            return
+        try:
+            if subprocess.run(["btrfs", "subvolume", "show", self.dir], capture_output=True, timeout=10).returncode == 0:
+                return
+            if os.path.isdir(self.dir) and os.listdir(self.dir):
+                log("the print store is a plain directory with files: left as it is")
+                return
+            if os.path.isdir(self.dir):
+                os.rmdir(self.dir)
+            subprocess.run(["btrfs", "subvolume", "create", self.dir], capture_output=True, timeout=10, check=True)
+            os.chmod(self.dir, 0o700)
+            log("the print store is a btrfs subvolume again")
+        except (OSError, subprocess.SubprocessError) as e:
+            log("could not check the print store:", type(e).__name__)
+
+    def save(self):
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        tmp = self.path() + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(self.state, f, indent=1, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path())
+
+    def prints(self, uid):
+        return self.state["users"].setdefault(str(uid), {})
+
+    @property
+    def stages(self):
+        return int(self.state.get("stages") or DEFAULT_STAGES)
+
+    @property
+    def max_prints(self):
+        return int(self.state.get("max") or DEFAULT_MAX)
+
+    # -- timers ----------------------------------------------------------------------------------------------
+    def timer(self, name, secs, fn):
+        self.untimer(name)
+
+        def fire():
+            self.timers.pop(name, None)
+            fn()
+            return False
+        self.timers[name] = GLib.timeout_add_seconds(secs, fire)
+
+    def untimer(self, name):
+        t = self.timers.pop(name, None)
+        if t:
+            GLib.source_remove(t)
+
+    def busy(self):
+        return bool(self.op and not self.op.finished) or bool(self.ready_cbs) or self.expect is not None
+
+    def touch(self):
+        """Something happened: reschedule the idle close and the exit."""
+        self.untimer("idle")
+        self.untimer("exit")
+        if self.quitting:
+            return
+        if self.be and not self.busy():
+            self.timer("idle", self.idle_s, self.idle_close)
+        if not self.be and not self.claim and not self.op:
+            self.timer("exit", self.exit_idle_s, self.exit_idle)
+
+    def idle_close(self):
+        if self.busy():
+            return self.touch()
+        log("idle, closing the backend")
+        self.close_backend()
+
+    def exit_idle(self):
+        if not self.be and not self.claim and not self.op:
+            log("idle, exiting")
+            self.quit()
+        else:
+            self.touch()
+
+    # -- backend lifecycle -----------------------------------------------------------------------------------
+    def backend_installed(self):
+        return os.access(self.backend_path, os.X_OK)
+
+    def ensure_backend(self, uid, cb):
+        """cb(None) when the backend is open and ready for `uid`, cb(error text) when it is not."""
+        self.untimer("idle")
+        self.untimer("exit")
+        if self.reload_pending and self.be and self.ready and not self.closing and self.expect is None:
+            log("reopening the backend after a failed enrol (a fresh trusted app)")
+            self.reload_pending = False
+            self.ready_cbs.append(cb)      # the close below reopens it for this caller
+            return self.close_backend()
+        if self.be and self.closing:
+            self.ready_cbs.append(cb)      # reopen once the close is through
+            return
+        if self.be and self.ready:
+            return cb(None)
+        self.ready_cbs.append(cb)
+        if self.be:
+            return
+        if not self.backend_installed():
+            return self.backend_failed("the fingerprint backend is not installed")
+        try:
+            self.be = Backend(self.backend_path, self.on_event, self.on_exit)
+        except GLib.Error as e:
+            self.be = None
+            return self.backend_failed("could not start the backend: " + e.message)
+        self.be_uid = uid
+        self.ready = False
+        log("backend started, group", uid)
+        self.timer("open", 40, self.open_timeout)
+        self.be.send("open %d" % uid)
+
+    def open_timeout(self):
+        log("backend did not become ready in time")
+        if self.be:
+            self.be.kill()
+
+    def backend_failed(self, text):
+        cbs, self.ready_cbs = self.ready_cbs, []
+        for cb in cbs:
+            cb(text)
+
+    def close_backend(self):
+        if not self.be or self.closing:
+            return
+        self.closing = self.be
+        self.ready = False
+        self.finger_needed = self.finger_present = False
+        self.be.send("close")
+        self.timer("close", 8, self.close_timeout)
+
+    def close_timeout(self):
+        log("backend did not exit after close, killing it")
+        if self.be:
+            self.be.kill()
+
+    def on_exit(self, be, status):
+        if be is not self.be:
+            return
+        was_closing = self.closing is be
+        self.be, self.closing, self.ready = None, None, False
+        self.reload_pending = False        # whatever opens next is a fresh trusted app
+        self.untimer("open")
+        self.untimer("close")
+        self.finger_needed = self.finger_present = False
+        if not was_closing or status != 0:
+            log("the backend exited by itself, status", status)
+            self.hw_safe()
+        self.finger_answer(False)
+        self.props_changed({"finger-needed": ("b", False), "finger-present": ("b", False)})
+        ex, self.expect = self.expect, None
+        if ex:
+            ex["cb"](None)
+        if was_closing:
+            pending, self.ready_cbs = self.ready_cbs, []
+            for cb in pending:             # someone asked for the backend while it was closing: open it again
+                self.ensure_backend(self.be_uid, cb)
+        else:
+            self.backend_failed("the backend exited")
+        op = self.op
+        if op and not op.finished and not was_closing:
+            self.finish_op(op, "enroll-unknown-error" if op.kind == "enroll" else "verify-unknown-error")
+        cbs, self.stop_cbs = self.stop_cbs, []
+        for cb in cbs:
+            cb()
+        if self.quitting:
+            return self.loop.quit()
+        self.touch()
+
+    def hw_safe(self):
+        """A backend that died without its own cleanup (SIGKILL, OOM) leaves the sensor supply on and persist mounted:
+        turn the supply off and unmount, as root. Only on the real paths; tests set FPJVD_HW=0."""
+        if os.environ.get("FPJVD_HW", "1") != "1":
+            return
+        try:
+            with open("/sys/devices/platform/fingerprint-power/state", "w") as f:
+                f.write("disabled")
+            log("sensor supply turned off after the backend's exit")
+        except OSError as e:
+            log("could not turn the sensor supply off:", e.strerror)
+        try:
+            with open("/proc/mounts") as f:
+                mounted = any(l.split()[1] == "/run/persist-ro" for l in f if len(l.split()) > 1)
+            if mounted:
+                r = subprocess.run(["umount", "/run/persist-ro"], capture_output=True, timeout=10)
+                log("persist unmounted after the backend's exit" if r.returncode == 0 else "persist umount failed")
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def on_event(self, be, ev):
+        if be is not self.be:
+            return
+        kind = ev.get("ev")
+        self.touch()
+        ex = self.expect
+        if ex and kind == ex["ev"]:
+            self.expect = None
+            return ex["cb"](ev)
+        if kind == "ready":
+            self.untimer("open")
+            if not ev.get("ok", False):
+                text = str(ev.get("error") or "the backend could not open the sensor")[:200]
+                log("backend open failed:", text)
+                self.backend_failed(text)
+                return self.close_backend()
+            for key, field in (("stages", "stages"), ("max", "max")):
+                try:
+                    n = int(ev.get(field))
+                    if n > 0 and self.state.get(key) != n:
+                        self.state[key] = n
+                        self.save()
+                except (TypeError, ValueError):
+                    pass
+            self.props_changed({"num-enroll-stages": ("i", self.stages)})
+            self.expect = {"ev": "list", "cb": self.on_listed}
+            be.send("list")
+        elif kind == "need-finger":
+            self.finger_answer(True)
+            self.on_need_finger()
+        elif kind == "captured":
+            self.finger_answer(True)
+        elif kind == "enroll":
+            self.on_enroll(ev)
+        elif kind == "verify":
+            self.on_verify(ev)
+        elif kind == "cancelled":
+            self.untimer("cancel")
+            op = self.op
+            if op and not op.finished:
+                op.finished = True
+            self.set_finger(False, False)
+            cbs, self.stop_cbs = self.stop_cbs, []
+            for cb in cbs:
+                cb()
+        elif kind == "error":
+            text = str(ev.get("error") or "")[:200]
+            log("backend error:", text, "(fatal)" if ev.get("fatal") else "")
+            if ex and ex["ev"] != "ready":
+                self.expect = None
+                ex["cb"]({"ev": ex["ev"], "ok": False, "error": text})
+            elif ev.get("fatal"):
+                pass                       # the backend closes and exits; on_exit finishes the operation
+            else:
+                op = self.op
+                if op and not op.finished:
+                    self.finish_op(op, "enroll-unknown-error" if op.kind == "enroll" else "verify-unknown-error")
+        else:
+            log("ignoring backend event", kind)
+
+    def on_listed(self, ev):
+        """After open: drop names whose template the backend no longer has, then the backend is ready."""
+        if ev and ev.get("ev") == "list":
+            ids = {int(i) for i in ev.get("ids", []) if isinstance(i, int)}
+            mine = self.prints(self.be_uid)
+            gone = [n for n, i in mine.items() if i not in ids]
+            for n in gone:
+                log("template for", n, "is gone, forgetting the name")
+                del mine[n]
+            if gone:
+                self.save()
+            self.backend_ids = ids
+            if ids and self.policy.pin_set() is False:
+                # No PIN, no fingerprints (as Android): the PIN was removed while prints were stored. Wipe them before
+                # anything can use them. A phone-pin that cannot answer (None) wipes nothing.
+                log("no PIN is set: removing", len(ids), "stored prints")
+
+                def wiped(ok):
+                    if ok:
+                        mine.clear()
+                        self.backend_ids = set()
+                        self.save()
+                    self.on_listed(None)       # now ready; callers waiting in ready_cbs go on
+                return self.remove_ids(sorted(ids), wiped, opening=True)
+        self.ready = True
+        cbs, self.ready_cbs = self.ready_cbs, []
+        for cb in cbs:
+            cb(None)
+        self.touch()
+
+    # -- operations ------------------------------------------------------------------------------------------
+    def set_finger(self, needed, present):
+        ch = {}
+        if needed != self.finger_needed:
+            self.finger_needed = needed
+            ch["finger-needed"] = ("b", needed)
+        if present != self.finger_present:
+            self.finger_present = present
+            ch["finger-present"] = ("b", present)
+        if ch:
+            self.props_changed(ch)
+
+    def on_need_finger(self):
+        op = self.op
+        if not op or op.finished or not op.sent:
+            return
+        op.waiting = True
+        op.deadline = time.monotonic()
+        if op.finger_pending:
+            self.send_finger(op)
+        else:
+            self.set_finger(True, False)
+
+    def send_finger(self, op):
+        op.finger_pending = False
+        op.waiting = False
+        line = "finger" if not op.touch_at else "finger %d %d" % op.touch_at
+        if self.be and self.ready and self.be.send(line):
+            self.set_finger(False, True)
+            return True
+        return False
+
+    def finger_answer(self, sent=True):
+        """Answer the Finger calls that wait for the capture (or for the operation to end)."""
+        self.untimer("finger")
+        invs, self.finger_invs = self.finger_invs, []
+        for inv in invs:
+            try:
+                inv.return_value(GLib.Variant("(b)", (sent,)))
+            except Exception:
+                pass
+
+    def finger_down(self, inv, at=None):
+        """org.phone.Fpjvd.Finger/FingerAt: the spot is lit and HBM is on. Answers true once the frame is captured
+        (or the operation ends), false at once when nothing waits for a finger. 3 s at most."""
+        op = self.op
+        if not op or op.finished or op.cancelled:
+            return inv.return_value(GLib.Variant("(b)", (False,)))
+        op.touch_at = at
+        if op.waiting:
+            if not self.send_finger(op):
+                return inv.return_value(GLib.Variant("(b)", (False,)))
+        else:
+            op.finger_pending = True
+        self.finger_invs.append(inv)
+        self.timer("finger", 3, lambda: self.finger_answer(True))
+
+    def finish_op(self, op, result):
+        """Emit the final status of an operation that ended without or with a backend result."""
+        if op.finished:
+            return
+        op.finished = True
+        op.waiting = op.finger_pending = False
+        self.finger_answer(True)
+        self.set_finger(False, False)
+        sig = "EnrollStatus" if op.kind == "enroll" else "VerifyStatus"
+        self.emit(sig, "(sb)", (result, True))
+        self.touch()
+
+    def on_enroll(self, ev):
+        op = self.op
+        if not op or op.kind != "enroll" or op.finished:
+            return
+        result = str(ev.get("result", ""))
+        op.deadline = time.monotonic()
+        self.set_finger(False, False)
+        try:            # the TA's own touch count (the backend learns it at the first good touch)
+            of = int(ev.get("of") or 0)
+            if 0 < of <= 100 and of != self.stages:
+                self.state["stages"] = of
+                self.save()
+                self.props_changed({"num-enroll-stages": ("i", of)})
+        except (TypeError, ValueError, OSError):
+            pass
+        if result in ENROLL_RETRY:
+            return self.emit("EnrollStatus", "(sb)", (result, False))
+        if result == "enroll-completed":
+            try:
+                new_id = int(ev["id"])
+            except (KeyError, TypeError, ValueError):
+                log("enroll-completed without an id")
+                return self.finish_op(op, "enroll-unknown-error")
+            mine = self.prints(op.uid)
+            old = mine.get(op.finger)
+            mine[op.finger] = new_id
+            if not hasattr(self, "backend_ids"):
+                self.backend_ids = set()
+            self.backend_ids.add(new_id)
+            try:
+                self.save()
+            except OSError as e:
+                log("could not save fingers.json:", e)
+            if old is not None and old != new_id and self.be and self.ready and self.expect is None:
+                self.remove_ids([old], lambda ok: None)
+            return self.finish_op(op, result)
+        self.finish_op(op, result if result in ENROLL_DONE else "enroll-unknown-error")
+        # A failed enrol can leave the trusted app in a bad state (2026-11-04: after a failed template save every
+        # following touch failed in GET_FEATURE with 5050). The next operation that needs the sensor reopens the
+        # backend first, which loads a fresh app (1.4 s).
+        if result != "enroll-completed":
+            self.reload_pending = True
+
+    def on_verify(self, ev):
+        op = self.op
+        if not op or op.kind != "verify" or op.finished:
+            return
+        result = str(ev.get("result", ""))
+        op.deadline = time.monotonic()
+        self.set_finger(False, False)
+        if result in VERIFY_RETRY:
+            return self.emit("VerifyStatus", "(sb)", (result, False))
+        if result == "verify-match":
+            mine = self.prints(op.uid)
+            try:
+                mid = int(ev["id"])
+            except (KeyError, TypeError, ValueError):
+                mid = None
+            name = next((n for n, i in mine.items() if i == mid), None)
+            if name is None or (op.finger != "any" and name != op.finger):
+                result = "verify-no-match"     # a template we have no name for, or not the finger asked for
+        elif result not in VERIFY_END:
+            result = "verify-unknown-error"
+        # phone-pin hears it from root first: a match gives the single-use unlock ticket, a miss counts toward 5
+        if result in ("verify-match", "verify-no-match"):
+            self.policy.bio(result == "verify-match")
+        self.finish_op(op, result)
+
+    def remove_ids(self, ids, cb, opening=False):
+        """Remove templates one by one; cb(ok). opening: during on_listed, before `ready` is set."""
+        ids = list(ids)
+        okall = [True]
+
+        def step(ev=None):
+            if ev is not None:
+                if ev.get("ok") is True:
+                    getattr(self, "backend_ids", set()).discard(ev.get("id"))   # keep the set as the backend has it
+                else:
+                    okall[0] = False
+            if not ids:
+                return cb(okall[0])
+            if not self.be or not (self.ready or opening):
+                return cb(False)
+            i = ids.pop(0)
+            self.expect = {"ev": "removed", "cb": step}
+            self.be.send("remove %d" % i)
+        step()
+
+    def cancel_op(self, cb):
+        """Stop the running operation; cb() when the backend has acknowledged (or after a timeout)."""
+        op = self.op
+        if not op or op.finished:
+            self.set_finger(False, False)
+            return cb()
+        op.cancelled = True
+        op.waiting = op.finger_pending = False
+        if not op.sent or not self.be or not self.ready:
+            op.finished = True
+            self.set_finger(False, False)
+            return cb()
+        self.stop_cbs.append(cb)
+        self.be.send("cancel")
+
+        def stuck():
+            log("cancel was not acknowledged, closing the backend")
+            if self.be:
+                self.be.kill()
+        self.timer("cancel", 5, stuck)
+
+    def watchdog(self):
+        op = self.op
+        if op and not op.finished and not op.cancelled and time.monotonic() - op.deadline > self.op_timeout:
+            log("operation timed out")
+            def done():
+                self.finish_op_forced(op)
+            self.cancel_op(done)
+        return True
+
+    def finish_op_forced(self, op):
+        op.finished = False
+        self.finish_op(op, "enroll-unknown-error" if op.kind == "enroll" else "verify-unknown-error")
+
+    # -- D-Bus plumbing --------------------------------------------------------------------------------------
+    def emit(self, name, sig, args):
+        try:
+            self.conn.emit_signal(None, DEV_PATH, DEV_IFACE, name, GLib.Variant(sig, args))
+        except GLib.Error as e:
+            log("signal failed:", e.message)
+
+    def props_changed(self, changed):
+        if not self.conn:
+            return
+        d = {k: GLib.Variant(t, v) for k, (t, v) in changed.items()}
+        try:
+            self.conn.emit_signal(None, DEV_PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                                  GLib.Variant("(sa{sv}as)", (DEV_IFACE, d, [])))
+        except GLib.Error as e:
+            log("PropertiesChanged failed:", e.message)
+
+    def caller_uid(self, sender):
+        r = self.conn.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                "GetConnectionUnixUser", GLib.Variant("(s)", (sender,)), None,
+                                Gio.DBusCallFlags.NONE, 2000, None)
+        return r.unpack()[0]
+
+    def check_caller(self, sender):
+        try:
+            uid = self.caller_uid(sender)
+        except GLib.Error:
+            raise Fail("PermissionDenied", "cannot identify the caller")
+        if uid != 0 and uid != self.phone_uid:
+            raise Fail("PermissionDenied", "not allowed")
+        return uid
+
+    def target_uid(self, caller, username):
+        """The prints' owner. Empty means the caller (root means the phone user). Only the phone user has prints."""
+        if username == "":
+            return self.phone_uid
+        if username != self.user:
+            raise Fail("PermissionDenied", "only %s has fingerprints here" % self.user)
+        return self.phone_uid
+
+    def need_claim(self, sender):
+        if not self.claim or self.claim["sender"] != sender:
+            raise Fail("ClaimDevice", "the device is not claimed by you")
+        return self.claim["uid"]
+
+    def on_name_owner(self, conn, sender, path, iface, signal_name, params):
+        name, _old, new = params.unpack()
+        if new == "" and self.claim and self.claim["sender"] == name:
+            log("the claimant left the bus, releasing")
+            self.release_claim()
+
+    def release_claim(self, cb=None):
+        def go():
+            self.claim = None
+            self.op = None
+            self.touch()
+            if cb:
+                cb()
+        self.cancel_op(go)
+
+    # -- method handlers -------------------------------------------------------------------------------------
+    def on_manager_call(self, conn, sender, path, iface, method, params, inv):
+        try:
+            self.check_caller(sender)
+            if not self.backend_installed():
+                raise Fail("NoSuchDevice", "no fingerprint reader")
+            self.touch()
+            if method == "GetDevices":
+                inv.return_value(GLib.Variant("(ao)", ([DEV_PATH],)))
+            else:
+                inv.return_value(GLib.Variant("(o)", (DEV_PATH,)))
+        except Fail as f:
+            inv.return_dbus_error(f.name, f.msg)
+
+    def on_device_call(self, conn, sender, path, iface, method, params, inv):
+        try:
+            uid = self.check_caller(sender)
+            self.touch()
+            getattr(self, "m_" + method)(sender, uid, params.unpack(), inv)
+        except Fail as f:
+            inv.return_dbus_error(f.name, f.msg)
+        except Exception as e:     # a bug must not kill the daemon or leave the caller waiting
+            log("method", method, "failed:", repr(e))
+            inv.return_dbus_error(ERR + "Internal", "internal error")
+
+    def m_ListEnrolledFingers(self, sender, uid, args, inv):
+        target = self.target_uid(uid, args[0])
+        names = sorted((n for n in self.prints(target)), key=FINGERS.index)
+        if not names:
+            raise Fail("NoEnrolledPrints", "no enrolled prints")
+        inv.return_value(GLib.Variant("(as)", (names,)))
+
+    def m_Claim(self, sender, uid, args, inv):
+        target = self.target_uid(uid, args[0])
+        if self.claim:
+            raise Fail("AlreadyInUse", "the device is already claimed")
+        self.claim = {"sender": sender, "uid": target}
+        self.op = None
+        inv.return_value(None)
+
+    def m_Release(self, sender, uid, args, inv):
+        self.need_claim(sender)
+        self.release_claim(lambda: inv.return_value(None))
+
+    def m_EnrollStart(self, sender, uid, args, inv):
+        target = self.need_claim(sender)
+        finger = args[0]
+        if finger not in FINGERS:
+            raise Fail("InvalidFingername", "invalid finger name")
+        if self.op and not self.op.finished:
+            raise Fail("AlreadyInUse", "an action is already running")
+        # One PIN entry, one new finger: the grant phone-pin opened for the PIN is used up here (docs/SECURITY.md).
+        if not self.policy.granted(consume=True):
+            raise Fail("PermissionDenied", "enter the PIN first")
+        op = self.op = Op("enroll", finger, sender, target)
+        inv.return_value(None)
+
+        def go(err):
+            if op is not self.op or op.cancelled:
+                return
+            if err:
+                return self.finish_op(op, "enroll-unknown-error")
+            mine = self.prints(target)
+            if finger in mine and len(mine) >= self.max_prints:
+                # replacing a finger in a full store: free the slot first
+                def after(ok):
+                    if op is not self.op or op.cancelled:
+                        return
+                    if not ok:
+                        return self.finish_op(op, "enroll-unknown-error")
+                    mine.pop(finger, None)
+                    self.save()
+                    self.begin(op, "enroll")
+                return self.remove_ids([mine[finger]], after)
+            self.begin(op, "enroll")
+        self.ensure_backend(target, go)
+
+    def begin(self, op, cmd):
+        op.sent = True
+        op.deadline = time.monotonic()
+        if not self.be.send(cmd):
+            self.finish_op(op, "enroll-unknown-error" if op.kind == "enroll" else "verify-unknown-error")
+
+    def m_EnrollStop(self, sender, uid, args, inv):
+        self.need_claim(sender)
+        if not self.op or self.op.kind != "enroll":
+            raise Fail("NoActionInProgress", "no enroll in progress")
+        self.cancel_op(lambda: (setattr(self, "op", None), self.touch(), inv.return_value(None)))
+
+    def m_VerifyStart(self, sender, uid, args, inv):
+        target = self.need_claim(sender)
+        finger = args[0]
+        mine = self.prints(target)
+        if finger != "any" and finger not in FINGERS:
+            raise Fail("InvalidFingername", "invalid finger name")
+        if not mine or (finger != "any" and finger not in mine):
+            raise Fail("NoEnrolledPrints", "no enrolled prints")
+        if self.op and not self.op.finished:
+            raise Fail("AlreadyInUse", "an action is already running")
+        if self.policy.pin_set() is not True:
+            raise Fail("PermissionDenied", "no PIN is set: fingerprints are off")
+        op = self.op = Op("verify", finger, sender, target)
+        inv.return_value(None)
+        self.emit("VerifyFingerSelected", "(s)", ("any" if finger == "any" else finger,))
+
+        def go(err):
+            if op is not self.op or op.cancelled:
+                return
+            if err:
+                return self.finish_op(op, "verify-unknown-error")
+            if not self.prints(target):
+                return self.finish_op(op, "verify-no-match")
+            self.begin(op, "verify")
+        self.ensure_backend(target, go)
+
+    def m_VerifyStop(self, sender, uid, args, inv):
+        self.need_claim(sender)
+        if not self.op or self.op.kind != "verify":
+            raise Fail("NoActionInProgress", "no verify in progress")
+        self.cancel_op(lambda: (setattr(self, "op", None), self.touch(), inv.return_value(None)))
+
+    def delete_prints(self, target, names, inv):
+        if (self.op and not self.op.finished) or self.deleting:
+            raise Fail("AlreadyInUse", "an action is already running")
+        # Deleting needs the PIN grant too (not used up), except with no PIN set, when prints must go anyway.
+        if self.policy.pin_set() is not False and not self.policy.granted(consume=False):
+            raise Fail("PermissionDenied", "enter the PIN first")
+        mine = self.prints(target)
+        if not mine:
+            raise Fail("NoEnrolledPrints", "no enrolled prints")
+        if names is not None and any(n not in mine for n in names):
+            raise Fail("NoEnrolledPrints", "that finger has no print")
+
+        def go(err):
+            if err:
+                self.deleting = False
+                return inv.return_dbus_error(ERR + "PrintsNotDeletedFromDevice", err)
+            if names is None:
+                ids = set(mine.values()) | set(getattr(self, "backend_ids", set()))
+            else:
+                ids = {mine[n] for n in names if n in mine}     # the open may have wiped them already (no PIN)
+
+            def done(ok):
+                self.deleting = False
+                if not ok:
+                    return inv.return_dbus_error(ERR + "PrintsNotDeletedFromDevice", "the backend could not remove it")
+                for n in (list(mine) if names is None else names):
+                    mine.pop(n, None)
+                try:
+                    self.save()
+                except OSError as e:
+                    log("could not save fingers.json:", e)
+                inv.return_value(None)
+                self.touch()
+            self.remove_ids(sorted(ids), done)
+        # a second Delete* while this one waits on the backend would take over self.expect: its first caller would
+        # never get an answer (bugaudit Medium)
+        self.deleting = True
+        try:
+            self.ensure_backend(target, go)
+        except Exception:
+            self.deleting = False
+            raise
+
+    def m_DeleteEnrolledFingers(self, sender, uid, args, inv):
+        self.delete_prints(self.target_uid(uid, args[0]), None, inv)
+
+    def m_DeleteEnrolledFingers2(self, sender, uid, args, inv):
+        self.delete_prints(self.need_claim(sender), None, inv)
+
+    def m_DeleteEnrolledFinger(self, sender, uid, args, inv):
+        target = self.need_claim(sender)
+        if args[0] not in FINGERS:
+            raise Fail("InvalidFingername", "invalid finger name")
+        self.delete_prints(target, [args[0]], inv)
+
+    def on_own_call(self, conn, sender, path, iface, method, params, inv):
+        try:
+            self.check_caller(sender)
+            if method == "Finger":
+                self.finger_down(inv)
+            elif method == "FingerAt":
+                x, y = params.unpack()
+                self.finger_down(inv, (x, y) if 0 < x < 1080 and 0 < y < 2412 else None)
+            else:
+                raise Fail("Internal", "unknown method")
+        except Fail as f:
+            inv.return_dbus_error(f.name, f.msg)
+
+    def get_property(self, conn, sender, path, iface, prop):
+        if iface == OWN_IFACE:
+            if prop == "MaxPrints":
+                return GLib.Variant("i", self.max_prints)
+            if prop == "Backend":
+                return GLib.Variant("s", os.path.basename(self.backend_path))
+            return None
+        v = {"name": GLib.Variant("s", "JIIOV JV0301 (under-display, via TrustZone)"),
+             "num-enroll-stages": GLib.Variant("i", self.stages),
+             "scan-type": GLib.Variant("s", "press"),
+             "finger-present": GLib.Variant("b", self.finger_present),
+             "finger-needed": GLib.Variant("b", self.finger_needed)}
+        return v.get(prop)
+
+    # -- startup ---------------------------------------------------------------------------------------------
+    def on_bus(self, conn, name):
+        self.conn = conn
+        for xml, path, handler in ((MANAGER_XML, MGR_PATH, self.on_manager_call),
+                                   (DEVICE_XML, DEV_PATH, self.on_device_call),
+                                   (OWN_XML, OWN_PATH, self.on_own_call)):
+            info = Gio.DBusNodeInfo.new_for_xml(xml)
+            conn.register_object(path, info.interfaces[0], handler, self.get_property, None)
+        conn.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+                              "/org/freedesktop/DBus", None, Gio.DBusSignalFlags.NONE, self.on_name_owner)
+
+    def on_acquired(self, conn, name):
+        log("owning", name, "backend", self.backend_path, "installed" if self.backend_installed() else "MISSING")
+        GLib.timeout_add_seconds(5, self.watchdog)
+        self.touch()
+
+    def on_lost(self, conn, name):
+        log("lost", name, "(another service owns it?)")
+        self.loop.quit()
+        self.lost = True
+
+    def quit(self):
+        if self.quitting:
+            return
+        self.quitting = True
+        for t in ("idle", "exit"):
+            self.untimer(t)
+        if self.be:
+            def stop():
+                self.close_backend()
+                self.timer("quit", 12, self.loop.quit)
+            self.cancel_op(stop)
+        else:
+            self.loop.quit()
+
+    def run(self):
+        for s in (signal.SIGTERM, signal.SIGINT):
+            unix_signal_add(GLib.PRIORITY_HIGH, s, lambda: (self.quit(), False)[1])
+        self.lost = False
+        Gio.bus_own_name(self.bus_type, BUS_NAME, Gio.BusNameOwnerFlags.NONE, self.on_bus, self.on_acquired, self.on_lost)
+        self.loop.run()
+        if self.be:
+            self.be.kill()
+        sys.exit(1 if self.lost else 0)
+
+
+if __name__ == "__main__":
+    Fpjvd().run()

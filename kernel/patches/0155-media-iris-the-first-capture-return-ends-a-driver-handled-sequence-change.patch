@@ -1,0 +1,74 @@
+From: media lane <draft>
+Subject: [PATCH] media: iris: the first CAPTURE return ends a driver-handled sequence change
+
+Follow-up to 0153/0154. On #165 GStreamer seeks work on H.264 and HEVC; VP9 now takes the driver-internal path
+("settings unchanged") but stalls without an error. Packet log (2026-11-01 01:5x, port/tmp/media/t165.log): right
+after the unchanged IPSC the VP9 firmware returns one CAPTURE buffer (idx 0) with flags 0x0, where H.264 and HEVC
+flag it HFI_BUF_FW_FLAG_LAST, and then waits for the host. 0153 only finished the change on a LAST or PSC_LAST flag,
+so VP9 never resumed.
+
+Finish the change in place on the first CAPTURE return while in the DRC sub state, flag or not. In case more
+flushed CAPTURE buffers follow after the resume, a LAST flag outside a drain is not treated as a drain end while
+drc_internal_done is set (until the next OUTPUT STREAMON), and is not passed to the client.
+
+Built W=1 clean as a module on the #165 tree.
+---
+ .../qcom/iris/iris_hfi_gen2_response.c        | 24 ++++++++++++++-----
+ 1 file changed, 18 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+index 396c786..fc73c32 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+@@ -365,7 +365,6 @@ static int iris_hfi_gen2_handle_input_buffer(struct iris_inst *inst,
+ static int iris_hfi_gen2_handle_output_buffer_drc_internal(struct iris_inst *inst,
+ 							   struct iris_hfi_buffer *hfi_buffer)
+ {
+-	u32 last = HFI_BUF_FW_FLAG_LAST | HFI_BUF_FW_FLAG_PSC_LAST;
+ 	struct v4l2_m2m_buffer *m2m_buffer, *n;
+ 	struct iris_buffer *buf, *found = NULL;
+ 	int ret;
+@@ -396,8 +395,13 @@ static int iris_hfi_gen2_handle_output_buffer_drc_internal(struct iris_inst *ins
+ 			found->flags |= V4L2_BUF_FLAG_ERROR;
+ 	}
+ 
+-	/* not the end of the sequence, or a late flag after a flush */
+-	if (!(hfi_buffer->flags & last) || !(inst->sub_state & IRIS_INST_SUB_DRC))
++	/*
++	 * The first CAPTURE return ends the old sequence: H.264 and HEVC
++	 * flag it HFI_BUF_FW_FLAG_LAST, VP9 returns it with no flag and then
++	 * waits for the resume. Not in DRC any more: a late return after a
++	 * flush, nothing to finish.
++	 */
++	if (!(inst->sub_state & IRIS_INST_SUB_DRC))
+ 		return 0;
+ 
+ 	if (!(inst->sub_state & IRIS_INST_SUB_DRC_LAST)) {
+@@ -422,7 +426,12 @@ static int iris_hfi_gen2_handle_output_buffer(struct iris_inst *inst,
+ 	if (inst->drc_internal)
+ 		return iris_hfi_gen2_handle_output_buffer_drc_internal(inst, hfi_buffer);
+ 
+-	if (hfi_buffer->flags & HFI_BUF_FW_FLAG_LAST) {
++	/*
++	 * After a sequence change finished in place, a LAST flag outside a
++	 * drain still belongs to it (more flushed CAPTURE buffers): no drain.
++	 */
++	if (hfi_buffer->flags & HFI_BUF_FW_FLAG_LAST &&
++	    !(inst->drc_internal_done && !(inst->sub_state & IRIS_INST_SUB_DRAIN))) {
+ 		ret = iris_inst_sub_state_change_drain_last(inst);
+ 		if (ret)
+ 			return ret;
+@@ -464,8 +473,11 @@ static int iris_hfi_gen2_handle_output_buffer(struct iris_inst *inst,
+ 		buf->flags |= V4L2_BUF_FLAG_ERROR;
+ 	}
+ 
+-	if (inst->drc_internal_done && hfi_buffer->flags & HFI_BUF_FW_FLAG_PSC_LAST &&
+-	    !(inst->sub_state & IRIS_INST_SUB_DRC))
++	if (inst->drc_internal_done &&
++	    ((hfi_buffer->flags & HFI_BUF_FW_FLAG_PSC_LAST &&
++	      !(inst->sub_state & IRIS_INST_SUB_DRC)) ||
++	     (hfi_buffer->flags & HFI_BUF_FW_FLAG_LAST &&
++	      !(inst->sub_state & IRIS_INST_SUB_DRAIN))))
+ 		buf->flags &= ~V4L2_BUF_FLAG_LAST;
+ 
+ 	return 0;

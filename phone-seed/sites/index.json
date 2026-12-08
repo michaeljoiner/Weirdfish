@@ -1,0 +1,11 @@
+{
+  "note": "Popular sites the first-run welcome offers as web apps (all off by default). Each folder is a web app manifest and its icon, copied into ~/.local/share/phone/apps on install (shell/webapps.mjs addSite).",
+  "order": [
+    "gmail",
+    "google-maps",
+    "youtube",
+    "yt-music",
+    "instagram",
+    "x"
+  ]
+}

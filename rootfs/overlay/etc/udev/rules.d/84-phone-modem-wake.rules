@@ -1,0 +1,7 @@
+# Wake on text or call (board #228). Needs the kernel patch "net: qrtr: smd: wake the system for data from a
+# wakeup-enabled edge": the modem's IPCRTR rpmsg device then has power/wakeup, off by default. With it on, a
+# QRTR data packet from the modem (an incoming call or text indication among them) wakes the phone from suspend
+# and holds it awake 2 s. Only the modem edge (4080000.remoteproc) is enabled; the ADSP, CDSP and sensor edges
+# stay off. On an older kernel the attribute is missing and this rule does nothing.
+# To stop modem wakes: echo disabled > /sys/bus/rpmsg/devices/4080000.remoteproc:glink-edge.IPCRTR.-1.-1/power/wakeup
+SUBSYSTEM=="rpmsg", KERNEL=="4080000.remoteproc:glink-edge.IPCRTR*", ACTION=="add|bind", TEST=="power/wakeup", ATTR{power/wakeup}="enabled"

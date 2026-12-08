@@ -1,0 +1,18 @@
+<!doctype html>
+<!-- A tab brought back after the browser was closed or stopped (bg.js restoreTabs). It holds the
+     page's address and title and loads the page only when the tab comes to the front (or on a
+     tap), so reopening many tabs costs no page loads. The address and title are after the #. -->
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tab</title>
+<link rel="stylesheet" href="http://127.0.0.1:7777/theme/fonts.css">
+<link rel="stylesheet" href="http://127.0.0.1:7777/theme/theme.css">
+<style>
+  html, body { margin: 0; height: 100%; background: var(--bg, #0a0a0b); color: var(--text, #ededea);
+    font-family: var(--font, sans-serif); }
+  main { height: 100%; display: flex; flex-direction: column; justify-content: center; gap: 8px; padding: 0 28px;
+    box-sizing: border-box; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+  #t { font-size: 17px; font-weight: 600; overflow-wrap: anywhere; }
+  #u { font-size: 13px; color: var(--text-dim, #8e8e94); overflow-wrap: anywhere; }
+</style>
+<main><div id="t"></div><div id="u"></div></main>
+<script src="restore.js"></script>

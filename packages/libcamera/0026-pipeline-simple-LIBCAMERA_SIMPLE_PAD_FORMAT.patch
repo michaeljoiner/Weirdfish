@@ -1,0 +1,97 @@
+From 59342661b03b86e8c8e1c3a22e230049b0d4274a Mon Sep 17 00:00:00 2001
+From: camera lane <noreply@anthropic.com>
+Date: Sat, 7 Nov 2026 17:28:02 -0800
+Subject: [PATCH] pipeline: simple: LIBCAMERA_SIMPLE_PAD_FORMAT restores a kept
+ link's source pad format
+
+Configuring a receiver's sink pad copies its format to all its source pads,
+also to one that feeds a second stream through a link the application set
+up and patch 0021 keeps (the IMX766 phase detection data, 4096x768 on
+msm_csid0 pad 2 next to the 4096x3072 image). The two ends of that link
+then disagree and the image stream fails to start (media pipeline -EPIPE).
+LIBCAMERA_SIMPLE_PAD_FORMAT="msm_csid0:2=msm_vfe0_rdi1:0" gives the source
+pad the sink pad's format again after the pipeline is configured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/libcamera/pipeline/simple/simple.cpp | 54 ++++++++++++++++++++++++
+ 1 file changed, 54 insertions(+)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 4d1afe3..7c6d969 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -293,6 +293,7 @@ public:
+ 
+ 	int init();
+ 	int setupLinks();
++	void restorePadFormats();
+ 	int setupFormats(V4L2SubdeviceFormat *format,
+ 			 V4L2Subdevice::Whence whence,
+ 			 Transform transform = Transform::Identity);
+@@ -955,9 +956,62 @@ int SimpleCameraData::setupFormats(V4L2SubdeviceFormat *format,
+ 			<< *format;
+ 	}
+ 
++	if (whence == V4L2Subdevice::ActiveFormat)
++		restorePadFormats();
++
+ 	return 0;
+ }
+ 
++/*
++ * LIBCAMERA_SIMPLE_PAD_FORMAT="entity:pad=entity:pad[,...]": after the pipeline
++ * is configured, give the first (source) pad the format of the second (sink)
++ * pad. Setting a receiver's sink format copies it to every one of its source
++ * pads, also to those that feed another stream through a link kept by the
++ * application (patch 0021): the IMX766 phase detection data on msm_csid0 pad
++ * 2 is 4096x768 next to a 4096x3072 image, and the image does not start while
++ * that link's two ends disagree. Pads of entities outside this pipeline are
++ * left alone.
++ */
++void SimpleCameraData::restorePadFormats()
++{
++	const char *env = utils::secure_getenv("LIBCAMERA_SIMPLE_PAD_FORMAT");
++	if (!env)
++		return;
++
++	SimplePipelineHandler *pipe = SimpleCameraData::pipe();
++	const MediaDevice *media = sensor_->entity()->device();
++	static const std::regex re(R"(^\s*([^:=,]+):(\d+)=([^:=,]+):(\d+)\s*$)");
++
++	for (const std::string &item : utils::split(env, ",")) {
++		std::smatch m;
++		if (!std::regex_match(item, m, re))
++			continue;
++
++		MediaEntity *src = media->getEntityByName(m[1].str());
++		MediaEntity *dst = media->getEntityByName(m[3].str());
++		if (!src || !dst)
++			continue;
++
++		V4L2Subdevice *subdev = pipe->subdev(src);
++		if (!subdev)
++			continue;
++
++		V4L2Subdevice remote(dst);
++		if (remote.open() < 0)
++			continue;
++
++		V4L2SubdeviceFormat fmt;
++		if (remote.getFormat(std::stoi(m[4].str()), &fmt) < 0)
++			continue;
++
++		int ret = subdev->setFormat(std::stoi(m[2].str()), &fmt);
++		LOG(SimplePipeline, Debug)
++			<< "Pad " << src->name() << ":" << m[2] << " set to "
++			<< fmt << " from " << dst->name() << ":" << m[4]
++			<< " (" << ret << ")";
++	}
++}
++
+ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ {
+ 	SimplePipelineHandler *pipe = SimpleCameraData::pipe();
+-- 
+2.54.0 (Apple Git-157)
+

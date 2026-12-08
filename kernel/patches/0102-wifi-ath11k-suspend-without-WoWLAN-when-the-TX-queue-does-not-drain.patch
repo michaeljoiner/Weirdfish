@@ -1,0 +1,32 @@
+From: wifi lane <wifi@ovaltine>
+Subject: [PATCH] wifi: ath11k: suspend without WoWLAN when the TX queue does not drain
+
+ath11k_wow_op_suspend() returns 1 for every WoW setup failure, which tells
+mac80211 to disconnect and stop the device and carry on with a normal
+suspend, but a TX flush timeout at its start returned -ETIMEDOUT, which
+fails the whole system suspend ("wiphy_suspend returns -110"), and every
+retry failed the same way. Treat it like the other failures: the frames are
+dropped when mac80211 stops the device, and the suspend completes.
+---
+--- a/drivers/net/wireless/ath/ath11k/wow.c	2026-10-18 17:42:26
++++ b/drivers/net/wireless/ath/ath11k/wow.c	2026-10-18 17:42:37
+@@ -677,10 +677,17 @@
+ 	struct ath11k *ar = hw->priv;
+ 	int ret;
+ 
++	/*
++	 * Frames the firmware does not complete within ATH11K_FLUSH_TIMEOUT
++	 * must not fail the system suspend: return 1, as for every other WoW
++	 * setup failure below, so that mac80211 disconnects and stops the
++	 * device and the suspend goes on without WoWLAN.
++	 */
+ 	ret = ath11k_mac_wait_tx_complete(ar);
+ 	if (ret) {
+-		ath11k_warn(ar->ab, "failed to wait tx complete: %d\n", ret);
+-		return ret;
++		ath11k_warn(ar->ab, "failed to wait tx complete, suspending without wow: %d\n",
++			    ret);
++		return 1;
+ 	}
+ 
+ 	mutex_lock(&ar->conf_mutex);

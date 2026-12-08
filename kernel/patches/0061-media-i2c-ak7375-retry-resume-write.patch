@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 00:30:00 -0700
+Subject: [PATCH] media: i2c: ak7375: retry the first write of resume, undo power-up on failure
+
+On the OnePlus 10T (AK7377, patch 0049) the write of the control register
+at the end of ak7375_vcm_resume() is sometimes not acknowledged (-ENXIO),
+while later writes and the same open from a script work. resume then
+returned with the supplies still on and active false, so the next suspend
+did nothing and the rails stayed up.
+
+Retry the write up to five times 5 ms apart, give the AK7377 20 ms to
+power up (as the AK7375), and disable the supplies when it still fails.
+---
+--- a/drivers/media/i2c/ak7375.c
++++ b/drivers/media/i2c/ak7375.c
+@@ -82,7 +82,7 @@
+ 	.focus_steps	= 1,
+ 	.ctrl_steps	= 64,
+ 	.ctrl_delay_us	= 1000,
+-	.power_delay_us	= 10000,
++	.power_delay_us	= 20000,
+ };
+ 
+ static const char * const ak7375_supply_names[] = {
+@@ -312,7 +312,7 @@
+ 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+ 	struct ak7375_device *ak7375_dev = sd_to_ak7375_vcm(sd);
+ 	const struct ak73xx_chipdef *cdef = ak7375_dev->cdef;
+-	int ret, val;
++	int ret, val, i;
+ 
+ 	if (ak7375_dev->active)
+ 		return 0;
+@@ -325,10 +325,25 @@
+ 	/* Wait for vcm to become ready */
+ 	usleep_range(cdef->power_delay_us, cdef->power_delay_us + 500);
+ 
+-	ret = ak7375_i2c_write(ak7375_dev, cdef->reg_cont,
+-			       cdef->mode_active, 1);
++	/*
++	 * On the OnePlus 10T the first write after power-up is sometimes not
++	 * acknowledged (-ENXIO, kernel #113 to #115) while the same open from
++	 * a script, and every later write, works: the supply ramp or the
++	 * chip's start-up is not always done after power_delay_us. Retry a few
++	 * times, and undo the power-up when it never answers (the rails would
++	 * stay on, because a failed resume does not run suspend).
++	 */
++	for (i = 0; i < 5; i++) {
++		ret = ak7375_i2c_write(ak7375_dev, cdef->reg_cont,
++				       cdef->mode_active, 1);
++		if (!ret)
++			break;
++		usleep_range(5000, 6000);
++	}
+ 	if (ret) {
+ 		dev_err(dev, "%s I2C failure: %d\n", __func__, ret);
++		regulator_bulk_disable(ARRAY_SIZE(ak7375_supply_names),
++				       ak7375_dev->supplies);
+ 		return ret;
+ 	}
+ 

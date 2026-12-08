@@ -1,0 +1,77 @@
+From: kernel lane <draft>
+Subject: [PATCH] drm/msm/a6xx: GMU debug dump: poll 1 s once, no raw gpucc read (cleans up 0009)
+
+0009's a6xx_gmu_dump_debug() runs after an HFI response or OOB set timeout, with the GMU lock held
+by its callers. Each of its up to six dumps per boot then polled for the late response with
+msleep(20) x 400 (8 s), so a GMU that stopped answering held off GPU recovery for up to 48 s. Poll on
+the first dump only, for 1 s (50 x 20 ms); the later dumps still print the registers, queues and the
+log tail.
+
+Also drop the ioremap() of gpucc (GX/CX GDSCR at 0x03d9905c/0x03d99108): a raw read of the clock
+controller behind the gpucc driver's back. SPTPRAC_PWR_CLK_STATUS in the same dump already shows the
+GX power state from GMU space; print a7xx_gmu_gx_is_on() instead.
+
+Diagnostics only; no change outside the timeout paths. (Gemini's audit described this loop as part of
+a6xx_gmu_wait_for_idle(); it is only in this failure dump.)
+---
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c	2026-11-01 01:41:55
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c	2026-11-01 01:42:13
+@@ -472,12 +472,12 @@
+ void a6xx_gmu_dump_debug(struct a6xx_gmu *gmu, const char *why)
+ {
+ 	static atomic_t count = ATOMIC_INIT(0);
+-	void __iomem *gpucc;
+ 	ktime_t t0;
+ 	u32 val;
+-	int i, ret;
++	int i, n, ret;
+ 
+-	if (atomic_inc_return(&count) > 6)
++	n = atomic_inc_return(&count);
++	if (n > 6)
+ 		return;
+ 
+ 	DRM_DEV_ERROR(gmu->dev, "GMU DIAG ---- %s (dump %d) ----\n", why, atomic_read(&count));
+@@ -516,15 +516,13 @@
+ 	GMU_DIAG_RSCC(gmu, REG_A7XX_RSCC_TCS9_DRV0_STATUS);
+ 
+ 	/*
+-	 * GPU CC GDSC status, SM8450/SM8475 offsets (gpucc-sm8450.c):
+-	 * GX 0x905c, CX 0x9108 from 0x03d90000. Bit 31 is PWR_ON, bit 0 SW_COLLAPSE.
++	 * No raw gpucc reads here: the GX power state is already in
++	 * SPTPRAC_PWR_CLK_STATUS above (GMU space), and mapping the clock
++	 * controller behind gpucc's back is what the rest of the port avoids
++	 * (a debugfs read of a clock controller's registers reset the phone).
+ 	 */
+-	gpucc = ioremap(0x03d99000, 0x200);
+-	if (gpucc) {
+-		DRM_DEV_ERROR(gmu->dev, "GMU DIAG   gpucc GX_GDSCR = 0x%08x CX_GDSCR = 0x%08x\n",
+-			readl(gpucc + 0x05c), readl(gpucc + 0x108));
+-		iounmap(gpucc);
+-	}
++	DRM_DEV_ERROR(gmu->dev, "GMU DIAG   gx_is_on %d\n",
++		a7xx_gmu_gx_is_on(&container_of(gmu, struct a6xx_gpu, gmu)->base));
+ 
+ 	for (i = 0; i < HFI_MAX_QUEUES; i++) {
+ 		struct a6xx_hfi_queue *q = &gmu->queues[i];
+@@ -543,13 +541,16 @@
+ 	a6xx_gmu_dump_log_tail(gmu);
+ 
+ 	/*
+-	 * Slow or dead? Keep polling for the missing response for a while and
+-	 * report how late it was. Leaves the message pending, the HFI code
+-	 * copes with a stale response afterwards.
++	 * Slow or dead? Poll for the missing response for up to 1 s, on the
++	 * first dump of the boot only: the callers hold the GMU lock, and up
++	 * to six dumps of 8 s each stalled GPU recovery for most of a minute.
++	 * Leaves the message pending, the HFI code copes with a stale response.
+ 	 */
++	if (n > 1)
++		return;
+ 	t0 = ktime_get();
+ 	ret = -ETIMEDOUT;
+-	for (i = 0; i < 400; i++) {
++	for (i = 0; i < 50; i++) {
+ 		val = gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO);
+ 		if (val & A6XX_GMU_GMU2HOST_INTR_INFO_MSGQ) {
+ 			ret = 0;

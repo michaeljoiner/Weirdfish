@@ -1,0 +1,28 @@
+Open source software on this phone
+
+This phone runs Linux with Arch Linux ARM. Each installed package keeps its licence in /usr/share/licenses/<package>.
+
+Linux kernel, with changes for the OnePlus 10T. GNU GPL version 2.
+BusyBox (start-up). GNU GPL version 2.
+Hyprland, with changes. BSD 3-Clause licence.
+libcamera, with changes. GNU LGPL 2.1 or later.
+GTK 2 (for Steam). GNU LGPL 2.1 or later.
+Steam is Valve software under the Steam Subscriber Agreement. It is not included with this phone: the Steam app downloads it from Valve the first time you open it.
+steam-devices (controller access rules). MIT licence. (c) 2018-2019 Valve Corporation.
+MapLibre GL JS 4.7.1 (Maps). BSD 3-Clause licence. (c) 2023 MapLibre contributors, (c) 2020 Mapbox.
+Map style: OpenFreeMap Liberty, MIT licence; based on OSM Liberty (BSD 3-Clause code, CC BY 4.0 design). Tiles from OpenFreeMap in the OpenMapTiles schema (c) OpenMapTiles, CC BY 4.0. Noto Sans fonts, SIL Open Font License 1.1. Maki icons, CC0. Natural Earth relief, public domain.
+Map data (c) OpenStreetMap contributors, Open Database License. Search by Nominatim and Photon, routes by OSRM.
+Place names from GeoNames (geonames.org), CC BY 4.0.
+Geist and Geist Mono fonts. SIL Open Font License 1.1.
+Colour themes based on Omarchy palettes. MIT licence.
+Nearby sharing protocol details from NearDrop. Unlicense.
+Voice assistant: sherpa-onnx by k2-fsa, Apache License 2.0, with espeak-ng (GNU GPL version 3) and ONNX Runtime by Microsoft (MIT licence).
+Wake word model: sherpa-onnx keyword spotter (zipformer, GigaSpeech), Apache License 2.0.
+Speech recognition: NVIDIA NeMo fast conformer model, CC BY 4.0.
+Voices: Pocket TTS by Kyutai, CC BY 4.0. Voice samples from Kyutai tts-voices: Caro Davy, Peter Yearsley and Stuart Bell (CC0), Alba Mackenna (CC BY 4.0). Kristin voice for Piper by Bryce Beattie, from public-domain LibriVox recordings.
+
+Source code: the GPL and LGPL parts' complete source is published with every release of the phone image, as
+ovaltine-source-<date>.tar (Settings > About > Source code, docs/SOURCE.md in the port).
+
+Firmware for the modem, signal processors, graphics, Wi-Fi and Bluetooth is Qualcomm and OnePlus property and is not
+open source.

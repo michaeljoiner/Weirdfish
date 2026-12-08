@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Player
+Comment=Videos and music
+Exec=/home/phoneuser/phone/bin/phone-player %U
+Icon=mpv
+StartupWMClass=org.phone.Player
+MimeType=video/mp4;video/x-m4v;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/avi;video/x-ms-wmv;video/x-ms-asf;video/x-flv;video/mpeg;video/mp2t;video/3gpp;video/3gpp2;video/ogg;video/x-ogm+ogg;video/vnd.avi;video/divx;video/x-theora+ogg;application/vnd.rn-realmedia;audio/mpeg;audio/mp3;audio/x-mp3;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/opus;audio/x-opus+ogg;audio/mp4;audio/x-m4a;audio/aac;audio/x-aac;audio/wav;audio/x-wav;audio/x-ms-wma;audio/x-matroska;audio/webm;audio/x-aiff;audio/x-ape;audio/amr;audio/x-mpegurl;audio/x-scpls;x-scheme-handler/rtsp;
+NoDisplay=true
+Terminal=false

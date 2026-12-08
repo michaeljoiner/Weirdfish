@@ -1,0 +1,9 @@
+# PM8350B haptics (kernel/src/qcom-hv-haptics-mini.c; v2 draft in kernel/drafts/haptics): the phone's haptics service
+# (phone-hapticd, user phoneuser) and feedbackd (keyboard haptics) both drive it.
+ACTION=="remove", GOTO="phone_haptics_end"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="qcom-hv-haptics-mini", TAG+="uaccess", GROUP="input", MODE="0660", ENV{FEEDBACKD_TYPE}="vibra"
+# Strength: phone-hapticd writes the drive voltage at runtime (clamped by the driver).
+SUBSYSTEM=="module", KERNEL=="qcom_hv_haptics_mini", RUN+="/bin/chgrp input /sys/module/qcom_hv_haptics_mini/parameters/vmax_mv", RUN+="/bin/chmod 0664 /sys/module/qcom_hv_haptics_mini/parameters/vmax_mv"
+# Factory LRA calibration from oplusreserve1 into the driver (driver v2 attributes; a no-op without them).
+SUBSYSTEM=="platform", ACTION=="bind", DRIVER=="qcom-hv-haptics-mini", RUN+="/usr/local/sbin/ovaltine-haptics-cal $devpath"
+LABEL="phone_haptics_end"

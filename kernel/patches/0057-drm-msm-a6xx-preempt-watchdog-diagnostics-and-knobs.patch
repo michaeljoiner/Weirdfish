@@ -1,0 +1,117 @@
+From: hygiene lane <draft>
+Subject: [PATCH] drm/msm/a6xx: preemption watchdog diagnostics, lost-IRQ rescue and A7xx knobs
+
+DIAGNOSTIC / EXPERIMENT, for the A730 preemption investigation (kernel/drafts/hygiene/README-preemption.md).
+
+The preemption watchdog only said "preemption timed out" and queued a recovery. Dump the CP context
+switch registers, the interrupt status and every ring's rptr/wptr/fence first. If the CP has already
+cleared STOP, the interrupt was lost (the same symptom as the lost GMU doorbell, patch 0010): finish the
+preemption by hand instead of hanging the GPU. The level, SKIP_SAVE_RESTORE, USES_GMEM and the watchdog
+time become module parameters (msm.a7xx_preempt_*), defaults unchanged.
+---
+--- a/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
+@@ -9,14 +9,78 @@
+ #include "a6xx_preempt.h"
+ #include "msm_mmu.h"
+ #include "msm_gpu_trace.h"
++
++/*
++ * Experiment knobs for the A730 (see kernel/drafts/hygiene). Defaults are the
++ * values the code hard-coded before. They are read at every trigger.
++ */
++static int preempt_level = 1;
++module_param_named(a7xx_preempt_level, preempt_level, int, 0644);
++MODULE_PARM_DESC(a7xx_preempt_level, "CP_CONTEXT_SWITCH_CNTL level (0 = draw boundary, 1 = IB boundary, 2 = fine grain)");
++
++static bool preempt_skip_save_restore = true;
++module_param_named(a7xx_preempt_skip_sr, preempt_skip_save_restore, bool, 0644);
++MODULE_PARM_DESC(a7xx_preempt_skip_sr, "Set SKIP_SAVE_RESTORE in the context switch control");
++
++static bool preempt_uses_gmem = true;
++module_param_named(a7xx_preempt_uses_gmem, preempt_uses_gmem, bool, 0644);
++MODULE_PARM_DESC(a7xx_preempt_uses_gmem, "Set USES_GMEM in the context switch control");
++
++static unsigned int preempt_timeout_ms = 10000;
++module_param_named(a7xx_preempt_timeout_ms, preempt_timeout_ms, uint, 0644);
++MODULE_PARM_DESC(a7xx_preempt_timeout_ms, "Preemption watchdog in milliseconds");
++
++static bool preempt_rescue = true;
++module_param_named(a7xx_preempt_rescue, preempt_rescue, bool, 0644);
++MODULE_PARM_DESC(a7xx_preempt_rescue, "On a watchdog timeout, finish the preemption by hand when the CP already cleared STOP (lost interrupt)");
++
++static void a6xx_preempt_dump(struct a6xx_gpu *a6xx_gpu, u32 cntl)
++{
++	struct msm_gpu *gpu = &a6xx_gpu->base.base;
++	struct drm_device *dev = gpu->dev;
++	int i;
++
++	dev_err(dev->dev,
++		"%s: preempt watchdog: state %d cur ring %d next ring %d CP_CONTEXT_SWITCH_CNTL %08x LEVEL_STATUS %08x INT_0_STATUS %08x RBBM_STATUS %08x\n",
++		gpu->name, atomic_read(&a6xx_gpu->preempt_state),
++		a6xx_gpu->cur_ring ? a6xx_gpu->cur_ring->id : -1,
++		a6xx_gpu->next_ring ? a6xx_gpu->next_ring->id : -1,
++		cntl, gpu_read(gpu, REG_A7XX_CP_CONTEXT_SWITCH_LEVEL_STATUS),
++		gpu_read(gpu, REG_A6XX_RBBM_INT_0_STATUS),
++		gpu_read(gpu, REG_A6XX_RBBM_STATUS));
+ 
++	for (i = 0; i < gpu->nr_rings; i++) {
++		struct msm_ringbuffer *ring = gpu->rb[i];
++
++		dev_err(dev->dev, "%s: preempt watchdog: ring %d rptr %u wptr %u fence %u last_seqno %u\n",
++			gpu->name, i, gpu->funcs->get_rptr(gpu, ring),
++			get_wptr(ring), ring->memptrs->fence,
++			a6xx_gpu->last_seqno[i]);
++	}
++}
++
+ static void a6xx_preempt_timer(struct timer_list *t)
+ {
+ 	struct a6xx_gpu *a6xx_gpu = timer_container_of(a6xx_gpu, t,
+ 						       preempt_timer);
+ 	struct msm_gpu *gpu = &a6xx_gpu->base.base;
+ 	struct drm_device *dev = gpu->dev;
++	u32 cntl;
++
++	if (atomic_read(&a6xx_gpu->preempt_state) != PREEMPT_TRIGGERED)
++		return;
++
++	/* The keepalive vote taken at trigger time keeps the GPU powered */
++	cntl = gpu_read(gpu, REG_A6XX_CP_CONTEXT_SWITCH_CNTL);
++	a6xx_preempt_dump(a6xx_gpu, cntl);
+ 
++	if (READ_ONCE(preempt_rescue) && !(cntl & A6XX_CP_CONTEXT_SWITCH_CNTL_STOP)) {
++		dev_err(dev->dev, "%s: CP finished the preemption but the interrupt never came, completing it by hand\n",
++			gpu->name);
++		a6xx_preempt_irq(gpu);
++		return;
++	}
++
+ 	if (!try_preempt_state(a6xx_gpu, PREEMPT_TRIGGERED, PREEMPT_FAULTED))
+ 		return;
+ 
+@@ -191,12 +255,12 @@
+ 		return;
+ 	}
+ 
+-	cntl = A6XX_CP_CONTEXT_SWITCH_CNTL_LEVEL(a6xx_gpu->preempt_level);
++	cntl = A6XX_CP_CONTEXT_SWITCH_CNTL_LEVEL(READ_ONCE(preempt_level));
+ 
+-	if (a6xx_gpu->skip_save_restore)
++	if (READ_ONCE(preempt_skip_save_restore))
+ 		cntl |= A6XX_CP_CONTEXT_SWITCH_CNTL_SKIP_SAVE_RESTORE;
+ 
+-	if (a6xx_gpu->uses_gmem)
++	if (READ_ONCE(preempt_uses_gmem))
+ 		cntl |= A6XX_CP_CONTEXT_SWITCH_CNTL_USES_GMEM;
+ 
+ 	cntl |= A6XX_CP_CONTEXT_SWITCH_CNTL_STOP;
+@@ -258,7 +322,7 @@
+ 	a6xx_gpu->next_ring = ring;
+ 
+ 	/* Start a timer to catch a stuck preemption */
+-	mod_timer(&a6xx_gpu->preempt_timer, jiffies + msecs_to_jiffies(10000));
++	mod_timer(&a6xx_gpu->preempt_timer, jiffies + msecs_to_jiffies(READ_ONCE(preempt_timeout_ms)));
+ 
+ 	/* Enable or disable postamble as needed */
+ 	sysprof = msm_gpu_sysprof_no_perfcntr_zap(gpu);

@@ -1,0 +1,49 @@
+# libfastrpc: Qualcomm userspace FastRPC client libraries (libcdsprpc, libadsprpc, libsdsprpc)
+# and headers, built from https://github.com/qualcomm/fastrpc (BSD-3-Clause) with the
+# rpcmem_linux.c cache-coherency fix (use FASTRPC_IOCTL_ALLOC_DMA_BUFF instead of CPU-cached
+# /dev/dma_heap/system on non-dma-coherent CDSP compute-cb nodes; board #8, #250).
+#
+# Daemons (*rpcd), systemd units, and udev rules are intentionally NOT packaged: hexagonrpcd-sdsp
+# serves the SDSP static PD, and the upstream *rpcd daemons retry-loop and conflict with it.
+#
+# Build: tools/pkgbuild/build-pkg libfastrpc
+# Or on the phone (as non-root user, niced, under phone-lock):
+#   makepkg -f && sudo pacman -U libfastrpc-*.pkg.tar.*
+pkgname=libfastrpc
+pkgver=0.0.1.r20261008.ga56e9d4
+pkgrel=1
+pkgdesc="Qualcomm FastRPC userspace client libraries (patched rpcmem for non-coherent CDSP)"
+arch=(aarch64)
+license=(BSD-3-Clause)
+url=https://github.com/qualcomm/fastrpc
+depends=(glibc libyaml libbsd)
+makedepends=(git autoconf automake libtool pkgconf)
+source=("fastrpc::git+https://github.com/qualcomm/fastrpc.git#commit=a56e9d4de3614a8d8f4b0e15ff561350c4b686e3"
+        "0001-rpcmem-linux-use-fastrpc-ioctl-alloc.patch")
+sha256sums=('SKIP'
+            'SKIP')
+
+prepare() {
+    cd "$srcdir/fastrpc"
+    patch -Np1 -i "$srcdir/0001-rpcmem-linux-use-fastrpc-ioctl-alloc.patch"
+}
+
+build() {
+    cd "$srcdir/fastrpc"
+    autoreconf -fi
+    ./configure --prefix=/usr --libdir=/usr/lib --sbindir=/usr/bin
+    make -j"$(nproc)"
+}
+
+package() {
+    cd "$srcdir/fastrpc"
+    make DESTDIR="$pkgdir" install
+    # Keep only libraries, headers, man3, and license. Drop *rpcd daemons, systemd units,
+    # udev rules, sysusers.d (owned by hexagonrpcd), v68/v75 test fixtures, and libtool .la files.
+    rm -rf "$pkgdir/usr/bin" "$pkgdir/usr/sbin" "$pkgdir/usr/lib/systemd" \
+           "$pkgdir/usr/lib/udev" "$pkgdir/usr/lib/sysusers.d" "$pkgdir/usr/lib/fastrpc_test" \
+           "$pkgdir/etc" "$pkgdir/usr/share/doc" "$pkgdir/usr/share/fastrpc_test" \
+           "$pkgdir/usr/share/man/man1" "$pkgdir/usr/share/man/man8"
+    find "$pkgdir/usr/lib" -name '*.la' -delete
+    install -Dm644 LICENSE.txt "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

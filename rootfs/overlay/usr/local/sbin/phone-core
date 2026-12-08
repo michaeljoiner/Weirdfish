@@ -1,0 +1,228 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""phone-core: the few root actions the phone's own features need (Updates, Storage, Diagnostics, Android apps, the
+flashlight), each one a fixed command with checked arguments. Board task #242, docs/SECURITY.md T7.
+
+The owner's session may run exactly "/usr/local/sbin/phone-core *" without a password (sudoers 15-phone-system, on
+every image). That is all the passwordless root a release image has until the owner turns Agents on: the wide rule
+for the coding agents (20-phone-agents: phone-sudo, phone-snap) is installed by phone-setup only
+then. So nothing here may take a free-form command, a path to write, or an option that changes what a tool does.
+
+Each action still runs through phone-sudo (policy and the audit log /var/log/phone-sudo.log), except the flashlight,
+which writes one sysfs number itself.
+
+  phone-core bugreport [--json]             the bug report tool
+  phone-core pacman -Sy|-Su|-Syu [--needed] [--noconfirm] [PACKAGE...]
+  phone-core snapshot-update                a snapper snapshot of / before an update; prints its number
+  phone-core snapshot-update-done N         the after-update snapshot paired with N (snapper post, --pre-number N)
+  phone-core undo-update N [--force]        revert update N on / through phone-snap (file level, backup first, #40)
+  phone-core hold PACKAGE on|off            keep a package at its installed version (IgnorePkg in HOLDS, #40)
+  phone-core snapshots root|home            snapshot numbers (CSV)
+  phone-core du PATH                        du -skx of one absolute path
+  phone-core paccache old|uninstalled       drop old package files
+  phone-core torch LED VALUE                /sys/class/leds/LED/brightness (a flash or torch LED)
+  phone-core stack PID                      eu-stack of one process (the hang report)
+  phone-core waydroid start|stop|prop-fix|density N|font-scale X|put NAME|view NAME MIME|grant PACKAGE
+                                            Android container: "put" reads the file on stdin into Download/NAME
+
+Exit 2 for a request that is not on this list.
+"""
+import json
+import os
+import re
+import sys
+
+SUDO = "/usr/local/bin/phone-sudo"
+NAME_RE = re.compile(r"^[a-z0-9@._+][a-z0-9@._+-]{0,127}$")          # a package or group name
+LED_RE = re.compile(r"^[A-Za-z0-9:_.-]{1,64}$")
+FILE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,200}$")
+MIME_RE = re.compile(r"^[A-Za-z0-9.+*-]{1,64}/[A-Za-z0-9.+*-]{1,64}$")
+APP_RE = re.compile(r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+){1,15}$")
+NUM_RE = re.compile(r"^[0-9]{1,7}$")
+SCALE_RE = re.compile(r"^[0-9](\.[0-9]{1,3})?$")
+SNAP = "/usr/local/bin/phone-snap"
+PACMAN_CONF = "/etc/pacman.conf"
+HOLDS = "/etc/pacman.d/phone-holds.conf"        # the owner's holds; the image's own (RELEASE_HOLD) stay in pacman.conf
+HOLDS_INCLUDE = "Include = " + HOLDS
+BASE_PROP = "/var/lib/waydroid/waydroid_base.prop"
+SHELL = ["waydroid", "shell", "--"]
+
+
+class Bad(Exception):
+    pass
+
+
+def need(ok, why):
+    if not ok:
+        raise Bad(why)
+
+
+def plan(argv):
+    """The commands for one request, each an argv for phone-sudo; or ("torch", path, value)."""
+    need(argv, "no action")
+    verb, a = argv[0], argv[1:]
+    if verb == "bugreport":
+        need(a in ([], ["--json"]), "bugreport takes --json or nothing")
+        return [["/usr/lib/ovaltine/phone-bugreport"] + a]
+    if verb == "pacman":
+        need(a and a[0] in ("-Sy", "-Su", "-Syu"), "pacman: only -Sy, -Su and -Syu")
+        names = []
+        for x in a[1:]:
+            if x in ("--needed", "--noconfirm"):
+                continue
+            need(NAME_RE.match(x) is not None, "pacman: not a package name: %r" % x[:40])
+            names.append(x)
+        need(a[0] != "-Sy" or names, "pacman -Sy needs package names")
+        return [["pacman"] + a]
+    if verb == "snapshot-update":
+        need(not a, "snapshot-update takes nothing")
+        # a pre (not a single): the install unit pairs its post with it (snapshot-update-done), and undo-update needs
+        # that pair; snapper refuses a post whose --pre-number is a single ("Illegal snapshot", seen on the phone #40)
+        return [["snapper", "-c", "root", "create", "--type", "pre", "-p", "--cleanup-algorithm", "number",
+                 "-d", "Before system update"]]
+    if verb == "snapshot-update-done":
+        need(len(a) == 1 and NUM_RE.match(a[0]), "snapshot-update-done N")
+        return [["snapper", "-c", "root", "create", "--type", "post", "--pre-number", a[0],
+                 "--cleanup-algorithm", "number", "-d", "After system update"]]
+    if verb == "undo-update":
+        # phone-sudo refuses snapper undochange for everyone (undo points stay intact); phone-snap is the one tool
+        # allowed to revert, and it only takes a "Before system update" pre with its post, backup first
+        need(1 <= len(a) <= 2 and NUM_RE.match(a[0]) and a[1:] in ([], ["--force"]), "undo-update N [--force]")
+        return [("direct", [SNAP, "undo-update"] + a)]
+    if verb == "hold":
+        need(len(a) == 2 and NAME_RE.match(a[0]) and a[1] in ("on", "off"), "hold PACKAGE on|off")
+        return [("hold", a[0], a[1] == "on")]
+    if verb == "snapshots":
+        need(a in (["root"], ["home"]), "snapshots root|home")
+        return [["snapper", "--csvout", "-c", a[0], "list", "--columns", "number"]]
+    if verb == "du":
+        need(len(a) == 1 and a[0].startswith("/") and "\0" not in a[0] and len(a[0]) < 1024, "du: one absolute path")
+        return [["du", "-skx", "--", os.path.normpath(a[0])]]
+    if verb == "paccache":
+        need(a in (["old"], ["uninstalled"]), "paccache old|uninstalled")
+        return [["paccache", "-rk1" if a[0] == "old" else "-ruk0"]]
+    if verb == "torch":
+        need(len(a) == 2 and LED_RE.match(a[0]) and NUM_RE.match(a[1]), "torch LED VALUE")
+        need(re.search(r"flash|torch", a[0], re.I) and not re.search(r"strobe", a[0], re.I), "torch: not a flashlight LED")
+        return [("torch", "/sys/class/leds/%s/brightness" % a[0], a[1])]
+    if verb == "stack":
+        need(len(a) == 1 and NUM_RE.match(a[0]), "stack PID")
+        return [["eu-stack", "-p", a[0], "-n", "32", "-m"]]
+    if verb == "waydroid":
+        need(a, "waydroid: no action")
+        w, b = a[0], a[1:]
+        if w in ("start", "stop"):
+            need(not b, "waydroid %s takes nothing" % w)
+            return [["systemctl", w, "waydroid-container.service"]]
+        if w == "prop-fix":
+            need(not b, "waydroid prop-fix takes nothing")
+            return [["sed", "-i", "/^debug.stagefright.ccodec/d", BASE_PROP]]
+        if w == "density":
+            need(len(b) == 1 and NUM_RE.match(b[0]) and 100 <= int(b[0]) <= 1000, "waydroid density: 100 to 1000")
+            return [SHELL + ["wm", "density", b[0]]]
+        if w == "font-scale":
+            need(len(b) == 1 and SCALE_RE.match(b[0]), "waydroid font-scale: a number such as 1.15")
+            return [SHELL + ["settings", "put", "system", "font_scale", b[0]]]
+        if w == "put":
+            need(len(b) == 1 and FILE_RE.match(b[0]), "waydroid put: a plain file name")
+            return [SHELL + ["sh", "-c", "cat > '/sdcard/Download/%s'" % b[0]]]
+        if w == "view":
+            need(len(b) == 2 and FILE_RE.match(b[0]) and MIME_RE.match(b[1]), "waydroid view NAME MIME")
+            return [SHELL + ["am", "start", "-a", "android.intent.action.VIEW", "-d", "file:///sdcard/Download/" + b[0], "-t", b[1]]]
+        if w == "grant":
+            need(len(b) == 1 and APP_RE.match(b[0]), "waydroid grant: an Android package name")
+            return [SHELL + ["appops", "set", b[0], "MANAGE_EXTERNAL_STORAGE", "allow"],
+                    SHELL + ["pm", "grant", b[0], "android.permission.READ_EXTERNAL_STORAGE"],
+                    SHELL + ["pm", "grant", b[0], "android.permission.WRITE_EXTERNAL_STORAGE"]]
+        raise Bad("waydroid: unknown action")
+    raise Bad("unknown action")
+
+
+def torch(path, value):
+    real = os.path.realpath(path)
+    if not real.startswith("/sys/devices/") or not real.endswith("/brightness"):
+        sys.stderr.write("phone-core: not an LED\n")
+        return 1
+    try:
+        with open(real, "w") as f:
+            f.write(value)
+    except OSError as e:
+        sys.stderr.write("phone-core: %s\n" % e.strerror)
+        return 1
+    return 0
+
+
+def read_holds(path=HOLDS):
+    names = []
+    try:
+        with open(path) as f:
+            for line in f:
+                k, _, v = line.partition("=")
+                if k.strip() == "IgnorePkg":
+                    names += v.split()
+    except FileNotFoundError:
+        pass
+    return names
+
+
+def hold(name, on, conf=PACMAN_CONF, path=HOLDS):
+    """Add or drop NAME in the holds file, and make sure pacman.conf's [options] includes it (once)."""
+    names = [n for n in read_holds(path) if n != name] + ([name] if on else [])
+    tmp = path + ".tmp"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(tmp, "w") as f:
+        f.write("# Packages the owner holds at their installed version (Settings > Software update, phone-core hold).\n")
+        f.write("# Written by phone-core; pacman.conf includes it from [options].\n")
+        for n in sorted(set(names)):
+            f.write("IgnorePkg = %s\n" % n)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+    with open(conf) as f:
+        lines = f.read().split("\n")
+    if HOLDS_INCLUDE.replace(HOLDS, path) not in (l.strip() for l in lines):
+        try:
+            i = [l.strip() for l in lines].index("[options]")
+        except ValueError:
+            sys.stderr.write("phone-core: %s has no [options] section\n" % conf)
+            return 1
+        lines.insert(i + 1, "Include = " + path)
+        with open(conf + ".tmp", "w") as f:
+            f.write("\n".join(lines))
+        os.chmod(conf + ".tmp", 0o644)
+        os.replace(conf + ".tmp", conf)
+    print(json.dumps({"ok": True, "held": sorted(set(names))}))
+    return 0
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help"):
+        sys.stdout.write(__doc__)
+        return 0 if argv else 2
+    try:
+        steps = plan(argv)
+    except Bad as e:
+        sys.stderr.write("phone-core: refused: %s\n" % e)
+        return 2
+    if os.geteuid() != 0:
+        sys.stderr.write("phone-core: must run as root (sudo -n /usr/local/sbin/phone-core ...)\n")
+        return 1
+    if isinstance(steps[0], tuple):
+        if steps[0][0] == "direct":
+            os.execv(steps[0][1][0], steps[0][1])
+        if steps[0][0] == "hold":
+            return hold(steps[0][1], steps[0][2])
+        return torch(steps[0][1], steps[0][2])
+    import subprocess
+    rc = 0
+    for i, cmd in enumerate(steps):
+        if i == len(steps) - 1 and len(steps) == 1:
+            os.execv(SUDO, [SUDO, "--"] + cmd)
+        r = subprocess.run([SUDO, "--"] + cmd)
+        if i == 0:
+            rc = r.returncode      # grant: the first command decides, the two after it may not apply
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

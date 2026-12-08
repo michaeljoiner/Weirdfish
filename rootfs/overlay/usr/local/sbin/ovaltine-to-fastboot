@@ -1,0 +1,15 @@
+#!/bin/sh
+# Reboot straight into the bootloader's fastboot (used by the Mac's deploy
+# tool). A full systemd shutdown can stall in driver teardown (GPU, audio);
+# the hypervisor watchdog then resets the phone and the "bootloader" reason
+# is lost. So: stop the session, quiesce audio and DSPs, sync, and call
+# reboot(2) with the reason directly.
+systemctl stop greetd 2>/dev/null
+sleep 2
+/usr/local/sbin/ovaltine-prep-reboot >/dev/null 2>&1
+sync
+exec python3 -c '
+import ctypes, os
+os.sync()
+ctypes.CDLL(None).syscall(142, 0xfee1dead, 672274793, 0xA1B2C3D4, b"bootloader")
+'

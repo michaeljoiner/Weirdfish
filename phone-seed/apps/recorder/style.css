@@ -1,0 +1,22 @@
+/* Voice Recorder (ui lane, board #57). The kit's header and groups; the record deck at the bottom: a level meter while
+   recording, the time, the big round button (a red dot that turns into a stop square), the noise switch. */
+.g { display: block; width: 20px; height: 20px; background: currentColor; -webkit-mask: var(--m) center / contain no-repeat; mask: var(--m) center / contain no-repeat; }
+#list { padding: 0 var(--pk-gutter) 12px; }
+.deck { flex: none; display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 10px var(--pk-gutter) 22px; border-top: 1px solid var(--pk-hair, rgba(127,127,127,.18)); background: var(--bg); }
+#meter { width: 100%; height: 56px; display: block; }
+.clock { font-size: calc(28px * min(var(--text-scale, 1), 1.45)); font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+.recbtn { width: 76px; height: 76px; border-radius: 50%; border: 4px solid color-mix(in srgb, var(--text) 75%, transparent); background: none; display: grid; place-items: center; padding: 0; }
+.recbtn i { width: 58px; height: 58px; border-radius: 50%; background: #ff3b30; transition: width .22s cubic-bezier(.2,.9,.25,1), height .22s cubic-bezier(.2,.9,.25,1), border-radius .22s; }
+.recbtn.on i { width: 30px; height: 30px; border-radius: 7px; }
+.clean { display: flex; align-items: center; gap: 10px; font-size: var(--pk-t-foot); color: var(--text-dim); min-height: 44px; }
+.item { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; }
+.item + .item { border-top: 1px solid var(--pk-hair, rgba(127,127,127,.18)); }
+.item .top { display: flex; align-items: center; gap: 10px; }
+.item .top .m { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; text-align: left; background: none; border: 0; color: inherit; font: inherit; padding: 0; min-height: 44px; justify-content: center; }
+.item .top b { font-weight: 500; font-size: var(--pk-t-sub); overflow-wrap: break-word; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.item .top span { font-size: var(--pk-t-foot); color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.item .play { display: none; align-items: center; gap: 10px; }
+.item.open .play { display: flex; }
+.item .play input[type=range] { flex: 1; accent-color: var(--accent); height: 44px; }
+.item .play .t { font-size: var(--pk-t-cap); color: var(--text-dim); font-variant-numeric: tabular-nums; min-width: 82px; text-align: right; }
+.empty { padding: 40px 12px; text-align: center; color: var(--text-dim); font-size: var(--pk-t-sub); line-height: 1.45; }

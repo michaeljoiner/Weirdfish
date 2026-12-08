@@ -1,0 +1,66 @@
+// OnePlus 10T (ovaltine) NFC: NXP SN110T on QUP SE9 (stock bus 6), address
+// 0x28, driven by the mainline nxp-nci-i2c driver (CONFIG_NFC_NXP_NCI_I2C).
+
+&i2c9 {
+	clock-frequency = <400000>;	/* stock qcom,clk-freq-out = 0x61a80 = 400000 */
+	status = "okay";
+
+	nfc@28 {
+		compatible = "nxp,pn557", "nxp,nxp-nci-i2c";
+		reg = <0x28>;
+
+		interrupts-extended = <&tlmm 46 IRQ_TYPE_EDGE_RISING>;
+		enable-gpios = <&tlmm 34 GPIO_ACTIVE_HIGH>;	/* stock sn-ven */
+		firmware-gpios = <&tlmm 45 GPIO_ACTIVE_HIGH>;	/* stock sn-firm (DWL_REQ) */
+
+		/* stock sn-vdd-1p8 = pm8350 S10B 1.8 V, same as vreg_s10b_1p8 here.
+		 * nxp-nci has no supply property; the rail is already always-on
+		 * because other consumers (and regulator-always-on) hold it. */
+
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&nfc_default>;
+		pinctrl-1 = <&nfc_sleep>;
+	};
+};
+
+&tlmm {
+	nfc_default: nfc-default-state {
+		irq-pins {
+			pins = "gpio46";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		enable-pins {
+			pins = "gpio34", "gpio45";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		/* gpio35 is stock sn-clkreq. Mainline driver does not use it. */
+		clkreq-pins {
+			pins = "gpio35";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+
+	nfc_sleep: nfc-sleep-state {
+		irq-pins {
+			pins = "gpio46";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		enable-pins {
+			pins = "gpio34", "gpio45", "gpio35";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+};

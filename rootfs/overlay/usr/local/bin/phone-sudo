@@ -1,0 +1,1442 @@
+#!/usr/bin/python3
+"""phone-sudo: policy-checked root access for the coding agents on the phone.
+
+Usage: phone-sudo <cmd> [args...]
+
+The agents run as the unprivileged user phoneuser. Sudoers lets phoneuser run
+exactly "/usr/local/bin/phone-sudo *" without a password. This script checks
+the argv against a deny-list policy, logs the verdict as one JSON line to
+/var/log/phone-sudo.log, and then execs the command as root with a clean
+environment. Everything not explicitly denied is allowed on purpose: the goal
+is lots of access, minus the few things that can brick the phone or remove the
+undo machinery.
+
+Threat model: agent mistakes and prompt-injected commands. This is not a
+sandbox against a determined local attacker (an agent that can write and run
+arbitrary code as root through an interpreter can always get around a
+deny-list). Inline interpreter code and scripts are scanned for the most
+dangerous literals as a best effort.
+
+Rejections exit 77 with one line on stderr.
+"""
+
+import configparser
+import datetime
+import fcntl
+import fnmatch
+import glob as _glob
+import json
+import os
+import re
+import shutil
+import sys
+
+LOG_PATH = "/var/log/phone-sudo.log"
+GUARD_CONF = "/etc/phone/guard.conf"
+SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/bin"
+REFUSE_RC = 77
+MAX_SCRIPT_BYTES = 256 * 1024
+MAX_DEPTH = 8
+MAX_COMMANDS = 2000
+
+
+class Refuse(Exception):
+    """Raised with a short human reason (no trailing period)."""
+
+
+class ParseError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Indirections so tests can mock the filesystem.
+# ---------------------------------------------------------------------------
+
+realpath = os.path.realpath
+
+
+def glob_expand(pattern):
+    return sorted(_glob.glob(pattern))[:500]
+
+
+def _which(name, path=SAFE_PATH):
+    return shutil.which(name, path=path)
+
+
+def _getcwd():
+    try:
+        return os.getcwd()
+    except OSError:
+        return "/"
+
+
+def _session_locked():
+    """The owner's session is locked (issue #631). The flag file alone is not enough (passcode threat model T7,
+    2026-11-04): phoneuser can remove it, and the locker puts it back only after the server answers, so a rm followed
+    at once by `sudo phone-pin clear` got through. Locked = the flag, or a running locker, or a server that says
+    locked; with a passcode set, a server that does not answer counts as locked too."""
+    if os.path.exists("/run/user/1000/phone-locked"):
+        return True
+    try:
+        for pid in os.listdir("/proc"):
+            if pid.isdigit():
+                try:
+                    with open("/proc/%s/cmdline" % pid, "rb") as f:
+                        if b"phone-locker.py" in f.read():
+                            return True
+                except OSError:
+                    pass
+    except OSError:
+        return True
+    try:
+        import json
+        import urllib.request
+        with open("/run/user/1000/phone-api-token") as f:
+            tok = f.read().strip()
+        req = urllib.request.Request("http://127.0.0.1:7777/api/status", headers={"X-Phone-Token": tok})
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return json.loads(r.read().decode("utf-8", "replace")).get("locked") is not False
+    except Exception:  # noqa: BLE001
+        return os.path.exists("/var/lib/phone-lock/pin-set")
+
+
+def _root_tree(path):
+    """Every directory above path is root's and nobody else can write it (board #96, 2026-11-07): a root-owned file
+    in a folder phoneuser can write could be swapped for another between this check and the exec. A sticky folder
+    (/tmp) is fine: nobody but root can rename root's file there."""
+    d = os.path.dirname(os.path.realpath(path))
+    while True:
+        try:
+            st = os.stat(d)
+        except OSError:
+            return False
+        if st.st_uid != 0 or (st.st_mode & 0o022 and not st.st_mode & 0o1000):
+            return False
+        if d == "/":
+            return True
+        d = os.path.dirname(d)
+
+
+def _read_script(path):
+    """Return the text of a script an unprivileged user could have written.
+
+    Root-owned files that nobody else can write, in folders only root can write, are trusted system files and
+    return None (they are often too complex to parse and are not agent made). Anything else comes back as text,
+    a compiled program too (scan_executable refuses those).
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    import stat as _stat
+    if not _stat.S_ISREG(st.st_mode):
+        return None
+    if st.st_uid == 0 and not (st.st_mode & 0o022) and _root_tree(path):
+        return None
+    if st.st_size > MAX_SCRIPT_BYTES:
+        raise Refuse("script %s is too large to check" % path)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        raise Refuse("cannot read script %s to check it" % path)
+
+
+# ---------------------------------------------------------------------------
+# Policy data
+# ---------------------------------------------------------------------------
+
+# Paths that must never be a write target. Each entry is an fnmatch pattern
+# and also covers everything beneath it. Reading is allowed.
+DEFAULT_PROTECTED_PATHS = [
+    "/usr/local/bin/phone-sudo",       # this guard
+    "/usr/local/bin/phone-snap",       # the undo tool
+    "/usr/local/lib/phone-agent",      # shims, firstboot, boot-ok
+    "/etc/sudoers",
+    "/etc/sudoers.d",                  # would let an agent grant itself NOPASSWD ALL
+    "/etc/snapper",                    # snapshot configs and filters
+    "/var/log/phone-sudo.log",         # the audit log
+    "/etc/phone/guard.conf",           # the policy extension file
+    "/etc/fstab",                      # a bad fstab means no boot
+    "/etc/systemd/system/phone-*",     # firstboot and boot-ok units and drop-ins
+    "/etc/systemd/system/*.wants/phone-*",
+    "/etc/systemd/system/*.requires/phone-*",
+    "/.snapshots",                     # the root undo points
+    "/home/.snapshots",                # the home undo points
+    "/var/lib/phone-snap",             # turn state used by undo
+    "/var/lib/phone-boot",             # boot health counter used by the initramfs
+    "/var/lib/phone-lock",             # lock screen PIN counters and the pin-set flag (phone-pin)
+    "/home/.phone-lock",               # the passcode state that counts (phone-pin, outside rollbacks; 2026-11-04)
+    "/usr/local/bin",                  # the phone's own tools (phone-touch, phone-snap, ...) and
+    "/usr/local/sbin",                 # root ones (phone-pin checks the passcode, fpjvd, the flash tools): updated
+                                       # from the Mac as root, never replaced by an agent (board #96)
+    "/usr/bin",                        # copying a program here and then running it as a "system" program would get
+    "/usr/sbin",                       # round the check for agent-made programs; software comes in with pacman
+    "/etc/passwd",                     # a typo here locks everybody out
+    "/etc/shadow",
+    "/etc/group",
+    "/etc/gshadow",
+]
+
+# Packages that pacman may not remove (name globs).
+DEFAULT_PROTECTED_PACKAGES = [
+    "linux-firmware*", "systemd*", "glibc", "pacman", "sudo", "btrfs-progs",
+    "snapper", "openssh", "networkmanager", "greetd", "bash", "coreutils",
+    "util-linux", "filesystem", "base",
+    "nodejs",   # the shell server needs it
+    "python",   # phone-sudo and phone-snap need it
+]
+
+# Units that agents may not stop, disable, mask, kill or edit.
+DEFAULT_PROTECTED_UNITS = [
+    "sshd", "ssh", "sshd.socket", "sshd@*", "NetworkManager",
+    "NetworkManager-dispatcher", "systemd-networkd", "systemd-networkd.socket",
+    "systemd-logind", "greetd", "dbus", "dbus-broker", "dbus.socket",
+    "snapperd", "polkit", "phone-*", "getty@ttyGS0", "serial-getty@ttyGS0",
+    "multi-user.target", "graphical.target", "basic.target", "sysinit.target",
+    "local-fs.target", "default.target",
+]
+
+# Units that must never be started either (they reboot, power off or drop to
+# a rescue shell).
+DENY_START_UNITS = [
+    "reboot.target", "poweroff.target", "halt.target", "kexec.target",
+    "rescue.target", "emergency.target", "shutdown.target", "ctrl-alt-del.target",
+    "systemd-reboot", "systemd-poweroff", "systemd-halt", "systemd-kexec",
+    "systemd-soft-reboot",
+]
+
+# Kernel modules that must stay loaded (storage, display, USB, battery, PMIC).
+PROTECTED_MODULES = [
+    "ufs*", "qcom_q6v5_pas", "msm", "btrfs", "dwc3*", "phy*", "qcom_battmgr",
+    "pmic_glink*",
+]
+
+# Resolved paths nobody may use as an argument (bootloader and modem storage
+# lives behind these; also raw memory and firmware interfaces).
+DEVICE_RE = re.compile(
+    r"^(/dev/sd|/dev/disk(/|$)|/dev/block(/|$)|/dev/mmcblk|/dev/ufs|/dev/mtd"
+    r"|/dev/nvme|/dev/mem$|/dev/kmem$|/dev/port$|/sys/firmware(/|$)"
+    r"|/proc/sysrq-trigger$|/proc/kcore$"
+    r"|/proc/sys/kernel/(modules_disabled|kexec[^/]*)$)")
+
+# Dangerous to write, fine to read (so only non-read tools are refused).
+DEBUGFS_RE = re.compile(r"^/sys/kernel/debug(/|$)")
+SYSFS_WRITE_RE = re.compile(
+    r"^(/sys/block/sd[^/]*/device/(delete|rescan)$"
+    r"|/sys/class/scsi_(device|host|disk)/"
+    r"|/sys/bus/[^/]+/drivers/[^/]*(ufs|dwc3|qcom_q6v5|pmic_glink)[^/]*/(unbind|bind)$)")
+POWER_FILES = ("/sys/power/state", "/sys/power/disk")
+
+# Tools that may look at device nodes (they only read metadata).
+DEVICE_READ_OK = {"ls", "stat", "readlink", "realpath", "lsblk", "blkid",
+                  "findmnt", "udevadm", "test", "["}
+READ_CMDS = DEVICE_READ_OK | {
+    "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg",
+    "file", "wc", "od", "xxd", "hexdump", "strings", "find", "du", "df",
+    "diff", "cmp", "md5sum", "sha256sum", "sha1sum", "tree"}
+
+BLOCK_TOOLS = {"fdisk", "sfdisk", "sgdisk", "gdisk", "cgdisk", "cfdisk",
+               "parted", "wipefs", "blkdiscard", "hdparm", "flashrom",
+               "fastboot", "edl", "qdl", "sdparm", "mke2fs"}
+POWER_TOOLS = {"reboot", "poweroff", "halt", "shutdown", "kexec", "init",
+               "telinit", "systemd-shutdown"}
+OTHER_DENY = {
+    "visudo": "editing sudoers is reserved for the owner",
+    "vipw": "editing the password file is reserved for the owner",
+    "vigr": "editing the group file is reserved for the owner",
+    "chpasswd": "chpasswd reads accounts from stdin and cannot be checked",
+    "newusers": "newusers cannot be checked",
+    "su": "su is not available; use phone-sudo with a plain command",
+    "runuser": "runuser is not available",
+    "pkexec": "pkexec is not available",
+    "nsenter": "nsenter cannot be checked",
+    "chroot": "chroot cannot be checked",
+    "arch-chroot": "arch-chroot cannot be checked",
+    "unshare": "unshare cannot be checked",
+    "setpriv": "setpriv cannot be checked",
+    "csh": "csh and tcsh cannot be parsed",
+    "tcsh": "csh and tcsh cannot be parsed",
+}
+
+SHELLS = {"sh", "bash", "dash", "ash", "zsh", "ksh", "mksh", "fish", "rbash"}
+INTERP_RE = re.compile(
+    r"^(python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|node|nodejs|lua[0-9.]*|luajit"
+    r"|php[0-9.]*|tclsh[0-9.]*|awk|gawk|mawk|bun|deno)$")
+
+# Literals searched in inline interpreter code and agent-written scripts.
+TEXT_DENY = [
+    r"/dev/(sd|disk|block|mmcblk|ufs|mtd|nvme)",
+    r"/dev/(mem|kmem|port)\b",
+    r"/sys/firmware",
+    r"/proc/sysrq-trigger",
+    r"/proc/sys/kernel/(modules_disabled|kexec)",
+    r"/sys/power/state",
+]
+
+RESERVED = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until",
+            "{", "}", "!", "time", "for", "in", "case", "esac", "select"}
+ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+ACC_SHORT = {"chage": "mMdEIW", "chsh": "s", "chfn": "foshw"}
+
+SNAPPER_DENY = {"delete", "remove", "rm", "del", "rollback", "undochange",
+                "set-config", "delete-config", "create-config", "cleanup",
+                "modify", "setup-quota"}
+SNAPPER_VAL_OPTS = {"-t", "--table-style", "-c", "--config", "--machine-readable",
+                    "--separator", "--column-separator", "-r", "--root",
+                    "-a", "--ambit", "--stringlist-separator"}
+
+SYSTEMCTL_POWER_VERBS = {"reboot", "poweroff", "halt", "kexec", "soft-reboot",
+                         "isolate", "rescue", "emergency", "default",
+                         "switch-root", "exit", "hibernate", "hybrid-sleep",
+                         "suspend-then-hibernate"}
+SYSTEMCTL_PROTECT_VERBS = {"stop", "disable", "mask", "kill", "edit", "revert",
+                           "link"}
+
+PAC_ALLOWED_U_DIRS = ["/var/cache/pacman/pkg", "/home/phoneuser", "/tmp"]
+PAC_URL_HOSTS = ["archive.archlinux.org", "*.archlinuxarm.org", "archlinuxarm.org"]
+PAC_LONG_VAL = ("root", "dbpath", "cachedir", "config", "logfile", "gpgdir",
+                "hookdir", "arch", "color", "sysroot", "overwrite", "ignore",
+                "ignoregroup", "assume-installed", "print-format")
+
+PROT_USERS = {"root", "phoneuser", "phonepin"}   # phonepin: the lock screen PIN is its password
+PROT_GROUPS = {"root", "phoneuser", "wheel"}
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+class Config:
+    def __init__(self, denied=(), protected=(), packages=(), units=()):
+        self.denied_paths = list(denied)
+        self.protected_paths = (DEFAULT_PROTECTED_PATHS + list(protected)
+                                + self.denied_paths)
+        self.packages = DEFAULT_PROTECTED_PACKAGES + list(packages)
+        self.units = DEFAULT_PROTECTED_UNITS + list(units)
+
+
+def load_config(path=GUARD_CONF):
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            cp.read_file(fh)
+    except FileNotFoundError:
+        return Config()
+    except (OSError, configparser.Error, UnicodeDecodeError) as exc:
+        sys.stderr.write("phone-sudo: warning: cannot read %s (%s); using defaults\n"
+                         % (path, exc))
+        return Config()
+
+    def items(sec, key):
+        raw = cp.get(sec, key, fallback="")
+        return [x for x in re.split(r"[\s,]+", raw) if x]
+
+    return Config(denied=items("paths", "denied"),
+                  protected=items("paths", "protected"),
+                  packages=items("packages", "protected"),
+                  units=items("units", "protected"))
+
+
+_CONFIG = None
+
+
+def get_config():
+    global _CONFIG
+    if _CONFIG is None:
+        _CONFIG = load_config()
+    return _CONFIG
+
+
+# ---------------------------------------------------------------------------
+# Path helpers
+# ---------------------------------------------------------------------------
+
+def _norm(p):
+    n = os.path.normpath(p)
+    if n.startswith("//"):
+        n = "/" + n.lstrip("/")
+    return n
+
+
+def _safe_real(p):
+    try:
+        return _norm(realpath(p))
+    except (OSError, ValueError):
+        return None
+
+
+def candidates(arg, cwd):
+    """Every path an argument could mean: lexical and symlink-resolved,
+    plus glob matches, plus the value of key=value and --opt=value."""
+    out = []
+
+    def add(s):
+        if not s or "\x00" in s:
+            return
+        if s == "~" or s.startswith("~/"):
+            s = "/root" + s[1:]
+        a = s if s.startswith("/") else os.path.join(cwd, s)
+        vals = [_norm(a), _safe_real(a)]
+        if re.search(r"[*?\[]", s):
+            for g in glob_expand(a):
+                vals += [_norm(g), _safe_real(g)]
+        for v in vals:
+            if v and v not in out:
+                out.append(v)
+
+    if arg.startswith("-"):
+        if arg.startswith("--") and "=" in arg:
+            add(arg.split("=", 1)[1])
+        elif not arg.startswith("--") and len(arg) > 2:
+            add(arg[2:])
+        return out
+    add(arg)
+    if "=" in arg:
+        add(arg.split("=", 1)[1])
+    return out
+
+
+def match_tree(path, patterns):
+    """Return the pattern matching path or any parent directory of it."""
+    p = path
+    while True:
+        for pat in patterns:
+            if fnmatch.fnmatchcase(p, pat):
+                return pat
+        if p in ("/", ""):
+            return None
+        p = os.path.dirname(p)
+
+
+def ancestor_of_protected(path, patterns):
+    pre = path.rstrip("/") + "/"
+    for pat in patterns:
+        base = re.split(r"[*?\[]", pat)[0]
+        if base.startswith(pre):
+            return pat
+    return None
+
+
+def under(path, d):
+    return path == d or path.startswith(d.rstrip("/") + "/")
+
+
+def parse_opts(args, short_val="", long_val=(), stop_first=False):
+    """Loose GNU-style option parser. Returns (positionals, flags, values)."""
+    pos, flags, vals = [], set(), {}
+    i, end = 0, False
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if end or a == "-" or not a.startswith("-"):
+            pos.append(a)
+            if stop_first:
+                pos.extend(args[i:])
+                break
+            continue
+        if a == "--":
+            end = True
+            continue
+        if a.startswith("--"):
+            name, eq, val = a[2:].partition("=")
+            flags.add(name)
+            if eq:
+                vals.setdefault(name, []).append(val)
+            elif name in long_val and i < len(args):
+                vals.setdefault(name, []).append(args[i])
+                i += 1
+            continue
+        j = 1
+        while j < len(a):
+            c = a[j]
+            flags.add(c)
+            if c in short_val:
+                rest = a[j + 1:]
+                if rest:
+                    v = rest
+                elif i < len(args):
+                    v = args[i]
+                    i += 1
+                else:
+                    v = ""
+                vals.setdefault(c, []).append(v)
+                break
+            j += 1
+    return pos, flags, vals
+
+
+# ---------------------------------------------------------------------------
+# Shell script splitting
+# ---------------------------------------------------------------------------
+
+class _Parser:
+    def __init__(self, text):
+        self.s = text
+        self.cmds = []
+        self.argv = []
+        self.redirs = []
+        self.word = []
+        self.inword = False
+        self.pending = None
+        self.brace = False
+
+    def flush(self):
+        if not self.inword:
+            return
+        w = "".join(self.word)
+        if (self.brace and w not in ("{", "}")
+                and re.search(r"\{[^{}]*(,|\.\.)[^{}]*\}", w)):
+            raise ParseError("brace expansion")
+        if self.pending is not None:
+            self.redirs.append((self.pending, w))
+            self.pending = None
+        else:
+            self.argv.append(w)
+        self.word, self.inword, self.brace = [], False, False
+
+    def endcmd(self):
+        self.flush()
+        if self.pending is not None:
+            raise ParseError("redirect without a target")
+        if self.argv or self.redirs:
+            self.cmds.append((self.argv, self.redirs))
+        self.argv, self.redirs = [], []
+
+    def fd_prefix(self):
+        if self.inword and "".join(self.word).isdigit():
+            self.word, self.inword = [], False
+        else:
+            self.flush()
+
+
+def parse_script(script):
+    """Split a shell script into [(argv, redirs)]. Raises ParseError for
+    anything that cannot be analysed safely."""
+    p = _Parser(script)
+    s, n, i = script, len(script), 0
+    while i < n:
+        c = s[i]
+        nxt = s[i + 1] if i + 1 < n else ""
+        if c == "'":
+            j = s.find("'", i + 1)
+            if j < 0:
+                raise ParseError("unterminated quote")
+            p.word.append(s[i + 1:j])
+            p.inword = True
+            i = j + 1
+        elif c == '"':
+            j = i + 1
+            buf = []
+            while True:
+                if j >= n:
+                    raise ParseError("unterminated quote")
+                d = s[j]
+                if d == '"':
+                    break
+                if d in "$`":
+                    raise ParseError("substitution or variable expansion")
+                if d == "\\" and j + 1 < n and s[j + 1] in '\\"$`\n':
+                    if s[j + 1] != "\n":
+                        buf.append(s[j + 1])
+                    j += 2
+                    continue
+                buf.append(d)
+                j += 1
+            p.word.append("".join(buf))
+            p.inword = True
+            i = j + 1
+        elif c == "\\":
+            if nxt == "\n":
+                i += 2
+                continue
+            p.word.append(nxt)
+            p.inword = True
+            i += 2
+        elif c in "`$":
+            raise ParseError("backticks, $(...) and variable expansion")
+        elif c in " \t\r":
+            p.flush()
+            i += 1
+        elif c == "\n":
+            p.endcmd()
+            i += 1
+        elif c == "#" and not p.inword:
+            while i < n and s[i] != "\n":
+                i += 1
+        elif c == ";":
+            if nxt == ";":
+                raise ParseError("case terminator")
+            p.endcmd()
+            i += 1
+        elif c == "&":
+            if nxt == "&":
+                p.endcmd()
+                i += 2
+            elif nxt == ">":
+                p.flush()
+                op = "&>>" if s.startswith("&>>", i) else "&>"
+                p.pending = op
+                i += len(op)
+            else:
+                p.endcmd()
+                i += 1
+        elif c == "|":
+            p.endcmd()
+            i += 2 if nxt in "|&" and nxt else 1
+        elif c in "()":
+            raise ParseError("subshells and grouping")
+        elif c == "<":
+            if nxt == "<":
+                raise ParseError("here-doc or here-string")
+            if nxt == "(":
+                raise ParseError("process substitution")
+            p.fd_prefix()
+            op = "<"
+            if nxt == "&":
+                op = "<&"
+            elif nxt == ">":
+                op = "<>"
+            p.pending = op
+            i += len(op)
+        elif c == ">":
+            if nxt == "(":
+                raise ParseError("process substitution")
+            p.fd_prefix()
+            op = ">"
+            if nxt in (">", "|", "&") and nxt:
+                op = ">" + nxt
+            p.pending = op
+            i += len(op)
+        else:
+            if c == "{":
+                p.brace = True
+            p.word.append(c)
+            p.inword = True
+            i += 1
+    p.endcmd()
+    return p.cmds
+
+
+# ---------------------------------------------------------------------------
+# The checker
+# ---------------------------------------------------------------------------
+
+WRAPPERS = {
+    # name: (short opts taking a value, long opts taking a value, positionals before the command)
+    "nice": ("n", ("adjustment",), 0),
+    "nohup": ("", (), 0),
+    "timeout": ("sk", ("signal", "kill-after"), 1),
+    "ionice": ("cnpPu", ("class", "classdata", "pid", "pgid", "uid"), 0),
+    "setsid": ("", (), 0),
+    "stdbuf": ("ioe", ("input", "output", "error"), 0),
+    "exec": ("a", (), 0),
+    "time": ("fo", ("format", "output"), 0),
+    "chrt": ("", (), 1),
+    "taskset": ("", (), 1),
+    "builtin": ("", (), 0),
+}
+
+
+class Checker:
+    def __init__(self, cfg, cwd):
+        self.cfg = cfg
+        self.cwd = cwd
+        self.depth = 0
+        self.count = 0
+        self.tools = {
+            "dd": self.t_dd, "mkswap": self.t_mkswap, "blockdev": self.t_blockdev,
+            "nvme": self.t_nvme, "losetup": self.t_dev_arg, "cryptsetup": self.t_dev_arg,
+            "btrfs": self.t_btrfs, "snapper": self.t_snapper, "umount": self.t_umount,
+            "mount": self.t_mount, "systemctl": self.t_systemctl,
+            "insmod": self.t_module, "rmmod": self.t_module, "modprobe": self.t_module,
+            "pacman": self.t_pacman, "find": self.t_find, "xargs": self.t_xargs,
+            "env": self.t_env, "command": self.t_command, "busybox": self.t_busybox,
+            "systemd-run": self.t_systemd_run, "flock": self.t_flock,
+            "sudo": self.t_sudo, "doas": self.t_sudo, "phone-sudo": self.t_phone_sudo,
+            "eval": self.t_noparse, "source": self.t_noparse, ".": self.t_noparse,
+            "pushd": self.t_noparse, "popd": self.t_noparse,
+            "rm": self.t_rm, "unlink": self.t_pos_write, "rmdir": self.t_pos_write,
+            "shred": self.t_pos_write, "mv": self.t_mv, "cp": self.t_copy,
+            "install": self.t_copy, "ln": self.t_copy, "rsync": self.t_rsync,
+            "tee": self.t_pos_write, "sed": self.t_sed, "truncate": self.t_pos_write,
+            "touch": self.t_pos_write, "mkdir": self.t_pos_write,
+            "mknod": self.t_pos_write, "mkfifo": self.t_pos_write,
+            "patch": self.t_pos_write, "fallocate": self.t_pos_write,
+            "chmod": self.t_perm, "chown": self.t_perm, "chgrp": self.t_perm,
+            "chattr": self.t_perm, "setfacl": self.t_perm, "setfattr": self.t_perm,
+            "tar": self.t_tar, "curl": self.t_download, "wget": self.t_download,
+            "busctl": self.t_dbus, "dbus-send": self.t_dbus, "gdbus": self.t_dbus,
+        }
+        for ed in ("vi", "vim", "nvim", "nano", "ed", "ex", "emacs", "sudoedit", "rvim"):
+            self.tools[ed] = self.t_pos_write
+        for acc in ("passwd", "chage", "chsh", "chfn", "usermod", "userdel", "deluser",
+                    "groupmod", "groupdel", "delgroup", "gpasswd", "groupmems"):
+            self.tools[acc] = self.t_account
+
+    # -- plumbing ----------------------------------------------------------
+
+    def known(self, name):
+        return (name in self.tools or name in SHELLS or name in WRAPPERS
+                or name in BLOCK_TOOLS or name in POWER_TOOLS or name in OTHER_DENY
+                or name.startswith(("mkfs", "sg_")) or bool(INTERP_RE.match(name)))
+
+    def exe_path(self, argv0):
+        try:
+            if "/" in argv0:
+                p = argv0 if argv0.startswith("/") else os.path.join(self.cwd, argv0)
+            else:
+                p = _which(argv0)
+            return _safe_real(p) if p else None
+        except Exception:
+            return None
+
+    def canonical(self, argv0):
+        base = os.path.basename(argv0)
+        if self.known(base):
+            return base
+        target = self.exe_path(argv0)
+        if target:
+            rb = os.path.basename(target)
+            if rb != base and rb != "busybox" and self.known(rb):
+                return rb
+        return base
+
+    def sub(self, argv):
+        self.depth += 1
+        if self.depth > MAX_DEPTH:
+            raise Refuse("commands are nested too deeply to check")
+        try:
+            self.simple(argv, ())
+        finally:
+            self.depth -= 1
+
+    def script(self, text):
+        try:
+            cmds = parse_script(text)
+        except ParseError as exc:
+            raise Refuse("cannot parse the shell script safely (%s); "
+                         "run plain commands without it" % exc)
+        for argv, redirs in cmds:
+            self.simple(argv, redirs)
+
+    def check_access(self, name, c):
+        if DEVICE_RE.search(c):
+            if name not in DEVICE_READ_OK:
+                raise Refuse("%s is a protected device, firmware or kernel control path" % c)
+            return
+        if name not in READ_CMDS and (DEBUGFS_RE.search(c) or SYSFS_WRITE_RE.search(c)):
+            raise Refuse("%s can only be read, not changed" % c)
+        pat = match_tree(c, self.cfg.denied_paths)
+        if pat:
+            raise Refuse("%s is denied by guard.conf (%s)" % (c, pat))
+
+    def generic(self, name, args):
+        for a in args:
+            for c in candidates(a, self.cwd):
+                self.check_access(name, c)
+
+    def write(self, raw_paths, ancestors=False):
+        for raw in raw_paths:
+            for c in candidates(raw, self.cwd):
+                pat = match_tree(c, self.cfg.protected_paths)
+                if pat:
+                    raise Refuse("%s is a protected guardrail path (%s)" % (c, pat))
+                if (c in POWER_FILES or DEBUGFS_RE.search(c) or SYSFS_WRITE_RE.search(c)
+                        or DEVICE_RE.search(c)):
+                    raise Refuse("writing %s is not allowed" % c)
+                if c == "/dev" or c.startswith("/dev/"):
+                    if c != "/dev/null" or ancestors:
+                        raise Refuse("changing %s under /dev is not allowed" % c)
+                if ancestors and ancestor_of_protected(c, self.cfg.protected_paths):
+                    raise Refuse("%s contains protected guardrail files" % c)
+
+    def check_redirect(self, op, target):
+        if op in ("<&", ">&") and re.fullmatch(r"\d+|-", target):
+            return
+        if op == "<":
+            for c in candidates(target, self.cwd):
+                self.check_access("cat", c)
+            return
+        if _norm(target if target.startswith("/") else os.path.join(self.cwd, target)) == "/dev/null":
+            return
+        for c in candidates(target, self.cwd):
+            if c == "/dev" or c.startswith("/dev/"):
+                raise Refuse("redirecting to %s is not allowed (only /dev/null)" % target)
+        self.write([target])
+
+    # -- main entry --------------------------------------------------------
+
+    def simple(self, argv, redirs=()):
+        self.count += 1
+        if self.count > MAX_COMMANDS:
+            raise Refuse("too many commands to check")
+        words = list(argv)
+        assigns = []
+        while words and (words[0] in RESERVED or ASSIGN_RE.match(words[0])):
+            if words[0] not in RESERVED:
+                assigns.append(words[0])
+            words.pop(0)
+        self.generic("env", assigns)
+        for op, target in redirs:
+            self.check_redirect(op, target)
+        if not words:
+            return
+        name = self.canonical(words[0])
+        args = words[1:]
+
+        if name == "cd":
+            flagless = [a for a in args if not (a.startswith("-") and a != "-")]
+            tgt = flagless[-1] if flagless else "/root"
+            if tgt == "-":
+                raise Refuse("cd - cannot be tracked; use an absolute path")
+            self.cwd = _norm(tgt if tgt.startswith("/") else os.path.join(self.cwd, tgt))
+            return
+
+        if name in BLOCK_TOOLS or name.startswith("mkfs") or name.startswith("sg_"):
+            raise Refuse("%s can partition, format or flash storage and could brick the phone" % name)
+        if name in POWER_TOOLS:
+            raise Refuse("%s is for the owner only (reboots and power-offs are not allowed)" % name)
+        if name in OTHER_DENY:
+            raise Refuse(OTHER_DENY[name])
+        # Agents can clear the PIN when the owner asks, but not on a locked phone: that would let a request
+        # spoken or sent to a locked phone remove the lock. Root over SSH keeps `phone-pin clear` for recovery.
+        if name == "phone-pin" and args[:1] != ["status"] and _session_locked():
+            raise Refuse("phone-pin is for the owner while the phone is locked; unlock it first "
+                         "(root over SSH still works)")
+
+        if name in SHELLS:
+            return self.t_shell(name, args)
+        if name in WRAPPERS:
+            sv, lv, k = WRAPPERS[name]
+            pos, flags, vals = parse_opts(args, sv, lv, stop_first=True)
+            self.generic(name, [v for vs in vals.values() for v in vs])
+            rest = pos[k:]
+            if rest:
+                self.sub(rest)
+            return
+
+        self.generic(name, args)
+        handler = self.tools.get(name)
+        if handler:
+            handler(name, args)
+        elif INTERP_RE.match(name):
+            self.t_interp(name, args)
+        self.scan_executable(words[0])
+
+    # -- scripts and interpreters -------------------------------------------
+
+    def scan_executable(self, argv0):
+        path = self.exe_path(argv0)
+        if not path:
+            return
+        text = _read_script(path)
+        if text is None:
+            return                                   # a system program (root's file in root's folders)
+        if not text.startswith("#!"):
+            # A compiled program (or any other non-script) that an unprivileged user could have written or swapped
+            # cannot be read, so it would run as root past every rule here (board #96, 2026-11-07).
+            raise Refuse("%s is a program phoneuser could have written or replaced, and phone-sudo runs only system "
+                         "programs as root; install it as a package (makepkg, then pacman -U) or run it without sudo"
+                         % path)
+        first = text.split("\n", 1)[0][2:].split()
+        if not first:
+            return
+        interp = os.path.basename(first[0])
+        if interp == "env":
+            rest = [t for t in first[1:] if not t.startswith("-")]
+            interp = os.path.basename(rest[0]) if rest else ""
+        if interp in SHELLS:
+            self.script(text)
+        else:
+            self.text_scan(text, "script %s" % path)
+
+    def text_scan(self, text, what):
+        for pat in TEXT_DENY:
+            m = re.search(pat, text)
+            if m:
+                raise Refuse("%s mentions %s; run a plain command instead" % (what, m.group(0)))
+        for pat in self.cfg.protected_paths:
+            if not re.search(r"[*?\[]", pat) and pat in text:
+                raise Refuse("%s mentions protected path %s; run a plain command instead"
+                             % (what, pat))
+
+    def t_interp(self, name, args):
+        for i, a in enumerate(args):
+            if (a.startswith("-") and not a.startswith("--") and len(a) > 1
+                    and a[-1] in "ecEp" and i + 1 < len(args)):
+                self.text_scan(args[i + 1], "inline %s code" % name)
+            elif a in ("--eval", "--print", "--exec") and i + 1 < len(args):
+                self.text_scan(args[i + 1], "inline %s code" % name)
+        pos, _, _ = parse_opts(args, "", (), stop_first=True)
+        if pos:
+            if name in ("awk", "gawk", "mawk"):
+                self.text_scan(pos[0], "awk program")
+            p = pos[0] if pos[0].startswith("/") else os.path.join(self.cwd, pos[0])
+            text = _read_script(_safe_real(p) or p)
+            if text:
+                self.text_scan(text, "script %s" % pos[0])
+
+    def t_shell(self, name, args):
+        i, c_flag, script = 0, False, None
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                i += 1
+                break
+            if a in ("--rcfile", "--init-file"):
+                raise Refuse("shell rcfile options are not supported")
+            if a.startswith("--"):
+                if a == "--login" or a == "--interactive":
+                    pass
+                i += 1
+                continue
+            if len(a) > 1 and a[0] in "-+":
+                letters = a[1:]
+                if a[0] == "-" and ("s" in letters or "i" in letters):
+                    raise Refuse("interactive or stdin shells are not allowed; use %s -c '...'" % name)
+                if a[0] == "-" and "c" in letters:
+                    c_flag = True
+                i += 1
+                if "o" in letters or "O" in letters:
+                    i += 1
+                continue
+            break
+        rest = args[i:]
+        if c_flag:
+            if not rest:
+                raise Refuse("%s -c needs a script" % name)
+            script = rest[0]
+            self.generic(name, rest[1:])
+            self.script(script)
+            return
+        if not rest or rest[0] == "-":
+            raise Refuse("an interactive shell is not allowed; use %s -c '...' with a command" % name)
+        self.generic(name, rest)
+        p = rest[0] if rest[0].startswith("/") else os.path.join(self.cwd, rest[0])
+        text = _read_script(_safe_real(p) or p)
+        if text:
+            self.script(text)
+
+    def t_noparse(self, name, args):
+        raise Refuse("%s cannot be checked; write the commands out directly" % name)
+
+    # -- wrappers ----------------------------------------------------------
+
+    def t_env(self, name, args):
+        pos, flags, vals = parse_opts(args, "uCS", ("unset", "chdir", "split-string"),
+                                      stop_first=True)
+        if "S" in flags or "split-string" in flags:
+            raise Refuse("env -S cannot be checked")
+        if pos:
+            self.sub(pos)
+
+    def t_command(self, name, args):
+        pos, flags, _ = parse_opts(args, "", (), stop_first=True)
+        if "v" in flags or "V" in flags:
+            return
+        if pos:
+            self.sub(pos)
+
+    def t_busybox(self, name, args):
+        if args:
+            self.sub(args)
+
+    def t_flock(self, name, args):
+        pos, flags, vals = parse_opts(args, "wEc", ("timeout", "conflict-exit-code", "command"),
+                                      stop_first=True)
+        cmd = vals.get("c") or vals.get("command")
+        if cmd:
+            self.script(cmd[0])
+        elif len(pos) > 1:
+            self.sub(pos[1:])
+
+    def t_xargs(self, name, args):
+        pos, _, _ = parse_opts(args, "adEILnPs", (
+            "arg-file", "delimiter", "eof", "max-lines", "max-args", "max-procs",
+            "max-chars"), stop_first=True)
+        if pos:
+            self.sub(pos)
+
+    _SR_LONG = ("unit", "property", "setenv", "description", "slice", "uid", "gid",
+                "working-directory", "on-active", "on-boot", "on-startup",
+                "on-unit-active", "on-unit-inactive", "on-calendar", "timer-property",
+                "host", "machine", "nice", "service-type", "collect")
+
+    def t_systemd_run(self, name, args):
+        pos, _, _ = parse_opts(args, "upEHMGd", self._SR_LONG, stop_first=True)
+        if pos:
+            self.sub(pos)
+
+    def t_sudo(self, name, args):
+        i = 0
+        ok_flags = {"-E", "-H", "-n", "-b", "-k", "-P", "-S", "--preserve-env",
+                    "--set-home", "--non-interactive", "--background", "--stdin"}
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                i += 1
+                break
+            if a in ok_flags or a.startswith("--preserve-env="):
+                i += 1
+            elif a in ("-u", "--user"):
+                if i + 1 >= len(args) or args[i + 1] != "root":
+                    raise Refuse("running as another user is not supported")
+                i += 2
+            elif a in ("-uroot", "--user=root"):
+                i += 1
+            elif a.startswith("-"):
+                raise Refuse("sudo option %s is not supported (no login shells, no other users)" % a)
+            else:
+                break
+        rest = args[i:]
+        if not rest:
+            raise Refuse("no command given")
+        self.sub(rest)
+
+    def t_phone_sudo(self, name, args):
+        if args and args[0] == "--":
+            args = args[1:]
+        if args:
+            self.sub(args)
+
+    # -- storage and devices -------------------------------------------------
+
+    def _dev_args(self, args):
+        out = []
+        for a in args:
+            for c in candidates(a, self.cwd):
+                if (c == "/dev" or c.startswith("/dev/")) and c != "/dev/null":
+                    out.append(c)
+        return out
+
+    def t_mkswap(self, name, args):
+        if self._dev_args(args):
+            raise Refuse("mkswap on a device node is not allowed")
+
+    def t_dev_arg(self, name, args):
+        if self._dev_args(args):
+            raise Refuse("%s on /dev devices is not allowed" % name)
+
+    def t_blockdev(self, name, args):
+        if "--setrw" in args:
+            raise Refuse("blockdev --setrw is not allowed")
+
+    def t_nvme(self, name, args):
+        pos, _, _ = parse_opts(args)
+        if pos and pos[0] in ("format", "sanitize", "fw-download", "fw-commit",
+                              "security-send", "write", "write-zeroes", "write-uncor",
+                              "dsm", "delete-ns", "create-ns"):
+            raise Refuse("nvme %s can destroy storage" % pos[0])
+
+    def t_dd(self, name, args):
+        safe = {"/dev/zero", "/dev/null", "/dev/urandom", "/dev/random", "/dev/full"}
+        for a in args:
+            if a.startswith(("if=", "of=")):
+                val = a.split("=", 1)[1]
+                for c in candidates(val, self.cwd):
+                    if (c.startswith(("/dev/", "/sys/", "/proc/")) or c in ("/dev", "/sys", "/proc")) \
+                            and c not in safe:
+                        raise Refuse("dd with %s under /dev, /sys or /proc is not allowed" % c)
+                if a.startswith("of="):
+                    self.write([val])
+
+    def t_btrfs(self, name, args):
+        pos, flags, _ = parse_opts(args)
+        grp = pos[0] if pos else None
+        act = pos[1] if len(pos) > 1 else None
+        if grp in ("device", "check", "rescue", "replace"):
+            raise Refuse("btrfs %s can destroy the filesystem" % grp)
+        if grp == "filesystem" and act not in ("show", "df", "usage", "du", "sync"):
+            raise Refuse("btrfs filesystem %s is not allowed (only show, df, usage, du, sync)" % act)
+        if grp == "subvolume":
+            if act in ("delete", "del", "remove"):
+                for t in pos[2:]:
+                    for c in candidates(t, self.cwd):
+                        if c in ("/", "/home") or under(c, "/.snapshots") or under(c, "/home/.snapshots"):
+                            raise Refuse("deleting subvolume %s would remove the system or its undo points" % c)
+                self.write(pos[2:])
+            elif act == "set-default":
+                raise Refuse("btrfs subvolume set-default could make the phone unbootable")
+            elif act == "create":
+                self.write(pos[2:])
+            elif act == "snapshot":
+                self.write(pos[-1:] if len(pos) > 2 else [])
+        if grp == "property" and act == "set":
+            if "ro" in pos and "false" in pos:
+                for t in pos[2:]:
+                    for c in candidates(t, self.cwd):
+                        if under(c, "/.snapshots") or under(c, "/home/.snapshots"):
+                            raise Refuse("making snapshots writable is not allowed")
+        if grp == "receive":
+            self.write(pos[1:2], ancestors=True)
+
+    def t_snapper(self, name, args):
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in SNAPPER_VAL_OPTS:
+                i += 2
+                continue
+            if a.startswith("-"):
+                i += 1
+                continue
+            if a in SNAPPER_DENY:
+                raise Refuse("snapper %s is reserved for phone-snap (undo points must stay intact)" % a)
+            break
+
+    def t_umount(self, name, args):
+        pos, flags, _ = parse_opts(args)
+        if "a" in flags or "all" in flags:
+            raise Refuse("umount -a is not allowed")
+        for t in pos:
+            for c in candidates(t, self.cwd):
+                if c in ("/", "/home", "/.snapshots", "/home/.snapshots") \
+                        or under(c, "/.snapshots") or under(c, "/home/.snapshots"):
+                    raise Refuse("unmounting %s is not allowed" % c)
+
+    def t_mount(self, name, args):
+        pos, _, _ = parse_opts(args, "otTL", ("options", "types", "source", "target"))
+        self.write(pos)
+
+    # -- services and modules ------------------------------------------------
+
+    @staticmethod
+    def _unit(u):
+        return re.sub(r"\.service$", "", u)
+
+    def protected_unit(self, u):
+        us = self._unit(u)
+        for p in self.cfg.units:
+            if fnmatch.fnmatchcase(us, p) or fnmatch.fnmatchcase(p, us):
+                return p
+        return None
+
+    def t_systemctl(self, name, args):
+        pos, flags, vals = parse_opts(args, "tpsnoHM", (
+            "type", "property", "signal", "lines", "output", "host", "machine", "state",
+            "kill-whom", "kill-who", "root", "job-mode", "timestamp", "preset-mode"))
+        if not pos:
+            return
+        verb, units = pos[0], pos[1:]
+        if verb in SYSTEMCTL_POWER_VERBS:
+            raise Refuse("systemctl %s would reboot, power off or change the running mode; "
+                         "only the owner may do that" % verb)
+        if verb == "set-default":
+            if not units or units[0] not in ("graphical.target", "multi-user.target"):
+                raise Refuse("systemctl set-default may only use graphical.target or multi-user.target")
+        for u in units:
+            us = self._unit(u)
+            for d in DENY_START_UNITS:
+                if fnmatch.fnmatchcase(us, d) or fnmatch.fnmatchcase(d, us):
+                    raise Refuse("unit %s reboots, powers off or drops to a rescue shell" % u)
+            if verb in SYSTEMCTL_PROTECT_VERBS:
+                p = self.protected_unit(u)
+                if p:
+                    raise Refuse("systemctl %s %s is not allowed (%s keeps the phone reachable)"
+                                 % (verb, u, p))
+
+    @staticmethod
+    def _modname(m):
+        m = os.path.basename(m).lower().replace("-", "_")
+        return re.sub(r"\.ko(\.(zst|xz|gz))?$", "", m)
+
+    def t_module(self, name, args):
+        pos, flags, _ = parse_opts(args, "C", ("config",))
+        if name == "rmmod" and ("f" in flags or "force" in flags):
+            raise Refuse("rmmod --force is not allowed")
+        if name == "modprobe":
+            if not ({"r", "remove", "remove-dependencies"} & flags):
+                return
+            mods = pos
+        elif name == "insmod":
+            mods = pos[:1]
+        else:
+            mods = pos
+        for m in mods:
+            if "=" in m:
+                continue
+            mn = self._modname(m)
+            for pat in PROTECTED_MODULES:
+                if fnmatch.fnmatchcase(mn, pat):
+                    raise Refuse("module %s (%s) must stay loaded; it drives storage, display, USB or power"
+                                 % (mn, pat))
+
+    # -- packages --------------------------------------------------------------
+
+    def t_pacman(self, name, args):
+        pos, flags, vals = parse_opts(args, "rb", PAC_LONG_VAL)
+        ops = set()
+        for a in args:
+            if a.startswith("--"):
+                ops |= set({"sync": "S", "remove": "R", "upgrade": "U", "query": "Q",
+                            "database": "D", "files": "F", "deptest": "T"}.get(a[2:], ""))
+            elif a.startswith("-"):
+                ops |= set(a[1:]) & set("RSUQDFTV")
+        for v in vals.get("overwrite", []):
+            for part in v.split(","):
+                comps = part.strip().lstrip("/").split("/")
+                if comps[0].startswith("*") or (len(comps) <= 3 and comps[-1] == "*"):
+                    raise Refuse("pacman --overwrite '%s' is too broad" % part)
+        if "R" in ops:
+            if "c" in flags or "cascade" in flags:
+                raise Refuse("pacman -Rc could cascade into protected packages; remove packages one by one")
+            for pkg in pos:
+                bare = pkg.split("/", 1)[-1]
+                for pat in self.cfg.packages:
+                    if fnmatch.fnmatchcase(bare, pat):
+                        raise Refuse("package %s is protected and cannot be removed" % bare)
+        if "U" in ops:
+            for t in pos:
+                m = re.match(r"^(https?|ftp)://([^/:]+)", t)
+                if m:
+                    if not any(fnmatch.fnmatchcase(m.group(2), h) for h in PAC_URL_HOSTS):
+                        raise Refuse("pacman -U from %s is not allowed" % m.group(2))
+                    continue
+                if t.startswith("file://"):
+                    t = t[7:]
+                for c in candidates(t, self.cwd):
+                    if not any(under(c, d) for d in PAC_ALLOWED_U_DIRS):
+                        raise Refuse("pacman -U only accepts files under /var/cache/pacman/pkg, "
+                                     "/home/phoneuser or /tmp (got %s)" % c)
+
+    # -- accounts --------------------------------------------------------------
+
+    def t_account(self, name, args):
+        pos, flags, vals = parse_opts(args, ACC_SHORT.get(name, ""), ())
+        if name in ("passwd", "chage", "chsh", "chfn"):
+            if {"S", "status"} & flags or (name == "chage" and "l" in flags):
+                return
+            user = pos[-1] if pos else None
+            if user is None or user in PROT_USERS:
+                raise Refuse("changing the account of %s is reserved for the owner" % (user or "root"))
+            return
+        toks = set(args)
+        for a in args:
+            if "=" in a:
+                toks.add(a.split("=", 1)[1])
+        groupish = name in ("groupmod", "groupdel", "delgroup", "gpasswd", "groupmems")
+        bad = toks & (PROT_USERS | PROT_GROUPS if groupish else PROT_USERS)
+        if bad:
+            raise Refuse("%s on %s is reserved for the owner" % (name, ", ".join(sorted(bad))))
+
+    # -- file writers ------------------------------------------------------------
+
+    def t_pos_write(self, name, args):
+        short = {"truncate": "sr", "touch": "dtr", "mkdir": "m", "mknod": "m",
+                 "mkfifo": "m", "patch": "pdiorDVBYzFx", "fallocate": "lo",
+                 "shred": "ns"}.get(name, "")
+        pos, flags, vals = parse_opts(args, short, ())
+        if name in ("truncate", "fallocate", "patch"):
+            pos += vals.get("o", [])
+        self.write(pos)
+
+    def t_rm(self, name, args):
+        pos, _, _ = parse_opts(args)
+        self.write(pos, ancestors=True)
+
+    def t_mv(self, name, args):
+        pos, _, vals = parse_opts(args, "tS", ("target-directory", "suffix"))
+        self.write(pos + vals.get("t", []) + vals.get("target-directory", []), ancestors=True)
+
+    def t_copy(self, name, args):
+        short = "tSmog" if name == "install" else "tS"
+        pos, flags, vals = parse_opts(args, short, (
+            "target-directory", "suffix", "mode", "owner", "group", "context"))
+        tdir = vals.get("t", []) + vals.get("target-directory", [])
+        if name == "install" and ("d" in flags or "directory" in flags):
+            targets = pos
+        elif tdir:
+            targets = tdir
+        elif name == "ln" and len(pos) == 1:
+            targets = [os.path.basename(pos[0])]
+        else:
+            targets = pos[-1:] if len(pos) >= 2 else []
+        self.write(targets)
+
+    def t_rsync(self, name, args):
+        pos, flags, _ = parse_opts(args, "eBMTfFC", ("rsh", "exclude", "include",
+                                                     "filter", "partial-dir", "log-file"))
+        if len(pos) >= 2:
+            self.write(pos[-1:], ancestors=("delete" in flags or
+                                            any(f.startswith("delete") for f in flags)))
+
+    def t_sed(self, name, args):
+        pos, flags, vals = parse_opts(args, "efl", ("expression", "file", "line-length"))
+        if "i" in flags or "in-place" in flags:
+            self.write(pos)
+
+    def t_perm(self, name, args):
+        short = {"chattr": "v", "setfacl": "mxMX"}.get(name, "")
+        pos, flags, _ = parse_opts(args, short, ())
+        rec = bool({"R", "recursive"} & flags)
+        self.write(pos, ancestors=rec)
+
+    def t_find(self, name, args):
+        i = 0
+        while i < len(args) and args[i] in ("-H", "-L", "-P"):
+            i += 1
+        paths = []
+        while i < len(args) and not args[i].startswith("-") and args[i] not in ("(", "!"):
+            paths.append(args[i])
+            i += 1
+        expr = args[i:]
+        if "-delete" in expr:
+            self.write(paths, ancestors=True)
+        k = 0
+        while k < len(expr):
+            tok = expr[k]
+            if tok in ("-exec", "-execdir", "-ok", "-okdir"):
+                end = k + 1
+                while end < len(expr) and expr[end] not in (";", "+"):
+                    end += 1
+                cmd = expr[k + 1:end]
+                if cmd:
+                    self.sub(cmd)
+                k = end
+            elif tok in ("-fprint", "-fprint0", "-fprintf", "-fls") and k + 1 < len(expr):
+                self.write([expr[k + 1]])
+            k += 1
+
+    def t_tar(self, name, args):
+        a = list(args)
+        if a and not a[0].startswith("-"):
+            a[0] = "-" + a[0]
+        pos, flags, vals = parse_opts(a, "fCXTbLN", (
+            "file", "directory", "exclude", "exclude-from", "files-from", "newer",
+            "transform", "strip-components", "use-compress-program", "to-command",
+            "owner", "group", "mode", "index-file", "label", "suffix"))
+        extract = bool({"x", "extract", "get"} & flags)
+        files = vals.get("f", []) + vals.get("file", [])
+        if extract:
+            dirs = vals.get("C", []) + vals.get("directory", []) or ["."]
+            self.write(dirs)
+            for d in dirs:
+                for c in candidates(d, self.cwd):
+                    if c == "/":
+                        raise Refuse("extracting an archive over / is not allowed")
+        elif {"c", "r", "u", "create", "append", "update"} & flags:
+            self.write(files)
+
+    def t_download(self, name, args):
+        if name == "curl":
+            pos, flags, vals = parse_opts(args, "oHdXAeuTbcwmxyYzEKCr", ("output",))
+            self.write(vals.get("o", []) + vals.get("output", []))
+        else:
+            pos, flags, vals = parse_opts(args, "OPoUtTwQlenIiBaA", (
+                "output-document", "directory-prefix", "output-file"))
+            self.write(vals.get("O", []) + vals.get("output-document", [])
+                       + vals.get("P", []) + vals.get("directory-prefix", []))
+
+    def t_dbus(self, name, args):
+        for a in args:
+            if re.search(r"(?i)(reboot|poweroff|halt|kexec)", a):
+                raise Refuse("asking the system bus to reboot or power off is not allowed")
+
+
+def check(argv, config=None, cwd=None):
+    """Return (allowed, reason). reason is 'ok' when allowed."""
+    argv = list(argv)
+    if not argv or not argv[0]:
+        return False, "empty command"
+    cfg = config or get_config()
+    chk = Checker(cfg, cwd or _getcwd())
+    try:
+        chk.simple(argv, ())
+    except Refuse as exc:
+        return False, str(exc).rstrip(".")
+    except RecursionError:
+        return False, "command is too complex to check"
+    return True, "ok"
+
+
+# ---------------------------------------------------------------------------
+# Logging and exec
+# ---------------------------------------------------------------------------
+
+def log_event(argv, allowed, reason, note=None):
+    rec = {
+        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "user": os.environ.get("SUDO_USER", ""),
+        "argv": [a[:2000] for a in argv][:200],
+        "verdict": "allow" if allowed else "deny",
+        "reason": reason,
+    }
+    if note:
+        rec["note"] = note
+    line = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8", "replace")
+    try:
+        fd = os.open(LOG_PATH, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o640)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        # A full disk must not lock agents out of fixing the full disk.
+        # `phone-sudo --check` run without sudo cannot log at all; stay quiet.
+        if os.geteuid() == 0:
+            sys.stderr.write("phone-sudo: warning: cannot write audit log (%s)\n" % exc)
+
+
+USAGE = ("usage: phone-sudo [--check] <command> [args...]\n"
+         "Runs a command as root if the guardrail policy allows it. "
+         "See /usr/local/lib/phone-agent or GUARDRAILS.md.\n")
+
+
+def refuse_msg(reason):
+    return "phone-sudo: refused: %s. Ask the owner if this is really needed.\n" % reason
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args or args[0] in ("-h", "--help"):
+        sys.stderr.write(USAGE)
+        return 2 if not args else 0
+    dry = False
+    if args[0] == "--check":
+        dry = True
+        args = args[1:]
+    if args and args[0] == "--":
+        args = args[1:]
+    elif args and args[0].startswith("-"):
+        reason = ("option %s is not supported (no -u, no login shells); "
+                  "pass the command directly" % args[0])
+        log_event(args, False, reason)
+        sys.stderr.write(refuse_msg(reason))
+        return REFUSE_RC
+    if not args:
+        sys.stderr.write(USAGE)
+        return 2
+    ok, reason = check(args)
+    log_event(args, ok, reason, "check-only" if dry else None)
+    if not ok:
+        sys.stderr.write(refuse_msg(reason))
+        return REFUSE_RC
+    if dry:
+        sys.stdout.write("phone-sudo: allowed\n")
+        return 0
+    if os.geteuid() != 0:
+        sys.stderr.write("phone-sudo: must run as root (invoke it through sudo)\n")
+        return 1
+    env = {"PATH": SAFE_PATH, "HOME": "/root", "USER": "root", "LOGNAME": "root",
+           "PHONE_SUDO": "1"}
+    for key in ("TERM", "LANG", "LC_ALL", "LANGUAGE"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    exe = args[0] if "/" in args[0] else _which(args[0])
+    if not exe:
+        sys.stderr.write("phone-sudo: command not found: %s\n" % args[0])
+        return 127
+    os.umask(0o022)
+    try:
+        os.execve(exe, args, env)
+    except OSError as exc:
+        sys.stderr.write("phone-sudo: cannot execute %s: %s\n" % (args[0], exc.strerror))
+        return 126
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: MIT
+# Board task #322: the published image carries none of the Qualcomm/OnePlus firmware. On its first boot this reads
+# the files from this phone's own stock partitions (read-only: modem, dsp, bluetooth, vendor and odm; never persist,
+# modemst, fsg or EFS, and nothing is written to any partition), checks them against the manifest, installs them
+# and reboots once so the DSPs, modem and GPU load them. Skipped once /var/lib/ovaltine-firmware/installed exists
+# (every image built with firmware, and every boot after a successful install). If it fails the phone boots on
+# without that hardware; see journalctl -u ovaltine-firmware and docs/INSTALL.md (firmware).
+# UNTESTED on a phone: install-firmware --from was tested on an image on the Mac (2026-11-21).
+[Unit]
+Description=Firmware from this phone's own partitions (first boot of a firmware-free image)
+ConditionPathExists=!/var/lib/ovaltine-firmware/installed
+After=local-fs.target systemd-udev-settle.service
+Before=hexagonrpcd-sdsp.service rmtfs.service ModemManager.service greetd.service ovaltine-sensor-registry.service
+
+[Service]
+Type=oneshot
+# The boot screen with "Setting up this phone ... restarts once" under the bar for the copy (#44, from #7: minutes on
+# the bare splash with no word of what was going on). Best effort ("-"): no framebuffer or ovaltine.nosplash, no text.
+# ovaltine-splash forks an animator that keeps the bar moving and is stopped with this unit; on failure the plain boot
+# screen goes back, since the session starts next (docs/BOOT.md).
+# The boot bar animator of ovaltine-splash-anim.service (40 s from sysinit) may still run: stopped first, so only one
+# process draws the bar (review of #44). systemctl kill signals its cgroup and returns; no job, so no ordering wait.
+ExecStartPre=-/usr/bin/systemctl kill --signal=TERM ovaltine-splash-anim.service
+ExecStartPre=-/bin/sh -c 'grep -qw ovaltine.nosplash /proc/cmdline || exec /usr/local/bin/ovaltine-splash --anim 600 /usr/local/share/ovaltine/firstboot.pam'
+ExecStart=/usr/lib/ovaltine-firmware/install-firmware --partitions
+ExecStopPost=-/bin/sh -c '[ "$$SERVICE_RESULT" = success ] || grep -qw ovaltine.nosplash /proc/cmdline || exec /usr/local/bin/ovaltine-splash /usr/local/share/ovaltine/boot.pam'
+ExecStartPost=/usr/bin/systemctl --no-block reboot
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

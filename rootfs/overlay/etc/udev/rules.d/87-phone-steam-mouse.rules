@@ -1,0 +1,9 @@
+# The Steam touch bridge's virtual mouse (~/phone/bin/phone-steam-touch, "phone-steam-mouse") has
+# absolute X and Y axes, so the kernel joydev gives it a /dev/input/js node and a game could take
+# it for the first joystick, ahead of a real pad. Lock that node and keep the event node a mouse.
+SUBSYSTEM=="input", KERNEL=="js*", ATTRS{name}=="phone-steam-mouse", MODE="0000", GROUP="root", TAG-="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="phone-steam-mouse", ENV{ID_INPUT_JOYSTICK}="", ENV{ID_INPUT_MOUSE}="1"
+# The same for the virtual accelerometer (phone-accel-evdev, "Ovaltine Accelerometer"): joydev gives it js0 and
+# 86-phone-accel-evdev.rules makes that readable, so a game reading /dev/input/js0 took the phone's tilt for the first
+# joystick. Its event node stays readable for SDL's sensor API (steam lane 2026-11-03).
+SUBSYSTEM=="input", KERNEL=="js*", ATTRS{name}=="Ovaltine Accelerometer", MODE="0000", GROUP="root", TAG-="uaccess"

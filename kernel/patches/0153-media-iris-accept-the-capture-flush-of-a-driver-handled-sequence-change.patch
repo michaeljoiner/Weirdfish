@@ -1,0 +1,194 @@
+From: media lane <draft>
+Subject: [PATCH] media: iris: accept the CAPTURE flush of a driver-handled sequence change
+
+Follow-up to 0148 (drafts/video/0004). On #162/#163 every GStreamer seek still ended in IRIS_INST_ERROR. The packet
+log (0152, port/tmp/media/t163.log, 2026-11-01 01:07):
+
+  seek: STREAMOFF out, STREAMOFF cap (firmware returns CAPTURE buffers, among them idx 0 @0xda400000),
+        STREAMON cap (buffers queued again), STREAMON out
+  IPSC on the bitstream port, settings unchanged -> 0148: sub_state 0 -> 0x22 (DRC | INPUT_PAUSE), no event
+  same batch: HFI_CMD_BUFFER on the RAW port, idx 0 @0xda400000, size 0x2fd000
+  -> iris_hfi_gen2_handle_output_buffer() returns -EINVAL -> state 4 -> 5
+
+No DRC_LAST transition was logged, so the handler failed before the PSC_LAST step: either the buffer carries
+HFI_BUF_FW_FLAG_LAST (iris_inst_sub_state_change_drain_last() refuses it outside a drain) or the lookup does not
+accept it. Either way it is the firmware flushing the CAPTURE buffers it was just given for the old sequence.
+
+While the driver finishes the sequence change itself, take CAPTURE returns in a separate handler: a buffer the
+driver owns goes back to the client as an empty buffer (ERROR set, LAST cleared, the client requeues it), a buffer
+it no longer owns is ignored instead of failing the session, and either end-of-sequence flag (LAST or PSC_LAST)
+finishes the change in place (DRC_LAST | OUTPUT_PAUSE, then iris_vdec_drc_internal_resume()). A PSC_LAST that
+arrives after that, as an info packet or on a buffer, is ignored until the next OUTPUT STREAMON
+(drc_internal_done). The handler logs each such buffer (index, address, offset, size, flags) with dev_dbg.
+
+Built W=1 clean as a module on the #163 tree; checked on the phone in the next kernel with
+port/tools/video/seektest.py (H.264, HEVC, VP9).
+---
+ .../qcom/iris/iris_hfi_gen2_response.c        | 73 +++++++++++++++++--
+ .../media/platform/qcom/iris/iris_instance.h  |  3 +
+ drivers/media/platform/qcom/iris/iris_vb2.c   |  4 +-
+ drivers/media/platform/qcom/iris/iris_vdec.c  |  1 +
+ 4 files changed, 74 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+index 2fb05f9..727b8e4 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+@@ -219,8 +219,9 @@ static int iris_hfi_gen2_handle_session_info(struct iris_inst *inst,
+ 		break;
+ 	case HFI_INFO_HFI_FLAG_PSC_LAST:
+ 		info = "drc last flag";
+-		/* a late flag for a sequence change the client flushed away */
+-		if (inst->drc_internal && !(inst->sub_state & IRIS_INST_SUB_DRC))
++		/* a late flag for a sequence change finished in the driver or flushed away */
++		if ((inst->drc_internal || inst->drc_internal_done) &&
++		    !(inst->sub_state & IRIS_INST_SUB_DRC))
+ 			break;
+ 		ret = iris_inst_sub_state_change_drc_last(inst);
+ 		if (!ret && inst->drc_internal)
+@@ -351,6 +352,64 @@ static int iris_hfi_gen2_handle_input_buffer(struct iris_inst *inst,
+ 	return 0;
+ }
+ 
++/*
++ * CAPTURE buffers returned while the driver finishes an unchanged sequence
++ * change itself (drc_internal). After the IPSC the firmware flushes the
++ * CAPTURE buffers it was just given and flags the end of the old sequence
++ * (seen on SM8475: buffer 0, right after the IPSC, in the same batch). Give
++ * the buffers the driver owns back to the client as empty buffers without
++ * V4L2_BUF_FLAG_LAST, ignore returns of buffers it no longer owns instead of
++ * failing the session, and on the end-of-sequence flag resume both ports in
++ * place.
++ */
++static int iris_hfi_gen2_handle_output_buffer_drc_internal(struct iris_inst *inst,
++							   struct iris_hfi_buffer *hfi_buffer)
++{
++	u32 last = HFI_BUF_FW_FLAG_LAST | HFI_BUF_FW_FLAG_PSC_LAST;
++	struct v4l2_m2m_buffer *m2m_buffer, *n;
++	struct iris_buffer *buf, *found = NULL;
++	int ret;
++
++	dev_dbg(inst->core->dev,
++		"drc internal: capture idx %u addr %#llx off %u size %u flags %#x sub %#x\n",
++		hfi_buffer->index, hfi_buffer->base_address, hfi_buffer->data_offset,
++		hfi_buffer->data_size, hfi_buffer->flags, inst->sub_state);
++
++	v4l2_m2m_for_each_dst_buf_safe(inst->m2m_ctx, m2m_buffer, n) {
++		buf = to_iris_buffer(&m2m_buffer->vb);
++		if (buf->index == hfi_buffer->index &&
++		    buf->device_addr == hfi_buffer->base_address) {
++			found = buf;
++			break;
++		}
++	}
++
++	if (found && found->attr & BUF_ATTR_QUEUED) {
++		found->data_offset = hfi_buffer->data_offset;
++		found->data_size = hfi_buffer->data_size;
++		found->timestamp = hfi_buffer->timestamp;
++		found->attr &= ~BUF_ATTR_QUEUED;
++		found->attr |= BUF_ATTR_DEQUEUED;
++		found->flags = iris_hfi_gen2_get_driver_buffer_flags(inst, hfi_buffer->flags) &
++			       ~V4L2_BUF_FLAG_LAST;
++		if (!found->data_size)
++			found->flags |= V4L2_BUF_FLAG_ERROR;
++	}
++
++	/* not the end of the sequence, or a late flag after a flush */
++	if (!(hfi_buffer->flags & last) || !(inst->sub_state & IRIS_INST_SUB_DRC))
++		return 0;
++
++	if (!(inst->sub_state & IRIS_INST_SUB_DRC_LAST)) {
++		ret = iris_inst_change_sub_state(inst, 0, IRIS_INST_SUB_DRC_LAST |
++						 IRIS_INST_SUB_OUTPUT_PAUSE);
++		if (ret)
++			return ret;
++	}
++
++	return iris_vdec_drc_internal_resume(inst);
++}
++
+ static int iris_hfi_gen2_handle_output_buffer(struct iris_inst *inst,
+ 					      struct iris_hfi_buffer *hfi_buffer)
+ {
+@@ -360,6 +419,9 @@ static int iris_hfi_gen2_handle_output_buffer(struct iris_inst *inst,
+ 	bool found = false;
+ 	int ret;
+ 
++	if (inst->drc_internal)
++		return iris_hfi_gen2_handle_output_buffer_drc_internal(inst, hfi_buffer);
++
+ 	if (hfi_buffer->flags & HFI_BUF_FW_FLAG_LAST) {
+ 		ret = iris_inst_sub_state_change_drain_last(inst);
+ 		if (ret)
+@@ -367,7 +429,7 @@ static int iris_hfi_gen2_handle_output_buffer(struct iris_inst *inst,
+ 	}
+ 
+ 	if (hfi_buffer->flags & HFI_BUF_FW_FLAG_PSC_LAST &&
+-	    !(inst->drc_internal && !(inst->sub_state & IRIS_INST_SUB_DRC))) {
++	    !(inst->drc_internal_done && !(inst->sub_state & IRIS_INST_SUB_DRC))) {
+ 		ret = iris_inst_sub_state_change_drc_last(inst);
+ 		if (ret)
+ 			return ret;
+@@ -402,10 +464,9 @@ static int iris_hfi_gen2_handle_output_buffer(struct iris_inst *inst,
+ 		buf->flags |= V4L2_BUF_FLAG_ERROR;
+ 	}
+ 
+-	if (inst->drc_internal && hfi_buffer->flags & HFI_BUF_FW_FLAG_PSC_LAST) {
++	if (inst->drc_internal_done && hfi_buffer->flags & HFI_BUF_FW_FLAG_PSC_LAST &&
++	    !(inst->sub_state & IRIS_INST_SUB_DRC))
+ 		buf->flags &= ~V4L2_BUF_FLAG_LAST;
+-		return iris_vdec_drc_internal_resume(inst);
+-	}
+ 
+ 	return 0;
+ }
+diff --git a/drivers/media/platform/qcom/iris/iris_instance.h b/drivers/media/platform/qcom/iris/iris_instance.h
+index 3e36ed2..823b15e 100644
+--- a/drivers/media/platform/qcom/iris/iris_instance.h
++++ b/drivers/media/platform/qcom/iris/iris_instance.h
+@@ -69,6 +69,8 @@ enum iris_fmt_type_cap {
+  * @last_buffer_dequeued: a flag to indicate that last buffer is sent by driver
+  * @drc_internal: the firmware reported unchanged settings after a seek; the
+  *		  driver finishes that sequence change itself, without the client
++ * @drc_internal_done: such a change was finished in place since the last
++ *		       OUTPUT STREAMON; a late PSC_LAST for it is ignored
+  * @last_buf_ns: start time of received input buffer for current one second FPS window
+  * @frame_counter: input buffer counter for current one second FPS window
+  * @frame_rate: frame rate of current instance
+@@ -118,6 +120,7 @@ struct iris_inst {
+ 	u32				codec;
+ 	bool				last_buffer_dequeued;
+ 	bool				drc_internal;
++	bool				drc_internal_done;
+ 	u64				last_buf_ns;
+ 	u32				frame_counter;
+ 	u32				frame_rate;
+diff --git a/drivers/media/platform/qcom/iris/iris_vb2.c b/drivers/media/platform/qcom/iris/iris_vb2.c
+index 4d3838d..929007e 100644
+--- a/drivers/media/platform/qcom/iris/iris_vb2.c
++++ b/drivers/media/platform/qcom/iris/iris_vb2.c
+@@ -172,8 +172,10 @@ int iris_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
+ 
+ 	iris_scale_power(inst);
+ 
+-	if (V4L2_TYPE_IS_OUTPUT(q->type))
++	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
+ 		inst->drc_internal = false;
++		inst->drc_internal_done = false;
++	}
+ 
+ 	ret = iris_check_session_supported(inst);
+ 	if (ret)
+diff --git a/drivers/media/platform/qcom/iris/iris_vdec.c b/drivers/media/platform/qcom/iris/iris_vdec.c
+index 1b9dc90..def7c48 100644
+--- a/drivers/media/platform/qcom/iris/iris_vdec.c
++++ b/drivers/media/platform/qcom/iris/iris_vdec.c
+@@ -544,6 +544,7 @@ int iris_vdec_drc_internal_resume(struct iris_inst *inst)
+ 	int ret;
+ 
+ 	inst->drc_internal = false;
++	inst->drc_internal_done = true;
+ 	if (!iris_drc_pending(inst))
+ 		return 0;
+ 

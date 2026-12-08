@@ -1,0 +1,18 @@
+[Unit]
+StartLimitIntervalSec=0
+Description=Auto-rotate apps with the accelerometer (home screen stays portrait)
+PartOf=graphical-session.target
+
+[Service]
+# The rotate button (rotation locked) is a layer surface: GTK 4 needs the layer shell library loaded first
+Environment=LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so
+ExecStart=/usr/bin/python3 %h/phone/shell/rotate.py
+Restart=always
+RestartSec=10
+# Never give up after a crash loop (no start limit: the default 5 starts in 10 s would leave it dead until
+# reboot, #80), but back off to 30 s between tries while it keeps failing.
+RestartSteps=5
+RestartMaxDelaySec=30
+
+[Install]
+WantedBy=graphical-session.target

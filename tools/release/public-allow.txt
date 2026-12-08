@@ -1,0 +1,181 @@
+# public-allow.txt: what a public copy of the port may contain (board task #174). Default deny: a path that is not
+# listed here is not published. One path per line, relative to port/. A folder means everything under it, minus the
+# lines that start with "-" (rsync exclude patterns, applied everywhere).
+# Pruned for the first public push (board #92, 2026-12-07): no drafts, dev-only tools or internal notes.
+
+LICENSE
+NOTICE
+README.md
+SECURITY.md
+KNOWN-ISSUES.md
+ROADMAP.md
+CONTRIBUTING.md
+INSTALL-FOR-AGENTS.md
+CHANGELOG.md
+.github
+# STATUS.md and HARDWARE-GAPS.md are internal working notes (tracker numbers, agent lanes); KNOWN-ISSUES.md and
+# docs/HARDWARE.md are the public versions (#321).
+build.sh
+docs
+docker
+initramfs/init
+initramfs/overlay
+initramfs/src
+initramfs/splash
+initramfs/make-splash
+kernel/patches
+kernel/src
+kernel/dts
+kernel/dtbo
+kernel/cmdline
+kernel/layout
+kernel/ovaltine.config
+kernel/build-in-container.sh
+kernel/drafts/release
+# the fingerprint backend (owner 2026-11-27: published; our MIT code plus two trimmed Qualcomm BSD headers)
+fingerprint/fpjv-backend
+# the mobile call voice graph generator (owner 2026-11-27): our MIT code plus an ID table from the public AudioReach
+# headers. build-rootfs.sh installs it and phone-voice-image runs it on each phone against that phone's own ACDB.
+kernel/drafts/calls/gen_stage2b_image.py
+research/calls-acdb/parse_acdb.py
+research/calls-acdb/gen_voice_image.py
+research/calls-acdb/ids.json
+research/README.md
+# redistributable (linux-firmware, wireless-regdb) and port-built files referenced by tools/firmware/manifest.tsv
+initramfs/firmware/ath11k/WCN6855/hw2.0/amss.bin
+initramfs/firmware/ath11k/WCN6855/hw2.0/board-2.bin
+initramfs/firmware/ath11k/WCN6855/hw2.0/m3.bin
+initramfs/firmware/ath11k/WCN6855/hw2.0/regdb.bin
+initramfs/firmware/qcom/gmu_gen70000.bin
+initramfs/firmware/regulatory.db
+initramfs/firmware/regulatory.db.p7s
+rootfs/firmware/qcom/sm8450/SM8475-ovaltine-tplg.bin
+rootfs/qcom-share/sm8475/OnePlus/ovaltine/socinfo
+rootfs/build-rootfs.sh
+rootfs/release.sh
+rootfs/release-credentials.sh
+rootfs/manifest
+rootfs/overlay
+rootfs/pkgs-patches
+packages
+keyboard
+camera-pdaf/pdaf_phase.c
+camera-pdaf/README.md
+# the voice assistant's build (build-rootfs.sh bakes the wake word model and phone-voxd into the image, #347)
+assistant/build.sh
+assistant/pins.sha256
+assistant/helper
+assistant/ortinc
+assistant/tools/pocket-tokens.py
+assistant/README.md
+# the owner's camera packages in rootfs/pkgs (phone-hdrplus, phone-camera-zsl, phone-camera-cct): sources and recipes
+# only, scrubbed 2026-11-21; camera-hdrplus/build, tools and the bench trees stay out
+camera-hdrplus/Makefile
+camera-hdrplus/README.md
+camera-hdrplus/src
+camera-hdrplus/pkg
+camera-zsl/README.md
+camera-zsl/zslring.c
+camera-zsl/pkg
+camera-cct/PKGBUILD
+camera-cct/phone-cct.c
+phone-seed
+tools/README.md
+tools/flash-all
+tools/kernel-package
+tools/lib-phone-serial.sh
+tools/sync-slot-b.sh
+tools/rootfs-drift
+tools/sandbox/phone-gpu-preinit.c
+tools/mac-heavy
+tools/phone-ssh
+tools/phone-ser
+tools/firmware
+tools/release
+tools/gpl-source
+# The unit test runner and the suites it runs (CI, .github/workflows/ci.yml, board #3). One file per line: the
+# existence check takes no globs.
+tools/test-all.sh
+tools/test-ovaltine-rtc-offset.sh
+tools/test-ovaltine-wifi-reset.sh
+tools/test-phone-cellular-report.sh
+tools/test-phone-lowbatt.sh
+tools/test-phone-te-watch.sh
+tools/prepare-slots.sh
+tools/test-prepare-slots.sh
+# The install helpers from #7's friction list (board #44) and their suites.
+tools/wsl-attach
+tools/test-wsl-attach.sh
+tools/back-to-android
+tools/test-back-to-android.sh
+tools/test-flash-all.sh
+tools/test-release-check-modules.sh
+tools/test-firstboot-splash.sh
+tools/test-phone-setup-ssh.sh
+tools/test-gpu-check.sh
+
+# never, wherever they sit
+-.git/
+-node_modules/
+-__pycache__/
+-.venv/
+-.pytest_cache/
+-.ruff_cache/
+-.build/
+-.DS_Store
+-*.orig
+-*.img
+-*.log
+-kmsg*
+-dmesg*
+-*.dylib
+-*.so
+-*.dSYM/
+-keyboard/engine/fuzz
+-*.pkg.tar.*
+-packages/**/*.tar.gz
+-packages/**/*.tar.xz
+-packages/**/*.zip
+# the owner's own web apps (the release image drops the same five; Gmail ships since #355, 2026-11-25)
+-phone-seed/apps/instagram/
+-phone-seed/apps/x/
+-phone-seed/apps/youtube/
+-phone-seed/apps/yt-music/
+-phone-seed/apps/yt-music-2/
+# Google Voice and Paddle Duel: not preinstalled and not published (owner, 2026-11-25)
+-phone-seed/apps/voice/
+-phone-seed/apps/paddle-duel/
+# agent instructions (AGENTS.md, CLAUDE.md, GEMINI.md): published since 2026-11-27. Left out before, every release
+# phone's agent ran without them (no mod rules, no docs index; found on the owner's phone). The privacy scan covers them.
+# internal release notes with the owner's contact and tracker numbers (#321)
+-docs/RELEASE-CHECKLIST.md
+# Internal working notes (serial, LAN address, Mac paths, names); nothing published links to them (#3, #14).
+-docs/HANDOFF-8.1.md
+-docs/BRIEF-cellular.md
+-docs/PC-DEV.md
+-docs/pc-sync-exclude.txt
+# internal research notes (#333, #334)
+-docs/research/
+# internal launch kit: publish steps, release-notes draft, announcement drafts (#64, #12)
+-docs/launch/
+# the agents design notes: internal (board numbers, owner decisions); docs/AGENTS.md is the public guide (#92)
+-docs/AGENTS-DESIGN.md
+
+# reviewed & excluded (2026-11-21, owner: "whatever is needed, nothing personal"):
+# - rootfs/installers: antigravity-install.sh has no redistribution licence; build-rootfs.sh fetches the official
+#   linux_arm64 release manifest directly at build time instead.
+# - rootfs/pkgs: 56 MB of built binaries; PKGBUILDs and patches are published in packages/ and rootfs/pkgs-patches/.
+# - kernel/drafts (except release and calls/gen_stage2b_image.py above; iiomotion left out in #92, nothing builds it),
+#   kernel/patches-staged: unapplied drafts/logs.
+# - tools/deploy, tools/try-boot (#92): the developer's own flashing tools; a release
+#   flashes with tools/flash-all --release.
+# - assistant (except the build files above, #347), camera-isp, camera-pdaf (except pdaf_phase.c and the README above), camera-hdrplus/build and tools: dev/bench tools
+#   not used by the build. The three camera packages need nothing from camera-isp (checked 2026-11-21).
+# - research, rootfs-plan: internal research notes.
+# Included from the review block (apps/voice was here until 2026-11-25; now excluded above): keyboard (build-rootfs.sh),
+# camera-pdaf/pdaf_phase.c (build-rootfs.sh), packages (PKGBUILDs/patches).
+
+# never published (listed so nobody adds them by mistake): keys, private, backup, firmware, firmware-owner,
+# initramfs/firmware, rootfs/firmware, rootfs/firmware-modem, rootfs/phone-stock, rootfs/qcom-share,
+# rootfs/ArchLinuxARM-aarch64-latest.tar.gz, rootfs/out*, out*, logs, tmp, NIGHT-PLAN.md, tools/harness,
+# tools/push-batch-*, reference

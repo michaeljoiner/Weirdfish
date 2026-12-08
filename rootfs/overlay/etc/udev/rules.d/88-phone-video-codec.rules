@@ -1,0 +1,7 @@
+# Hardware video codec (iris, docs/VIDEO.md). Chromium (Arch Linux ARM builds it with
+# use_v4l2_codec=true) looks for its V4L2 decoder at /dev/video-dec<N> and its encoder at
+# /dev/video-enc<N>, the ChromeOS names, and its GPU sandbox opens only those. The node
+# numbers (/dev/videoN) change with probe order, so name them by the driver's device name.
+# GStreamer, FFmpeg and mpv find the codec by scanning /dev/video* and need nothing here.
+SUBSYSTEM=="video4linux", ATTR{name}=="qcom-iris-decoder", SYMLINK+="video-dec0"
+SUBSYSTEM=="video4linux", ATTR{name}=="qcom-iris-encoder", SYMLINK+="video-enc0"

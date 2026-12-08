@@ -1,0 +1,15 @@
+# System defaults for links that are not web pages (board #357, docs/BROWSER.md "Links to other apps").
+# ~/.config/mimeapps.list (the owner's choices, /api/defaults and /api/browser) comes first.
+[Default Applications]
+x-scheme-handler/intent=phone-open-scheme.desktop
+x-scheme-handler/geo=phone-open-scheme.desktop
+x-scheme-handler/maps=phone-open-scheme.desktop
+x-scheme-handler/comgooglemaps=phone-open-scheme.desktop
+x-scheme-handler/mailto=phone-open-scheme.desktop
+x-scheme-handler/tel=phone-open-scheme.desktop
+x-scheme-handler/sms=phone-open-scheme.desktop
+x-scheme-handler/smsto=phone-open-scheme.desktop
+x-scheme-handler/callto=phone-open-scheme.desktop
+x-scheme-handler/market=phone-open-scheme.desktop
+x-scheme-handler/itms-apps=phone-open-scheme.desktop
+x-scheme-handler/itms-appss=phone-open-scheme.desktop

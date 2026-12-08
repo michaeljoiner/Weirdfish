@@ -1,0 +1,470 @@
+/* Overlay surface: banners, notification center, control center.
+   Same rules as style.css: colors, fonts and radii from theme variables, sizes as
+   calc(Npx * var(--u)) and font sizes as calc(Npx * var(--t)). The page background
+   stays transparent, the layer-shell surface lets the apps show through. */
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+:root { --u: var(--ui-scale, 1); --t: var(--text-scale, 1); --ease: cubic-bezier(0.2, 0.8, 0.2, 1); }
+html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; color: var(--text);
+  font-family: var(--font); font-size: calc(15px * var(--t)); user-select: none; -webkit-user-select: none; overscroll-behavior: none; }
+button { font: inherit; color: inherit; border: 0; background: none; padding: 0; cursor: pointer; }
+svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+[hidden] { display: none !important; }
+input { font: inherit; color: inherit; }
+input::placeholder { color: var(--text-dim-3); }
+
+/* Scrim and trays. overlay.js animates both with a spring (transform and opacity only,
+   written inline once per frame), so there are no CSS transitions here. */
+#scrim { position: fixed; inset: 0; background: color-mix(in srgb, var(--bg) 97%, transparent); opacity: 0; pointer-events: none; touch-action: none; }
+#scrim.on { pointer-events: auto; }
+/* its own layer while a tray is live: an opacity change of a plain element repaints the whole screen each frame */
+#scrim.anim { will-change: opacity; }
+.tray { position: fixed; left: 0; right: 0; top: 0; background: color-mix(in srgb, var(--bg) 97%, transparent); color: var(--text);
+  transform: translateY(-101%); visibility: hidden; display: flex; flex-direction: column; contain: layout style; }
+.tray.live { visibility: visible; }
+/* background above the top edge, so pulling past fully open (rubber band) shows no gap */
+.tray::before { content: ""; position: absolute; left: 0; right: 0; bottom: 100%; height: 200px; background: inherit; }
+.tray.live > * { transform-origin: 50% 0; }
+/* will-change while the tray moves or is open (overlay.js toggles .anim; dropped once closed) */
+.tray.anim { will-change: transform; }
+.tray.anim > * { will-change: transform, opacity; }
+.grab { display: block; width: calc(40px * var(--u)); height: calc(4px * var(--u)); border-radius: calc(2px * var(--u)); background: var(--dot-off); margin: 0 auto; }
+footer { flex: none; display: flex; flex-direction: column; align-items: center; gap: calc(8px * var(--u)); padding: calc(12px * var(--u)) 0 calc(14px * var(--u)); touch-action: none; }
+
+/* Notification center */
+#nc { bottom: 0; }
+#nc-head { flex: none; display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: calc(10px * var(--u));
+  padding: calc(26px * var(--u)) calc(20px * var(--u)) calc(10px * var(--u)); touch-action: none; }
+.nc-title h1 { margin: 0; font-size: calc(28px * var(--t)); font-weight: 600; letter-spacing: -0.02em; }
+#nc-date { font-size: calc(13px * var(--t)); color: var(--text-dim); margin-bottom: calc(2px * var(--u)); }
+.nc-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; gap: calc(8px * var(--u)); padding-bottom: calc(4px * var(--u)); }
+.chip { height: calc(34px * var(--u)); padding: 0 calc(14px * var(--u)); border-radius: var(--radius-pill); background: var(--surface-2); font-size: calc(13px * var(--t)); font-weight: 500; white-space: nowrap; }
+.chip[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); }
+#nc-list { flex: 1; overflow-y: auto; overflow-x: hidden; padding: calc(6px * var(--u)) calc(12px * var(--u)) calc(16px * var(--u)); display: flex; flex-direction: column; gap: calc(10px * var(--u));
+  touch-action: pan-y; -webkit-overflow-scrolling: touch; }
+#nc-list.fits { touch-action: none; }   /* fits on screen: vertical drags close the shade */
+.empty { margin: auto; text-align: center; color: var(--text-dim-3); display: flex; flex-direction: column; align-items: center; gap: calc(10px * var(--u)); padding: calc(40px * var(--u)) 0; }
+.empty svg { width: calc(44px * var(--u)); height: calc(44px * var(--u)); stroke-width: 1.4; }
+
+/* Groups and cards */
+.grp { display: flex; flex-direction: column; gap: calc(6px * var(--u)); flex: none; }
+.g-head { display: flex; align-items: center; gap: calc(10px * var(--u)); padding: calc(4px * var(--u)) calc(8px * var(--u)); min-height: calc(40px * var(--u)); font-size: calc(14px * var(--t)); font-weight: 500; color: var(--text-dim-2); }
+.g-head .g-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.g-head .count { font-size: calc(12px * var(--t)); color: var(--text-dim); }
+.g-head button { width: calc(34px * var(--u)); height: calc(34px * var(--u)); border-radius: var(--radius-round); display: grid; place-items: center; background: var(--surface-2); color: var(--text-dim-2); }
+.g-head button svg { width: calc(16px * var(--u)); height: calc(16px * var(--u)); }
+.g-head .chev svg { transition: transform 200ms; }
+.grp.open .chev svg { transform: rotate(180deg); }
+.g-items { display: flex; flex-direction: column; gap: calc(6px * var(--u)); position: relative; }
+/* Stacks (#294, docs/NOTIFICATIONS.md). .stk: a collapsed stack (an app's .g-items or a conversation's .thr): its newest
+   card, two edges of the cards behind it and "+N". Open, the same box lists its cards. */
+.thr { display: flex; flex-direction: column; gap: calc(6px * var(--u)); position: relative; flex: none; }
+.stk { padding-bottom: calc(10px * var(--u)); }
+.stk::before, .stk::after { content: ""; position: absolute; left: calc(14px * var(--u)); right: calc(14px * var(--u)); bottom: calc(5px * var(--u)); height: calc(10px * var(--u));
+  background: var(--card); border: 1px solid var(--border); border-top: 0; border-radius: 0 0 var(--radius-md) var(--radius-md); z-index: 0; transition: opacity 120ms; }
+.stk::after { left: calc(26px * var(--u)); right: calc(26px * var(--u)); bottom: 0; opacity: 0.6; }
+.stack-more { position: absolute; right: calc(14px * var(--u)); bottom: calc(18px * var(--u)); z-index: 2; pointer-events: none; min-width: calc(30px * var(--u)); height: calc(22px * var(--u)); padding: 0 calc(8px * var(--u));
+  display: grid; place-items: center; border-radius: var(--radius-round); background: var(--surface-2); color: var(--text-dim-2); font-size: calc(12px * var(--t)); font-weight: 600; font-variant-numeric: tabular-nums; transition: opacity 120ms; }
+.stk.leaving::before, .stk.leaving::after, .stk.leaving > .stack-more { opacity: 0; }
+.thr-head { display: flex; align-items: center; gap: calc(8px * var(--u)); min-height: calc(44px * var(--u)); padding: 0 calc(12px * var(--u)); margin-bottom: calc(-4px * var(--u)); background: none; color: var(--text-dim-2); font-size: calc(13px * var(--t)); font-weight: 600; text-align: left; }
+.thr-head .thr-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thr-head .count { font-size: calc(12px * var(--t)); font-weight: 500; color: var(--text-dim); margin-right: auto; }
+.thr-head .thr-chev { display: grid; place-items: center; width: calc(24px * var(--u)); height: calc(24px * var(--u)); transform: rotate(180deg); }
+.thr-head .thr-chev svg { width: calc(16px * var(--u)); height: calc(16px * var(--u)); fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.thr-head:active { opacity: 0.7; }
+.g-head .chev[hidden] { display: none; }
+.card { position: relative; z-index: 1; background: var(--card); border: 1px solid var(--border-2); border-radius: var(--radius-card); padding: calc(14px * var(--u)) calc(16px * var(--u));
+  display: flex; flex-direction: column; gap: calc(4px * var(--u)); touch-action: pan-y; transition: transform 200ms var(--ease), opacity 200ms, max-height 200ms var(--ease), margin 200ms, padding 200ms; overflow: hidden; }
+.card.drag { transition: none; }
+.card.gone { opacity: 0; max-height: 0 !important; padding-top: 0; padding-bottom: 0; margin-top: calc(-3px * var(--u)); margin-bottom: calc(-3px * var(--u)); border-width: 0; }
+.card.crit { border-color: var(--danger); }
+.card.fresh { animation: pop 260ms var(--ease); }
+@keyframes pop { from { opacity: 0; transform: translateY(calc(-12px * var(--u))); } }
+.c-head { display: flex; align-items: center; gap: calc(8px * var(--u)); font-size: calc(12px * var(--t)); color: var(--text-dim); }
+.c-head .c-app { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.c-time { margin-left: auto; white-space: nowrap; }   /* #167: system face, tabular figures below (was mono) */
+.c-main { display: flex; gap: calc(12px * var(--u)); align-items: flex-start; }
+.c-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: calc(2px * var(--u)); }
+.c-title { font-weight: 600; font-size: calc(15px * var(--t)); overflow-wrap: anywhere; }
+.c-body { font-size: calc(14px * var(--t)); color: var(--text-dim-2); line-height: 1.4; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; white-space: pre-line; }
+.card.exp .c-body { -webkit-line-clamp: unset; }
+.c-body a { color: var(--accent); text-decoration: underline; }
+.c-img { width: calc(48px * var(--u)); height: calc(48px * var(--u)); border-radius: var(--radius-sm); object-fit: cover; flex: none; background: var(--surface-2); }
+.ic { width: calc(20px * var(--u)); height: calc(20px * var(--u)); border-radius: calc(6px * var(--u)); flex: none; display: grid; place-items: center; background: var(--surface-2); color: var(--text-dim-2); font-size: calc(11px * var(--t)); font-weight: 600; overflow: hidden; }
+.ic img { width: 100%; height: 100%; object-fit: contain; }
+.ic.mask { background: currentColor; -webkit-mask: var(--m) center / 70% no-repeat; mask: var(--m) center / 70% no-repeat; }
+.ic.none { display: none; }   /* no icon found: no letter, the row closes up (owner 2026-11-18) */
+.g-head .ic { width: calc(26px * var(--u)); height: calc(26px * var(--u)); border-radius: calc(8px * var(--u)); }
+.prog { height: calc(5px * var(--u)); border-radius: var(--radius-pill); background: var(--track); overflow: hidden; margin-top: calc(6px * var(--u)); }
+.prog i { display: block; height: 100%; background: var(--accent); border-radius: inherit; transition: width 200ms; }
+.c-acts { display: flex; flex-wrap: wrap; gap: calc(8px * var(--u)); margin-top: calc(8px * var(--u)); }
+.c-acts button { min-height: calc(36px * var(--u)); padding: 0 calc(16px * var(--u)); border-radius: var(--radius-pill); background: var(--surface-2); font-size: calc(13px * var(--t)); font-weight: 500; }
+.c-reply { display: flex; gap: calc(8px * var(--u)); margin-top: calc(8px * var(--u)); }
+.c-reply input { flex: 1; min-width: 0; height: calc(40px * var(--u)); border: 1px solid var(--border-2); border-radius: var(--radius-pill); background: var(--surface); padding: 0 calc(14px * var(--u)); font-size: calc(14px * var(--t)); user-select: text; -webkit-user-select: text; }
+.c-reply button { width: calc(40px * var(--u)); height: calc(40px * var(--u)); border-radius: var(--radius-round); background: var(--accent); color: var(--accent-text); display: grid; place-items: center; flex: none; }
+.c-reply button svg { width: calc(18px * var(--u)); height: calc(18px * var(--u)); }
+#nc-muted { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: calc(6px * var(--u)); padding: calc(6px * var(--u)) calc(8px * var(--u)); font-size: calc(12px * var(--t)); color: var(--text-dim); }
+#nc-muted .chip { height: calc(28px * var(--u)); font-size: calc(12px * var(--t)); }
+
+/* Quick settings at the top of the pull-down (Pixel's shade, 8f93510): clock and date, battery, settings; the first
+   four tiles of the control center layout as a 2x2 grid of large tiles (icon, name, state; tap toggles, long press
+   opens the Settings page; QS_N in overlay.js, the .tile.q.l block below). No slider here: brightness is in the
+   control center. A pull down on this block (or on the notifications header) brings the control center over the shade. */
+#qs { flex: none; display: flex; flex-direction: column; gap: calc(12px * var(--u)); padding: calc(16px * var(--u)) calc(16px * var(--u)) calc(4px * var(--u)); touch-action: none; }
+#qs-top { display: flex; align-items: center; gap: calc(8px * var(--u)); padding-left: calc(6px * var(--u)); }
+.qs-clock { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: calc(10px * var(--u)); row-gap: 0;
+  max-width: calc(50vw - 44px * var(--u)); overflow: hidden; }   /* left of the camera hole: 22 px of #qs and #qs-top padding, 22 px of hole;
+  at large text the date drops under the time instead of being cut off */
+#qs-time { font-size: calc(26px * var(--t)); font-weight: 600; letter-spacing: -0.02em; line-height: 1.1; font-variant-numeric: tabular-nums; }
+#nc-date { font-size: calc(13px * var(--t)); color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#qs-batt { font-variant-numeric: tabular-nums; display: inline-flex; align-items: center; gap: calc(4px * var(--u)); }
+#qs-row { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: calc(8px * var(--u)); }
+.tile.q { height: calc(52px * var(--u)); border-radius: calc(18px * var(--u)); display: grid; place-items: center; padding: 0; }
+.tile.q .t-ic { width: calc(22px * var(--u)); height: calc(22px * var(--u)); }
+#qs-sl .slider { height: calc(46px * var(--u)); border-radius: calc(23px * var(--u)); }
+#qs-sl .slider .sl-ic { left: calc(15px * var(--u)); width: calc(22px * var(--u)); height: calc(22px * var(--u)); margin-top: calc(-11px * var(--u)); }
+#qs-grab { margin-top: calc(2px * var(--u)); opacity: 0.8; }
+#nc-head { padding-top: calc(8px * var(--u)); flex-wrap: nowrap; align-items: center; }
+.nc-title { min-width: 0; }
+.nc-title h1 { font-size: calc(20px * var(--t)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#nc-head .nc-tools { flex: none; flex-wrap: nowrap; padding-bottom: 0; }
+#nc-head .chip { height: calc(32px * var(--u)); padding: 0 calc(12px * var(--u)); font-size: calc(12.5px * var(--t)); }
+/* #917 (overlay.js fitNcHead): the title is never cut; Do Not Disturb shrinks to its moon, then the buttons wrap */
+#nc-dnd { display: inline-flex; align-items: center; gap: calc(6px * var(--u)); }
+#nc-dnd svg { display: none; width: calc(17px * var(--u)); height: calc(17px * var(--u)); fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; }
+#nc-head.tight #nc-dnd svg { display: block; }
+#nc-head.tight #nc-dnd span { display: none; }
+#nc-head.tight #nc-dnd { width: calc(44px * var(--u)); padding: 0; justify-content: center; }
+#nc-head.tight #nc-dnd[aria-pressed="true"] svg { fill: currentColor; }
+#nc-head.wrap { flex-wrap: wrap; }
+#nc-head.wrap .nc-title { flex: 1 0 100%; }
+/* The expanded control center is the same shade grown: #cc has no panel of its own (the shade's background
+   is behind it). While it is out (.morph) its quick settings tiles, brightness and header morph from the
+   compact ones (overlay.js morph(): transforms and opacity only, so no CSS transitions on those), the compact
+   row is hidden, and #xscrim (inside #nc, invisible) takes taps on the faded notifications: a tap closes all. */
+#cc.tray, html[data-glass] #cc.tray { background: transparent; box-shadow: none; border: 0; border-radius: 0; }
+#cc.tray::before { display: none; }
+#cc.morph .tile { transition: background-color 180ms, color 180ms; }
+#cc.morph :is(.tile, .slider, #cc-head, #cc-media, #cc-foot), #cc.morph .tile.mp .t-ic, #nc.xlive #qs-top { will-change: transform, opacity; }
+/* The morphing tiles' labels fade in with the progress: on their own layers that is a compositor opacity, not a
+   repaint of six tiles in every frame of the second half of an expand (WebKit Timeline 2026-10-22: 4 to 11 paints
+   per frame; 12 to 16 ms frames there before, 8 to 9 after). */
+#cc.morph .tile.mp :is(.t-txt, .t-go) { will-change: opacity; }
+.tile.mp, .slider.mp, .tile.mp .t-ic { transform-origin: 0 0; }
+#cc.morph:not(.editing) #cc-body:not(.scrolls) { overflow: visible; }
+/* The compact row and its slider make way for the morphing tiles by opacity, on layers of their own that rest at 0.999
+   (overlay.js ID and op): hidden by visibility, they had the quick settings block painted again in the first frame of
+   every expand. The handle fades with the expand: its own layer, or it was painted again in every frame. */
+.tray.anim :is(#qs-row, #qs-sl) { will-change: opacity; opacity: 0.999; }
+.tray.anim #qs-grab { will-change: opacity; }
+/* ccmorph 2026-11-17: the compact tiles stay drawn while the control center is out and crossfade with their full
+   tiles along one path (overlay.js morph()); they only stop taking touches. Each tile, its icon and its text are
+   layers of their own while the shade is up, so the crossfade is compositor opacity and transform. The full
+   tiles that morph sit above the other tiles, which fade in around them. */
+#nc.xlive :is(#qs-row, #qs-sl) { pointer-events: none; }
+/* a compact tile the morph has not measured yet (the grid was rebuilt while the control center is out: edit mode, a
+   layout change) stays out of sight until it is */
+#nc.xlive #qs-row .tile:not(.mp) { opacity: 0; }
+.tray.anim #qs-row .tile.mp, .tray.anim #qs-row .tile.mp .t-ic { will-change: transform, opacity; }
+.tray.anim #qs-row .tile.mp .t-txt { will-change: transform, opacity; transform-origin: 0 0; }
+#cc-grid .tile.mp { z-index: 1; }
+/* warm (overlay.js xWarm): live under the open shade at progress 0, invisible (opacity 0.001 inline), takes no touches */
+#cc.warm { pointer-events: none; }
+#xscrim { position: absolute; inset: 0; visibility: hidden; touch-action: none; }
+#xscrim.on { visibility: visible; }
+
+/* Control center: header, media player, tile grid, sliders. Tiles are 76u tall: large ones span two
+   columns (icon chip, name, state, chevron to Settings), small ones one (icon, name up to two lines).
+   On = accent fill with accent text (every theme keeps that pair at 4.5:1, the From wallpaper theme
+   too); off = the plain surface with a hairline. */
+#cc { border-radius: 0 0 var(--radius-lg) var(--radius-lg); border-bottom: 1px solid var(--border-2); box-shadow: 0 calc(10px * var(--u)) calc(36px * var(--u)) rgba(0, 0, 0, 0.22); touch-action: none; max-height: 100%; }
+#cc-head { flex: none; display: flex; justify-content: space-between; align-items: center; gap: calc(10px * var(--u)); padding: calc(18px * var(--u)) calc(16px * var(--u)) calc(10px * var(--u)) calc(22px * var(--u)); touch-action: none; }
+.cc-clock { display: flex; flex-direction: column; min-width: 0; max-width: calc(50vw - 44px * var(--u)); }   /* clear of the camera hole */
+#cc-time { font-size: calc(30px * var(--t)); font-weight: 600; letter-spacing: -0.02em; line-height: 1.05; font-variant-numeric: tabular-nums; }
+#cc-date { font-size: calc(12.5px * var(--t)); color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cc-tools { display: flex; align-items: center; gap: calc(8px * var(--u)); flex: none; }
+#cc-batt { font-variant-numeric: tabular-nums; }   /* #167: system face (was mono) */
+#cc-batt { display: inline-flex; align-items: center; gap: calc(4px * var(--u)); }
+#cc-batt.chg::before, #qs-batt.chg::before { content: ""; width: calc(12px * var(--u)); height: calc(14px * var(--u)); background: var(--ok);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 14'%3E%3Cpath d='M7 0L1 8h4l-1 6 6-8H6z'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 14'%3E%3Cpath d='M7 0L1 8h4l-1 6 6-8H6z'/%3E%3C/svg%3E") center / contain no-repeat; }
+.chip.on { background: var(--accent); color: var(--accent-text); }
+.round { width: calc(40px * var(--u)); height: calc(40px * var(--u)); border-radius: var(--radius-round); background: var(--surface-2); color: var(--text-dim-2); display: grid; place-items: center; flex: none; }
+.round svg { width: calc(19px * var(--u)); height: calc(19px * var(--u)); }
+#cc-body { flex: 0 1 auto; min-height: 0; overflow: hidden; padding: calc(4px * var(--u)) calc(16px * var(--u)) 0; display: flex; flex-direction: column; gap: calc(10px * var(--u)); touch-action: none; }
+#cc-grid { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); grid-auto-flow: row dense; grid-auto-rows: calc(76px * var(--u)); gap: calc(10px * var(--u)); touch-action: none; }
+#cc-sliders { display: flex; flex-direction: column; gap: calc(10px * var(--u)); }
+
+.tile { position: relative; min-width: 0; background: var(--surface-2); color: var(--text); border-radius: calc(22px * var(--u)); text-align: left; overflow: hidden; touch-action: none;
+  box-shadow: inset 0 0 0 1px var(--border); transition: background-color 180ms, color 180ms, opacity 180ms, scale 220ms var(--ease); }
+/* the scale property, not transform: the control center's tiles keep an inline transform while it is live (overlay.js
+   morph and ID), which a transform here could not override */
+.tile:active { scale: 0.96; transition-duration: 90ms; }
+.tile.on { background: var(--accent); color: var(--accent-text); box-shadow: none; }
+.tile.busy { opacity: 0.6; }
+.tile svg { display: block; width: 100%; height: 100%; }
+.t-ic { width: calc(24px * var(--u)); height: calc(24px * var(--u)); flex: none; display: block; }
+.t-txt { display: flex; flex-direction: column; min-width: 0; }
+.t-l { font-weight: 600; line-height: 1.15; overflow: hidden; }
+.t-s { font-size: calc(11.5px * var(--t)); opacity: 0.72; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: calc(2px * var(--u)); font-variant-numeric: tabular-nums; }
+.tile.on .t-s { opacity: 0.8; }
+/* small: icon above a name of up to two lines, centred */
+.tile.s { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: calc(6px * var(--u)); padding: calc(8px * var(--u)) calc(5px * var(--u)); text-align: center; }
+/* Breaks only between words; a word wider than the tile (Flashlight in a mono theme) makes
+   overlay.js fitLabels() set .tight (one step smaller), and .tight2 lets it break as a last resort. */
+.tile.s .t-l { font-size: calc(11px * var(--t)); font-weight: 500; letter-spacing: -0.01em; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: normal; max-width: 100%; }
+.tile.s .t-l.tight { font-size: calc(9.5px * var(--t)); letter-spacing: -0.03em; }
+.tile.s .t-l.tight2 { overflow-wrap: anywhere; }
+.tile.s .t-s { display: none; }
+/* large: icon in a round chip, name and state, chevron (its Settings page) at the right */
+.tile.l { grid-column: span 2; display: flex; align-items: center; gap: calc(8px * var(--u)); padding: 0 calc(2px * var(--u)) 0 calc(10px * var(--u)); }
+.tile.l .t-ic { width: calc(36px * var(--u)); height: calc(36px * var(--u)); padding: calc(8px * var(--u)); border-radius: var(--radius-round); background: color-mix(in srgb, var(--text) 9%, transparent); }
+.tile.l.on .t-ic { background: color-mix(in srgb, var(--accent-text) 14%, transparent); }
+.tile.l .t-txt { flex: 1; }
+.tile.l .t-l { font-size: calc(13px * var(--t)); white-space: nowrap; text-overflow: ellipsis; letter-spacing: -0.01em; }
+.t-go { flex: none; width: calc(22px * var(--u)); height: calc(64px * var(--u)); display: grid; place-items: center; opacity: 0.55; }
+.t-go svg { width: calc(14px * var(--u)); height: calc(14px * var(--u)); }
+
+/* Edit mode (the pencil): tiles show a minus, the pool below a plus; sliders and the player step aside */
+#cc.editing #cc-media, #cc.editing #cc-sliders { display: none; }
+#cc.editing #cc-body, #cc-body.scrolls { overflow-y: auto; touch-action: pan-y; overscroll-behavior: contain; }
+#cc.editing #cc-body { padding-bottom: calc(6px * var(--u)); }
+#cc.editing .tile:active { scale: none; }
+/* a mod's tile (#279, shell/ui/mods.js slot control-center.tile): a stock tile; it isn't part of the layout being edited */
+#cc.editing .mod-tile { display: none; }
+.mod-tile .t-ic > * { display: block; width: 100%; height: 100%; object-fit: contain; }
+.mod-tile .mod-ic-t { display: grid; place-items: center; font-size: calc(18px * var(--t)); line-height: 1; }
+.mod-tile .t-ic:empty { display: none; }
+.t-x { position: absolute; top: calc(5px * var(--u)); right: calc(5px * var(--u)); width: calc(22px * var(--u)); height: calc(22px * var(--u)); border-radius: var(--radius-round);
+  background: var(--text); color: var(--bg); display: grid; place-items: center; }
+.t-x svg { width: calc(14px * var(--u)); height: calc(14px * var(--u)); stroke-width: 2.6; }
+.t-x.add { background: var(--accent); color: var(--accent-text); }
+/* #167: on a lit tile the light badge vanished into the tile (graphite: both near white); invert it there */
+.tile.on .t-x:not(.add) { background: var(--accent-text); color: var(--accent); }
+.tile.lift { z-index: 3; transition: none; box-shadow: 0 calc(10px * var(--u)) calc(26px * var(--u)) rgba(0, 0, 0, 0.35); will-change: transform; }
+.tile.snap { transition: none; }
+#cc-add { display: flex; flex-direction: column; gap: calc(8px * var(--u)); }
+.cc-hint { margin: 0; font-size: calc(12px * var(--t)); color: var(--text-dim); line-height: 1.35; }
+.cc-add-h { font-size: calc(13px * var(--t)); font-weight: 600; color: var(--text-dim-2); margin-top: calc(4px * var(--u)); }
+#cc-pool { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); grid-auto-rows: calc(76px * var(--u)); gap: calc(10px * var(--u)); }
+#cc-pool .tile { opacity: 0.85; }
+#cc-pool:empty::before { content: "Every tile is in use."; grid-column: span 4; font-size: calc(12px * var(--t)); color: var(--text-dim-3); }
+
+/* Brightness and volume: a thick rounded track, the fill grows from the left. The fill and the
+   accent-colored copy of the icon sit in one wrapper that moves with a transform, and the copy
+   moves back the other way, so the icon stays put and is readable on the filled and the empty
+   part. Only transforms change while dragging (no layout, no blend modes). */
+.slider { position: relative; height: calc(54px * var(--u)); border-radius: calc(27px * var(--u)); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); overflow: hidden; touch-action: none; contain: layout paint; }
+.slider .fill { position: absolute; inset: 0; background: var(--accent); overflow: hidden; transform: translate3d(-100%, 0, 0); will-change: transform; }
+.slider .cnt { position: absolute; inset: 0; transform: translate3d(100%, 0, 0); will-change: transform; }
+/* Own class: .ic is the notification app icon (solid tile background), which showed as a dark
+   square behind the slider icons. These are bare line icons in currentColor. */
+.slider .sl-ic { position: absolute; left: calc(18px * var(--u)); top: 50%; width: calc(24px * var(--u)); height: calc(24px * var(--u)); margin-top: calc(-12px * var(--u)); pointer-events: none; }
+.slider .sl-ic svg { display: block; width: 100%; height: 100%; }
+.slider .sl-ic.base { color: var(--text-dim-2); }
+.slider .cnt .sl-ic { color: var(--accent-text); }
+#cc-foot { padding-top: calc(12px * var(--u)); }
+
+/* Media cards (board #50): mediacard.css draws them; here only where they sit. The shade's compact row under the
+   notifications header, the control center's full card above the tiles. The output list (#191, outputs.js) opens
+   under the first full card. */
+#nc-media { margin: calc(2px * var(--u)) calc(12px * var(--u)) calc(8px * var(--u)); }
+#cc-media { margin-bottom: calc(4px * var(--u)); }
+.mc .md-outs { display: flex; flex-direction: column; margin-top: calc(4px * var(--u)); padding-top: calc(4px * var(--u)); border-top: 1px solid rgba(255,255,255,0.18); color: #fff; }
+
+/* Heads-up banner */
+/* The camera hole (top centre, inside the 54 px status bar): banners and the charging toast start below it, as
+   Android's heads-up cards do (sweep #129; the home bar keeps clear of it with --cut, style.css). */
+:root { --top-inset: calc(48px * var(--u)); }
+#banners { position: fixed; left: 0; right: 0; top: 0; padding: var(--top-inset) calc(10px * var(--u)) 0; pointer-events: none; }
+.banner { pointer-events: auto; background: color-mix(in srgb, var(--surface) 98%, transparent); border: 1px solid var(--border-2); border-radius: var(--radius-card); padding: calc(12px * var(--u)) calc(16px * var(--u));
+  display: flex; flex-direction: column; gap: calc(4px * var(--u)); touch-action: none; transform: translateY(-140%); opacity: 0;   /* overlay.js moves it with a spring */
+  box-shadow: 0 calc(8px * var(--u)) calc(28px * var(--u)) color-mix(in srgb, var(--bg-outer) 70%, transparent); }
+.banner.anim { will-change: transform, opacity; }
+.banner .c-body { -webkit-line-clamp: 2; }
+.banner.crit { border-color: var(--danger); }
+
+/* Per-app settings: swipe-reveal buttons, inline panel, switches */
+.sw { position: relative; z-index: 1; border-radius: var(--radius-card); overflow: hidden; flex: none; }
+.sw-bg { position: absolute; inset: 0; visibility: hidden; display: flex; align-items: center; }
+.sw.peek .sw-bg { visibility: visible; }
+.sw.l .sw-bg { justify-content: flex-start; }
+.sw.r .sw-bg { justify-content: flex-end; }
+.sw-acts { display: flex; gap: calc(8px * var(--u)); padding: 0 calc(10px * var(--u)); }
+.sw-acts button { width: calc(44px * var(--u)); height: calc(44px * var(--u)); border-radius: var(--radius-round); background: var(--surface-2); display: grid; place-items: center; color: var(--text-dim-2); }
+.sw-acts svg { width: calc(20px * var(--u)); height: calc(20px * var(--u)); }
+.sw .card { z-index: 1; }
+.sw.far .sw-acts { opacity: 0; transition: opacity 120ms; }      /* past the dismiss threshold */
+.g-head .gear svg { width: calc(16px * var(--u)); height: calc(16px * var(--u)); }
+.link { align-self: center; height: calc(34px * var(--u)); padding: 0 calc(16px * var(--u)); font-size: calc(13px * var(--t)); font-weight: 500; color: var(--text-dim-2); }
+.card.pan > :not(.c-panel) { display: none; }
+.c-panel { display: flex; flex-direction: column; gap: calc(4px * var(--u)); }
+.p-head { display: flex; align-items: center; gap: calc(10px * var(--u)); min-height: calc(40px * var(--u)); }
+.p-head .ic { width: calc(28px * var(--u)); height: calc(28px * var(--u)); border-radius: calc(8px * var(--u)); }
+.p-name { flex: 1; font-weight: 600; font-size: calc(16px * var(--t)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.p-x { width: calc(36px * var(--u)); height: calc(36px * var(--u)); border-radius: var(--radius-round); background: var(--surface-2); display: grid; place-items: center; flex: none; }
+.p-x svg { width: calc(16px * var(--u)); height: calc(16px * var(--u)); }
+.row { display: flex; align-items: center; gap: calc(12px * var(--u)); min-height: calc(48px * var(--u)); text-align: left; width: 100%; }
+.row:disabled { opacity: 0.4; }
+.row-t { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.row-l { font-size: calc(15px * var(--t)); }
+.row-h { font-size: calc(12px * var(--t)); color: var(--text-dim); }
+.tg { position: relative; width: calc(46px * var(--u)); height: calc(28px * var(--u)); border-radius: var(--radius-pill); background: var(--track); flex: none; transition: background 160ms; }
+.tg::after { content: ""; position: absolute; top: calc(3px * var(--u)); left: calc(3px * var(--u)); width: calc(22px * var(--u)); height: calc(22px * var(--u)); border-radius: 50%; background: var(--text-dim-2); transition: transform 160ms var(--ease), background 160ms; }
+.tg.on { background: var(--accent); }
+.tg.on::after { transform: translateX(calc(18px * var(--u))); background: var(--accent-text); }
+.seg { display: flex; gap: calc(4px * var(--u)); padding: calc(4px * var(--u)); border-radius: var(--radius-pill); background: var(--surface-2); margin-top: calc(6px * var(--u)); }
+.seg button { flex: 1; height: calc(38px * var(--u)); border-radius: var(--radius-pill); font-size: calc(14px * var(--t)); font-weight: 500; }
+.seg button.on { background: var(--accent); color: var(--accent-text); }
+.seg button:disabled { opacity: 0.4; }
+.p-more { align-self: flex-start; min-height: calc(44px * var(--u)); padding: 0 calc(4px * var(--u)); color: var(--accent); font-size: calc(14px * var(--t)); font-weight: 500; }
+.p-snooze { display: flex; gap: calc(8px * var(--u)); flex-wrap: wrap; padding: calc(4px * var(--u)) 0 calc(6px * var(--u)); }
+
+/* HUD pill: hudpill.js carries its own styles (it is shared with the lock page, sweep #129). */
+
+/* Charging toast: no input, slides down from the top */
+#toast { position: fixed; left: 0; right: 0; top: var(--top-inset); display: flex; justify-content: center; pointer-events: none; }
+#toast-pill { display: flex; align-items: center; gap: calc(10px * var(--u)); height: calc(44px * var(--u)); padding: 0 calc(18px * var(--u)); border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--surface) 98%, transparent); border: 1px solid var(--border-2); transform: translate3d(0, calc(-90px * var(--u)), 0); opacity: 0;
+  box-shadow: 0 calc(8px * var(--u)) calc(28px * var(--u)) color-mix(in srgb, var(--bg-outer) 70%, transparent); }
+#toast-pill.anim { will-change: transform, opacity; }
+#toast-ic svg { width: calc(18px * var(--u)); height: calc(18px * var(--u)); color: var(--accent); }
+#toast-bar { position: relative; width: calc(44px * var(--u)); height: calc(14px * var(--u)); border-radius: calc(5px * var(--u)); background: var(--track); overflow: hidden; }
+#toast-fill { position: absolute; inset: 0; background: var(--accent); transform-origin: 0 50%; transform: scaleX(0); transition: transform 700ms var(--ease); }
+#toast-pct { font-variant-numeric: tabular-nums; font-size: calc(14px * var(--t)); font-weight: 600; }
+
+/* ==========================================================================================
+   Polish layer (same scale and optional variables as style.css: --elev, --glow-on, --edge).
+   Transform and opacity only, 120 to 180 ms. */
+:root { --s1: calc(4px * var(--u)); --s2: calc(8px * var(--u)); --s3: calc(12px * var(--u)); --s4: calc(16px * var(--u)); --s5: calc(20px * var(--u)); --s6: calc(28px * var(--u));
+  --edge: inset 0 1px 0 color-mix(in srgb, var(--text) 7%, transparent); --press: 140ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.c-time, .count, #cc-batt, #nc-date { font-variant-numeric: tabular-nums; }
+
+/* Tray edge: one hairline plus the theme's elevation */
+#cc { border-bottom-color: var(--border-2); box-shadow: var(--elev, none); }
+#nc { box-shadow: var(--elev, none); }
+.grab { background: var(--dot-off); opacity: 0.9; }
+
+/* Cards and banners: same surface language as the Settings cards */
+.card { box-shadow: var(--elev, none); }
+.banner { box-shadow: var(--edge), 0 calc(8px * var(--u)) calc(28px * var(--u)) color-mix(in srgb, var(--bg-outer) 70%, transparent), var(--elev, 0 0 0 0 transparent); }
+.card.crit, .banner.crit { box-shadow: 0 0 0 1px color-mix(in srgb, var(--danger) 50%, transparent); }
+.g-head { font-size: calc(13px * var(--t)); font-weight: 600; letter-spacing: 0.01em; }
+.c-head { font-size: calc(12px * var(--t)); font-weight: 500; }
+.c-title { letter-spacing: -0.005em; }
+
+/* Control center tiles: recessed when off, filled (and glowing in Tron) when on */
+.tile.on, .chip[aria-pressed="true"] { box-shadow: var(--glow-on, none); }
+.slider .fill { box-shadow: var(--glow-on, none); }
+
+/* Press feedback */
+.chip, .round, .c-acts button, .g-head button, .p-x, .sw-acts button, .md-btns button, .md-route, .c-reply button, .seg button, .link {
+  transition: transform var(--press), opacity var(--press), background-color var(--press), color var(--press); }
+.chip:active, .round:active, .c-acts button:active, .g-head button:active, .p-x:active, .sw-acts button:active, .md-btns button:active, .md-route:active,
+.c-reply button:active, .seg button:active { transform: scale(0.95); }
+.link:active { opacity: 0.55; }
+.row:active { opacity: 0.7; }
+.card:not(.drag):active { opacity: 0.94; }
+
+/* Segmented control and switches inside the per-app panel */
+.seg { border: 1px solid var(--border); }
+.seg button.on { box-shadow: var(--glow-on, none); }
+.tg { background: var(--track); box-shadow: inset 0 0 0 1px var(--border); }
+.tg.on { box-shadow: var(--glow-on, none); }
+.c-reply input:focus { outline: 0; border-color: var(--accent); box-shadow: var(--glow-on, 0 0 0 calc(3px * var(--u)) color-mix(in srgb, var(--accent) 24%, transparent)); }
+/* No scroll bars on the touch overlay (notification list, control center edit) (agents2 lane, 2026-10-17). */
+* { scrollbar-width: none; }
+::-webkit-scrollbar { display: none; width: 0; height: 0; }
+
+/* 44 px touch targets (issue #523): controls drawn smaller than 44 x 44 CSS px keep their look and get an invisible
+   hit box around them, centred and never smaller than the control (tools/harness counts a hit box like this one). :where
+   keeps the specificity at zero, so a control's own position rule still wins. ::after here: the battery chips draw their
+   charging bolt with ::before. */
+:where(.chip, .round, .link) { position: relative; }
+:where(.chip, .round, .link)::after { content: ""; position: absolute;
+  top: min(0px, calc(50% - 22px)); bottom: min(0px, calc(50% - 22px)); left: min(0px, calc(50% - 22px)); right: min(0px, calc(50% - 22px)); }
+
+/* Bold text (Settings > Appearance > Text and display size, board #55): every glyph drawn heavier, about one weight
+   step, as iOS's Bold Text. A stroke in the text's own colour, because the shell's weights are set per element and CSS
+   cannot add to an inherited weight; the variable fonts stay as they are. */
+html[data-bold="1"] body { -webkit-text-stroke: 0.035em currentColor; }
+
+/* Notification history (board #72): History next to Manage; day headers; cards as in the shade */
+.nc-links { display: flex; gap: calc(4px * var(--u)); }
+.h-day { flex: none; margin: calc(6px * var(--u)) calc(6px * var(--u)) calc(-2px * var(--u)); font-size: calc(13px * var(--t)); font-weight: 600; color: var(--text-dim); }
+.card.hist { flex: none; cursor: default; }      /* the list is a flex column: cards keep their height and the list scrolls */
+.empty .h-note { max-width: calc(260px * var(--u)); font-size: calc(13px * var(--t)); line-height: 1.4; }
+
+/* raster glyphs in tiles (airplane mode, board #73): the icon colour through a mask */
+.t-ic .rgl { display: block; width: 100%; height: 100%; background: currentColor; -webkit-mask: var(--m) center / contain no-repeat; mask: var(--m) center / contain no-repeat; }
+
+/* ===== Pixel's shade (owner 2026-11-08, from his Pixel's photos; ui lane) =====
+   First stage: a 2x2 of big tiles (icon in a rounded square, name and state), no slider; the notification cards with
+   a round app icon on the left, "App · time" over a bold title and the body; no "Notifications" heading; the list ends
+   on a "Clear all" pill with History and Manage as round icons beside it. */
+#qs-row { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(8px * var(--u)); }
+#qs-sl:empty { display: none; }
+.tile.q.l { height: calc(64px * var(--u)); border-radius: var(--radius-pill); display: flex; place-items: initial; align-items: center;
+  gap: calc(10px * var(--u)); padding: 0 calc(14px * var(--u)) 0 calc(8px * var(--u)); grid-column: auto; text-align: left; }
+.tile.q.l .t-ic { width: calc(48px * var(--u)); height: calc(48px * var(--u)); padding: calc(13px * var(--u)); border-radius: calc(16px * var(--u)); flex: none;
+  background: color-mix(in srgb, var(--text) 10%, transparent); }
+.tile.q.l.on .t-ic { background: color-mix(in srgb, var(--accent-text) 16%, transparent); }
+.tile.q.l .t-l { font-size: calc(15px * var(--t)); white-space: nowrap; text-overflow: ellipsis; }
+.tile.q.l .t-s { display: block; font-size: calc(12.5px * var(--t)); }
+/* Largest display (320 px) at large text (scale2 2026-11-18, issue #1505: "Blueto...", "Flashl..."): a large tile's
+   name fits its tile. Large tiles are inline-size containers; the name stops at 13% of the tile's content width (15.3 px
+   in a 140 px shade tile: "Bluetooth" and "Flashlight" are 4.7 em), the shade's icon chip at 30%, a long name takes two lines, and a control center tile under 150 px
+   drops its chevron (a long press still opens the Settings page). Wider tiles (450 px screens and up) are unchanged. */
+.tile.l { container-type: inline-size; }
+.tile.s { container-type: inline-size; }
+.tile.s .t-l { font-size: min(calc(11px * var(--t)), 16cqi); }
+.tile.q.l .t-ic { width: min(calc(48px * var(--u)), 30cqi); height: min(calc(48px * var(--u)), 30cqi); padding: min(calc(13px * var(--u)), 8cqi); }
+.tile.q.l .t-l { font-size: min(calc(15px * var(--t)), 13cqi); white-space: normal; overflow-wrap: break-word; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.tile.l:not(.q) .t-l { font-size: min(calc(13px * var(--t)), 12cqi); }
+@container (max-width: 150px) { .tile.l:not(.q) .t-go { display: none; } .tile.l:not(.q) .t-txt { margin-right: calc(8px * var(--u)); } }
+#nc:not(.hist) #nc-head .nc-title, #nc:not(.hist) #nc-dnd { display: none; }
+#nc-head:has(.nc-tools > :not([hidden]):not(#nc-dnd)) { min-height: 0; }
+/* cards: the app icon round and big on the left, the rest beside it */
+#nc-list .card { border-radius: calc(26px * var(--u)); padding: calc(14px * var(--u)) calc(16px * var(--u)) calc(14px * var(--u)) calc(64px * var(--u)); }
+#nc-list .card .c-head .ic { position: absolute; left: calc(14px * var(--u)); top: calc(14px * var(--u)); width: calc(38px * var(--u)); height: calc(38px * var(--u));
+  border-radius: 50%; font-size: calc(15px * var(--t)); }
+#nc-list .card .c-head { font-size: calc(13px * var(--t)); }
+#nc-list .card .c-time { margin-left: 0; font-family: inherit; }
+#nc-list .card .c-time::before { content: "· "; }
+#nc-list .card .c-title { font-size: calc(16px * var(--t)); }
+#nc-list .card .c-body { font-size: calc(15px * var(--t)); -webkit-line-clamp: 2; }      /* two lines, then Show more (#294) */
+#nc-list .stk .card .c-body { padding-right: calc(40px * var(--u)); }          /* room for the stack's +N */
+#nc-list .card.hist .c-body { -webkit-line-clamp: 4; }       /* History is for reading: four lines, as before */
+#nc-list .card.exp .c-body { -webkit-line-clamp: unset; }      /* a tapped card shows all of its text, as before */
+/* the end of the list */
+#nc-foot .nc-links { align-items: center; justify-content: center; gap: calc(14px * var(--u)); width: 100%; }
+#nc-foot .nc-ib { width: calc(44px * var(--u)); height: calc(44px * var(--u)); padding: 0; display: grid; place-items: center; border-radius: 50%; color: var(--text-dim-2); }
+#nc-foot .nc-ib svg { width: calc(20px * var(--u)); height: calc(20px * var(--u)); }
+#nc-foot .nc-ib[hidden] { display: none; }
+#nc-foot .nc-clearall { height: calc(40px * var(--u)); padding: 0 calc(22px * var(--u)); font-size: calc(14px * var(--t)); font-weight: 600; }
+/* sweep #128: a card inside an app's group sits under the group's icon and name, so it needs no room for one */
+#nc-list .card.noicon { padding-left: calc(16px * var(--u)); }
+/* no app icon found (iconEl adds .ic.none, owner 2026-11-18): the text takes the icon's room, as the row comment says (#232) */
+#nc-list .card:has(.c-head > .ic.none) { padding-left: calc(16px * var(--u)); }
+#nc-list .card.noicon .c-time::before { content: none; }
+/* #167: in a group the card has no app line, so the time sits at the right of the title as on iOS, not on a row of its own */
+#nc-list .card.noicon .c-head { position: absolute; top: calc(15px * var(--u)); right: calc(16px * var(--u)); }
+#nc-list .card.noicon .c-title, #nc-list .card.noicon .c-text > :first-child { padding-right: calc(52px * var(--u)); }
+/* a picture (a recording's thumbnail) starts under that time, not under it at the top right (lockpolish 2026-11-17: "3h" sat on the thumbnail) */
+#nc-list .card.noicon .c-img { margin-top: calc(22px * var(--u) * min(var(--text-scale, 1), 1.3)); }
+/* inline reply: dims while it sends; a failed send keeps the text and says so under the field */
+.c-reply { flex-wrap: wrap; }
+.c-reply.sending input, .c-reply.sending button { opacity: 0.55; }
+.c-reply-err { display: none; flex-basis: 100%; font-size: calc(13px * var(--t)); color: var(--danger, #ff6961); padding-left: calc(14px * var(--u)); }
+.c-reply.err .c-reply-err { display: block; }
+.c-reply.err input { border-color: var(--danger, #ff6961); }
+/* group head buttons: a 44 px touch target with the same 34 px disc drawn inside it (content-box background) */
+.g-head { gap: calc(4px * var(--u)); }
+.g-head .g-name { margin-left: calc(6px * var(--u)); }
+.g-head button { width: calc(44px * var(--u)); height: calc(44px * var(--u)); background: none; position: relative; isolation: isolate; }
+.g-head button::before { content: ""; position: absolute; inset: calc(5px * var(--u)); border-radius: 50%; background: var(--surface-2); z-index: -1; }
+.c-reply input { height: calc(44px * var(--u)); }
+.c-reply button { width: calc(44px * var(--u)); height: calc(44px * var(--u)); }
+
+/* Text size up to 200% (#185): the shade's header and control tiles grow to 115% at most, as iOS's control centre
+   keeps its tiles; notification cards and the history take the full size. */
+.tile, #qs-time, #qs-batt, #nc-date, #cc-time, #cc-date, #cc-batt, .md-title, .md-sub, .nc-title h1 { --t: min(var(--text-scale, 1), 1.15); }

@@ -1,0 +1,49 @@
+/* name: Catppuccin Latte, mode: light, accent: #1A59D5 */
+:root {
+  --bg: #EFF1F5;
+  --bg-outer: #E3E5E9;
+  --surface: #FAFBFC;
+  --surface-2: #DEE0E4;
+  --surface-3: #FAFBFC;
+  --card: #FAFBFC;
+  --border: #C8C9CD;
+  --border-2: #B4B6B9;
+  --track: #D2D4D8;
+  --dot-off: #BFC1C4;
+  --text: #41445A;
+  --text-dim: #5E606B;
+  --text-dim-2: #5E6170;
+  --text-dim-3: #5E6069;
+  --text-dim-4: #5E6069;
+  --text-dim-5: #5F606A;
+  --text-label: #5B5E71;
+  /* accent darkened 2026-11-04 (issue #798/#800): as text on --bg and the cards it read 3.7 to 4.3:1; now 4.6:1 */
+  --accent: #1A59D5;
+  --accent-text: #FFFFFF;
+  --danger: #C10E34;
+  --ok: #2D701E;
+  --tile-from: #FAFBFC;
+  --tile-to: #DEE0E4;
+  --tile-border: rgba(0, 0, 0, 0.08);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 1px 2px rgba(40, 32, 20, 0.08), 0 12px 32px rgba(40, 32, 20, 0.14);
+  --shadow-card: 0 1px 2px rgba(40, 32, 20, 0.08), 0 8px 24px rgba(40, 32, 20, 0.12);
+  --scrim: rgba(30, 24, 14, 0.35);
+  --wallpaper: radial-gradient(120% 55% at 50% 110%, #B0C7F5 0%, transparent 60%), linear-gradient(var(--bg), var(--bg));
+  --elev: 0 1px 2px rgba(40, 32, 20, 0.06);
+  --seg-track: var(--surface-2);
+  --seg-thumb: var(--surface);
+}

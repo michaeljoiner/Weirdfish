@@ -1,0 +1,4 @@
+#!/bin/sh
+# #158: netconsole binds to the Wi-Fi device and the Mac's MAC address; set it again when the link comes back up.
+[ "$2" = up ] && [ "$1" = wlp1s0 ] && [ -e /etc/ovaltine/netconsole.conf ] && systemctl --no-block restart phone-netconsole.service
+exit 0

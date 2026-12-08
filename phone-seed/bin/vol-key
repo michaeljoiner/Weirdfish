@@ -1,0 +1,57 @@
+#!/bin/sh
+# Volume keys (bound in hypr/hyprland.lua): vol-key up | vol-key down.
+# Power + volume up is the screenshot chord, as on iOS; power + volume down works too (Android).
+# Either key may come first. Neither half fires when the chord is taken: no volume change, no HUD
+# pill, no lock.
+#   power first:  bin/power-key wrote phone-power-ts; this key sees it (under 0.7 s) and shoots.
+#   volume first: this key writes phone-volkey-ts and changes the volume at once (#145: it waited 0.18 s
+#                 first, so every press lagged); the level from before goes in phone-vol-undo, and a power
+#                 press within 0.7 s takes the screenshot (bin/power-key) and puts that level back.
+#   held keys:    repeats (another press of this key under 0.25 s ago) change the volume at once, and
+#                 for 2 s after a screenshot the volume keys do nothing (a held chord).
+run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+dir=${1:-up}
+case "$dir" in up|down) ;; *) echo "usage: vol-key up|down" >&2; exit 2 ;; esac
+ms() { echo $(( ($(date +%s%N) - $(cat "$1" 2>/dev/null || echo 0)) / 1000000 )); }
+shot_age=$(( $(date +%s) - $(cat "$run/phone-screenshot-ts" 2>/dev/null || echo 0) ))
+[ "$shot_age" -lt 2 ] && exit 0
+last=$(ms "$run/phone-volkey-ts")
+# Both volume keys held 3 s turns the screen reader on or off (#200, TalkBack's shortcut). A first press of one key
+# under 0.4 s after the other starts a hold (the first key's step is put back); while either key keeps repeating (gaps
+# under 0.7 s, the repeat delay included) the volume stays put, and at 3 s the switch flips and the hold ends.
+other=down; [ "$dir" = down ] && other=up
+own=$(ms "$run/phone-volkey-$dir-ts")
+date +%s%N > "$run/phone-volkey-$dir-ts"
+if [ "$own" -ge 700 ] && [ "$(ms "$run/phone-volkey-$other-ts")" -lt 400 ]; then
+  date +%s%N > "$run/phone-volboth-ts"
+  lvl=$(awk '{print $3}' "$run/phone-vol-undo" 2>/dev/null)
+  [ -n "$lvl" ] && wpctl set-volume @DEFAULT_AUDIO_SINK@ "$lvl" 2>/dev/null
+  date +%s%N > "$run/phone-volkey-ts"
+  exit 0
+fi
+if [ -f "$run/phone-volboth-ts" ]; then
+  if [ "$last" -lt 700 ]; then
+    date +%s%N > "$run/phone-volkey-ts"
+    if [ "$(ms "$run/phone-volboth-ts")" -ge 3000 ]; then
+      echo 4000000000000000000 > "$run/phone-volboth-ts"    # done: the rest of this hold does nothing
+      ptok=@$run/phone-api-header; [ -r "${ptok#@}" ] || ptok="X-Phone-Token:"
+      api=${PHONE_API:-http://127.0.0.1:7777}
+      if curl -H "$ptok" -s -m 1 "$api/api/appearance" | grep -q '"screenReader":true'; then sr=false; else sr=true; fi
+      [ "$sr" = false ] && curl -H "$ptok" -s -m 1 -X POST -H 'Content-Type: application/json' -d '{"text":"Screen reader off"}' "$api/api/a11y/say" >/dev/null 2>&1
+      curl -H "$ptok" -s -m 1 -X POST -H 'Content-Type: application/json' -d '{"pattern":"success"}' "$api/api/haptic" >/dev/null 2>&1
+      curl -H "$ptok" -s -m 2 -X POST -H 'Content-Type: application/json' -d "{\"screenReader\":$sr}" "$api/api/appearance" >/dev/null 2>&1
+    fi
+    exit 0
+  fi
+  rm -f "$run/phone-volboth-ts"
+fi
+# Keep this order: the volume stamp is written before the power check (bin/power-key's chord detection relies on it,
+# Agent 30's #143, ~/phone 4f70559)
+date +%s%N > "$run/phone-volkey-ts"
+if [ "$(ms "$run/phone-power-ts")" -lt 700 ]; then
+  exec "$HOME/phone/bin/screenshot"
+fi
+if [ "$last" -ge 250 ]; then        # a first press, not a repeat: keep the level a power press would restore
+  printf '%s %s\n' "$(date +%s%N)" "$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null)" > "$run/phone-vol-undo"
+fi
+exec "$HOME/phone/bin/vol" "$dir"

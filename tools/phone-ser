@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Run a command on the 10T's initramfs over the USB ACM serial console.
+
+    phone-ser [--port /dev/cu.usbmodemXXXX] [--timeout 20] 'dmesg | tail'
+    phone-ser --find            # print the serial port, exit 1 if none
+
+Every call also touches /tmp/alive, which keeps the initramfs dead-man
+switch from rebooting the phone. Standard library only.
+"""
+import argparse
+import glob
+import os
+import select
+import sys
+import termios
+import time
+import uuid
+
+
+def find_port():
+    ports = sorted(glob.glob("/dev/cu.usbmodem*"))
+    return ports[0] if ports else None
+
+
+def open_port(path):
+    fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    attrs = termios.tcgetattr(fd)
+    attrs[0] = 0                                   # iflag: raw
+    attrs[1] = 0                                   # oflag: raw
+    attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+    attrs[3] = 0                                   # lflag: no echo, no canon
+    attrs[4] = attrs[5] = termios.B115200
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    termios.tcflush(fd, termios.TCIOFLUSH)
+    return fd
+
+
+def read_until(fd, marker, timeout):
+    buf = b""
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if r:
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            buf += chunk
+            if marker in buf:
+                return buf, True
+    return buf, False
+
+
+def run(port, cmd, timeout):
+    fd = open_port(port)
+    try:
+        tag = uuid.uuid4().hex[:8]
+        start, done = f"__S{tag}__", f"__E{tag}__"
+        # Split markers: the tty echoes the typed line, and the echo must
+        # not contain the markers themselves.
+        line = (f"touch /tmp/alive; printf '%s%s\\n' __S {start[3:]}; "
+                f"( {cmd} ) 2>&1; printf '%s%s %s\\n' __E {done[3:]} $?\n")
+        os.write(fd, line.encode())
+        buf, ok = read_until(fd, done.encode(), timeout)
+        text = buf.decode(errors="replace")
+        # Output sits between the start marker line and the end marker.
+        if start in text:
+            text = text.split(start, 1)[1].lstrip("\r\n")
+        rc = None
+        if done in text:
+            text, tail = text.split(done, 1)
+            try:
+                rc = int(tail.split()[0])
+            except (IndexError, ValueError):
+                rc = None
+        sys.stdout.write(text.replace("\r\n", "\n"))
+        if not ok:
+            sys.stderr.write(f"phone-ser: timed out after {timeout}s\n")
+            return 124
+        return rc if rc is not None else 0
+    finally:
+        # Drop anything unsent: a tty close otherwise waits for it to drain.
+        termios.tcflush(fd, termios.TCIOFLUSH)
+        os.close(fd)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port")
+    ap.add_argument("--timeout", type=float, default=20)
+    ap.add_argument("--find", action="store_true")
+    ap.add_argument("cmd", nargs="?")
+    a = ap.parse_args()
+    port = a.port or find_port()
+    if a.find:
+        if port:
+            print(port)
+            return 0
+        return 1
+    if not port:
+        sys.stderr.write("phone-ser: no /dev/cu.usbmodem* port\n")
+        return 2
+    if not a.cmd:
+        ap.error("command required")
+    return run(port, a.cmd, a.timeout)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

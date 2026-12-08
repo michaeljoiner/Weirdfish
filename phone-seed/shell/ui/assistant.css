@@ -1,0 +1,113 @@
+/* Voice assistant overlay (assistant.js). Transform and opacity only; the edge moves only while the overlay is up. --lvl (0 to 1) is the microphone level while listening. */
+#asst { position: fixed; inset: 0; z-index: 50; pointer-events: none; opacity: 0; transition: opacity 220ms var(--ease, ease); --lvl: 0; }
+#asst.on { opacity: 1; pointer-events: auto; }
+#asst::before { content: ""; position: absolute; inset: 0; background: linear-gradient(to top, color-mix(in srgb, var(--bg-outer, #000) 72%, transparent), transparent 55%); }
+
+/* The edge: one calm colour (owner, 2026-11-17: no rainbow or neon, "really professional kinda like claude computer use
+   or codex computer use"; issue #1423), the theme's accent calmed as in the phone-use overlay (agentd.py palette()):
+   assistant.js calm() sets --asst-c and paints it once into a canvas as a thin line with a soft glow along the panel's
+   real outline (shell/ui/panel.json, #212), half of each stroke in the corner the glass hides. Until then (or with no
+   canvas) a rounded frame of --asst-c stands in (masks as before). It replaced a blue/violet/magenta plasma whose turned
+   twin flowed over it.
+   Motion: only opacity on one still layer, painted once (no filters, no large moving layers: issue #552).
+   States: listening breathes with --lvl (the microphone), thinking holds a little brighter, speaking pulses gently. */
+#asst { --asst-c: #d9a58c; }
+.asst-edge { position: absolute; inset: 0; padding: calc(4px * var(--u, 1)); border-radius: calc(58px * var(--u, 1) / 1.2);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude;
+  background: var(--asst-c); }
+.asst-edge.e2 { display: none; }
+.asst-edge.soft { padding: calc(14px * var(--u, 1)); opacity: calc(0.12 + var(--lvl) * 0.4); transition: opacity 120ms linear; }
+#asst.shaped .asst-edge { padding: 0; border-radius: 0; -webkit-mask: var(--asst-mask) 0 0 / 100% 100% no-repeat; mask: var(--asst-mask) 0 0 / 100% 100% no-repeat; }
+#asst.shaped .asst-edge.soft { -webkit-mask: var(--asst-mask-soft) 0 0 / 100% 100% no-repeat; mask: var(--asst-mask-soft) 0 0 / 100% 100% no-repeat; }
+#asst.painted .asst-edge { background: none; -webkit-mask: none; mask: none; }
+#asst.painted .asst-edge.soft { display: none; }
+#asst.painted .asst-edge.base { opacity: calc(0.55 + var(--lvl) * 0.45); transition: opacity 120ms linear; }
+#asst.on.painted[data-state="speaking"] .asst-edge.base { animation: asst-pulse-b 2.8s ease-in-out infinite; }
+#asst.on.painted[data-state="thinking"] .asst-edge.base { opacity: 0.8; }
+@keyframes asst-pulse-b { 0%, 100% { opacity: 0.6; } 50% { opacity: 0.9; } }
+.asst-edge > canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+#asst.on[data-state="speaking"] .asst-edge.soft { animation: asst-pulse 2.8s ease-in-out infinite; }
+#asst.on[data-state="thinking"] .asst-edge.soft { opacity: 0.4; }
+@keyframes asst-pulse { 0%, 100% { opacity: 0.25; } 50% { opacity: 0.5; } }
+#asst[data-state="working"] .asst-status { color: var(--text, #fff); }
+
+/* The finish (#88): Done puts a check before the status and stills the edge (the working glow stops at once); Stopped
+   shows the reason after a stop square in the warning colour. Static: one fade, no loops. */
+#asst.on[data-state="done"] .asst-edge, #asst.on[data-state="stopped"] .asst-edge { animation: none; }
+#asst.on.painted[data-state="done"] .asst-edge.base, #asst.on.painted[data-state="stopped"] .asst-edge.base { opacity: 0.22; transition: opacity 300ms ease; }
+#asst.on[data-state="done"] .asst-edge.soft, #asst.on[data-state="stopped"] .asst-edge.soft { opacity: 0.06; }
+#asst.finished .asst-status, #asst[data-state="stopped"] .asst-status { display: flex; align-items: center; gap: calc(8px * var(--u, 1));
+  font-size: calc(15px * var(--t, 1)); font-weight: 600; color: var(--text, #fff); }
+#asst.finished .asst-status::before { content: ""; flex: none; width: calc(22px * var(--u, 1)); height: calc(22px * var(--u, 1)); border-radius: 50%;
+  background: #34c759 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M6.5 12.5l3.5 3.5 7.5-8' fill='none' stroke='%23fff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 100% no-repeat;
+  animation: asst-done-in 260ms var(--ease, ease) both; }
+#asst[data-state="stopped"] .asst-status { color: #ff9f0a; }
+#asst[data-state="stopped"] .asst-status::before { content: ""; flex: none; width: calc(22px * var(--u, 1)); height: calc(22px * var(--u, 1)); border-radius: 50%;
+  background: #ff9f0a url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='8' y='8' width='8' height='8' rx='1.5' fill='%23fff'/%3E%3C/svg%3E") center / 100% no-repeat; }
+@keyframes asst-done-in { from { transform: scale(.6); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { #asst.finished .asst-status::before { animation: none; } }
+
+.asst-card { position: absolute; left: calc(14px * var(--u, 1)); right: calc(14px * var(--u, 1)); bottom: calc(34px * var(--u, 1));
+  padding: calc(16px * var(--u, 1)) calc(18px * var(--u, 1)); border-radius: calc(22px * var(--u, 1));
+  background: color-mix(in srgb, var(--surface, #1c1c1e) 94%, transparent); border: 1px solid var(--border-2, #333);
+  box-shadow: 0 calc(10px * var(--u, 1)) calc(30px * var(--u, 1)) color-mix(in srgb, var(--bg-outer, #000) 60%, transparent);
+  transform: translate3d(0, calc(30px * var(--u, 1)), 0); transition: transform 260ms var(--ease, ease); }
+#asst.on .asst-card { transform: none; }
+.asst-status { font-size: calc(13px * var(--t, 1)); color: var(--text-dim, #999); letter-spacing: 0.02em; min-height: 1.2em; }
+.asst-you { font-size: calc(20px * var(--t, 1)); line-height: 1.3; color: var(--text, #fff); margin-top: calc(4px * var(--u, 1)); min-height: 1.3em; }
+.asst-reply { font-size: calc(16px * var(--t, 1)); line-height: 1.4; color: var(--text-dim, #ccc); margin-top: calc(8px * var(--u, 1));
+  max-height: 40vh; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 8; -webkit-box-orient: vertical; }
+.asst-reply:empty, .asst-you:empty { display: none; }
+/* The card as a button (#237): with an answer on it, a tap opens the chat in the Agents app. The hint is a row at the
+   card's foot, at least a touch target high; the chevron is two borders, no image. */
+.asst-open { display: flex; align-items: center; justify-content: space-between; min-height: calc(44px * var(--u, 1));
+  margin: calc(10px * var(--u, 1)) 0 calc(-8px * var(--u, 1)); padding-top: calc(2px * var(--u, 1));
+  border-top: 1px solid var(--border-2, #333); font-size: calc(15px * var(--t, 1)); font-weight: 600; color: var(--accent, #4dc3ff); }
+.asst-open[hidden] { display: none; }
+.asst-open i { width: calc(8px * var(--u, 1)); height: calc(8px * var(--u, 1)); margin-right: calc(4px * var(--u, 1));
+  border-top: 2px solid currentColor; border-right: 2px solid currentColor; transform: rotate(45deg); }
+.asst-card.can-open:active { background: color-mix(in srgb, var(--surface-2, #2a2a2c) 94%, transparent); }
+@media (prefers-reduced-motion: reduce) { #asst.on .asst-edge { animation: none; } #asst.on .asst-edge.soft { opacity: 0.4; }
+  #asst.on.painted .asst-edge.base { opacity: 0.8; transition: none; } }
+
+/* Rich answers (assistant.js paintCard): weather, timer, battery, time. Static once painted. */
+.asst-rich:empty { display: none; }
+.asst-rich { margin-top: calc(12px * var(--u, 1)); color: var(--text, #fff); animation: rc-in 360ms var(--ease, ease) both; }
+@keyframes rc-in { from { opacity: 0; transform: translate3d(0, calc(10px * var(--u, 1)), 0) scale(.97); } }
+#asst.has-rich .asst-reply { font-size: calc(15px * var(--t, 1)); -webkit-line-clamp: 3; }
+.rc-sub { font-size: calc(13px * var(--t, 1)); color: var(--text-dim, #999); letter-spacing: .02em; }
+.rc-big { font-size: calc(34px * var(--t, 1)); font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.05; }
+
+.wx { width: calc(28px * var(--u, 1)); height: calc(28px * var(--u, 1)); overflow: visible; }
+.wx.big { width: calc(84px * var(--u, 1)); height: calc(84px * var(--u, 1)); flex: none; filter: drop-shadow(0 4px 14px rgba(255, 190, 80, .25)); }
+.wx .wx-sun { fill: #ffc94d; }
+.wx .wx-rays line { stroke: #ffc94d; stroke-width: 3; stroke-linecap: round; }
+.wx .wx-cloud { fill: #e9eef5; }
+.wx .wx-cloud.dim { fill: #aab4c3; }
+.wx .wx-drop line { stroke: #5ab4ff; stroke-width: 3; stroke-linecap: round; }
+.wx .wx-line line { stroke: #b9c2cf; stroke-width: 3; stroke-linecap: round; }
+.wx .wx-flake circle { fill: #dff1ff; }
+.wx .wx-bolt { fill: #ffd84d; }
+.rc-wx-top { display: flex; align-items: center; gap: calc(14px * var(--u, 1)); }
+.rc-temp { font-size: calc(54px * var(--t, 1)); font-weight: 300; line-height: 1; letter-spacing: -.02em; }
+.rc-place { font-size: calc(17px * var(--t, 1)); font-weight: 600; margin-top: calc(2px * var(--u, 1)); }
+.rc-words { font-size: calc(14px * var(--t, 1)); color: var(--text-dim, #aaa); margin-top: calc(2px * var(--u, 1)); text-transform: capitalize; }
+.rc-days { display: grid; grid-template-columns: repeat(5, 1fr); gap: calc(4px * var(--u, 1)); margin-top: calc(14px * var(--u, 1));
+  padding-top: calc(12px * var(--u, 1)); border-top: 1px solid var(--border-2, #333); }
+.rc-day { display: flex; flex-direction: column; align-items: center; gap: calc(4px * var(--u, 1)); font-size: calc(13px * var(--t, 1)); }
+.rc-day span { color: var(--text-dim, #999); }
+.rc-day b { font-weight: 600; }
+.rc-day i { font-style: normal; color: var(--text-dim, #888); }
+
+.rc-ring { position: relative; width: calc(150px * var(--u, 1)); height: calc(150px * var(--u, 1)); margin: 0 auto; }
+.rc-ring svg { width: 100%; height: 100%; transform: rotate(-90deg); }
+.rc-ring circle { fill: none; stroke-width: 7; }
+.rc-track { stroke: color-mix(in srgb, var(--text, #fff) 12%, transparent); }
+.rc-fill { stroke: var(--accent, #4dc3ff); stroke-linecap: round; transition: stroke-dashoffset 250ms linear; }
+.rc-battery .rc-fill { stroke: #34c759; }
+.rc-battery.low .rc-fill { stroke: #ff9f0a; }
+.rc-timer .rc-fill { stroke: #ff9f0a; }
+.rc-in { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: calc(2px * var(--u, 1)); }
+.rc-time { text-align: center; }
+.rc-clock { font-size: calc(64px * var(--t, 1)); font-weight: 200; letter-spacing: -.02em; font-variant-numeric: tabular-nums; line-height: 1.05; }
+@media (prefers-reduced-motion: reduce) { .asst-rich { animation: none; } }

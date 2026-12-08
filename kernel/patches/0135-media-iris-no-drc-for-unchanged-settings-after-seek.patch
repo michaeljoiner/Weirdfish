@@ -1,0 +1,106 @@
+From: video lane <draft>
+Subject: [PATCH] media: iris: do not signal a resolution change for unchanged settings after a seek
+
+Seen on kernel #152 (2026-10-21): every GStreamer player (Showtime, playbin3) froze after its first flushing
+seek and failed with "Buffer pool activation failed" on the next one, for H.264, HEVC and VP9 alike.
+
+v4l2videodec seeks with STREAMOFF on both queues, STREAMON CAPTURE, STREAMON OUTPUT and a new key frame. The
+firmware then sends HFI_CMD_SETTINGS_CHANGE on the bitstream port again, with the same size. Because CAPTURE
+is streaming, iris_inst_sub_state_change_drc() takes the DRC branch (DRC | INPUT_PAUSE), the driver queues
+V4L2_EVENT_SOURCE_CHANGE, and the client waits for a CAPTURE buffer with V4L2_BUF_FLAG_LAST. The ioctl trace
+(dev_debug 11) shows the event and then no DQBUF on either queue until the next flush. The next flush leaves
+the instance in IRIS_INST_ERROR and STREAMON returns -EBUSY (see 0003 for the vb2 WARN that follows).
+
+When the new settings equal the last ones the firmware reported, resume the bitstream port (the same
+HFI_CMD_RESUME the DRC path sends at CAPTURE STREAMON) and send no event. Anything that differs (size, crop,
+bit depth, interlace, colour, profile, level, a larger buffer count) keeps the existing DRC path. The venus
+driver does the same for its "sufficient resources" event.
+
+Built in batch A (#155, 2026-10-28), not yet run. Before upstreaming, check linux-media for a newer upstream iris fix for seek or
+repeated input port settings changes and prefer it. Test plan on the phone, no display needed:
+  python3 port/tools/video/seektest.py file:///var/tmp/video-samples/h264-30-bbb-1080p.mp4
+with the v4l2 decoders at their normal rank (GST_PLUGIN_FEATURE_RANK= empty): frames must keep rising after
+"seek 0", "seek 8s" and "seek 3s", no error, no kernel WARN; repeat for hevc-30 and vp9-30; then Showtime with a
+scrub. Then drop the GST_PLUGIN_FEATURE_RANK line from phone-seed hypr/hyprland.lua (docs/VIDEO.md).
+Applies to v7.3-rc7 (git apply --check against the upstream files).
+---
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2.h
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2.h
+@@ -31,6 +31,7 @@
+ 	bool				opsc_properties_set;
+ 	struct iris_hfi_frame_info	hfi_frame_info;
+ 	struct hfi_subscription_params	src_subcr_params;
++	struct hfi_subscription_params	src_subcr_params_prev;
+ 	struct hfi_subscription_params	dst_subcr_params;
+ };
+ 
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+@@ -662,6 +662,46 @@
+ 
+ 	dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+ 	dst_q->min_reqbufs_allocation = inst->buffers[BUF_OUTPUT].min_count;
++}
++
++/*
++ * After the client restarts the OUTPUT queue (a seek: STREAMOFF/STREAMON on
++ * OUTPUT, or on both queues), the firmware reports the stream settings again
++ * when it parses the next sequence header, even if nothing changed. With
++ * CAPTURE already streaming the driver used to treat that as a resolution
++ * change: input paused, V4L2_EVENT_SOURCE_CHANGE sent, and the client left
++ * waiting for a CAPTURE buffer with V4L2_BUF_FLAG_LAST that never arrives.
++ * When the new settings match the last ones the firmware reported (the ones
++ * the CAPTURE queue was set up for), resume the bitstream port instead and
++ * keep decoding into the same buffers.
++ */
++static bool iris_hfi_gen2_src_change_is_noop(struct iris_inst *inst)
++{
++	struct iris_inst_hfi_gen2 *inst_hfi_gen2 = to_iris_inst_hfi_gen2(inst);
++	struct hfi_subscription_params *cur = &inst_hfi_gen2->src_subcr_params;
++	struct hfi_subscription_params *prev = &inst_hfi_gen2->src_subcr_params_prev;
++	struct vb2_queue *dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
++
++	if (inst->domain != DECODER || inst->state != IRIS_INST_STREAMING)
++		return false;
++
++	if (!vb2_is_streaming(dst_q))
++		return false;
++
++	if (inst->sub_state & (IRIS_INST_SUB_FIRST_IPSC | IRIS_INST_SUB_DRC |
++			       IRIS_INST_SUB_DRAIN | IRIS_INST_SUB_INPUT_PAUSE))
++		return false;
++
++	return cur->bitstream_resolution == prev->bitstream_resolution &&
++	       cur->crop_offsets[0] == prev->crop_offsets[0] &&
++	       cur->crop_offsets[1] == prev->crop_offsets[1] &&
++	       cur->bit_depth == prev->bit_depth &&
++	       cur->coded_frames == prev->coded_frames &&
++	       cur->fw_min_count <= prev->fw_min_count &&
++	       cur->fw_min_count <= vb2_get_num_buffers(dst_q) &&
++	       cur->color_info == prev->color_info &&
++	       cur->profile == prev->profile &&
++	       cur->level == prev->level;
+ }
+ 
+ static int iris_hfi_gen2_handle_src_change(struct iris_inst *inst,
+@@ -672,12 +712,20 @@
+ 	if (pkt->port != HFI_PORT_BITSTREAM)
+ 		return 0;
+ 
++	if (iris_hfi_gen2_src_change_is_noop(inst)) {
++		dev_dbg(inst->core->dev, "settings unchanged, resuming input\n");
++		return inst->hfi_session_ops->session_resume_drc(inst,
++						V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
++	}
++
+ 	ret = iris_inst_sub_state_change_drc(inst);
+ 	if (ret)
+ 		return ret;
+ 
+ 	iris_hfi_gen2_read_input_subcr_params(inst);
+ 	iris_vdec_src_change(inst);
++	to_iris_inst_hfi_gen2(inst)->src_subcr_params_prev =
++		to_iris_inst_hfi_gen2(inst)->src_subcr_params;
+ 
+ 	return 0;
+ }

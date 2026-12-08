@@ -1,0 +1,45 @@
+/* name: Catppuccin, mode: dark, accent: #89B4FA */
+:root {
+  --bg: #1E1E2E;
+  --bg-outer: #111119;
+  --surface: #292938;
+  --surface-2: #373745;
+  --surface-3: #2D2D3C;
+  --card: #252534;
+  --border: #353543;
+  --border-2: #3E3E4B;
+  --track: #353543;
+  --dot-off: #50505C;
+  --text: #CDD6F4;
+  --text-dim: #9EA2B7;
+  --text-dim-2: #A3AAC4;
+  --text-dim-3: #9FA3B6;
+  --text-dim-4: #9FA3B6;
+  --text-dim-5: #9FA3B7;
+  --text-label: #B3BAD6;
+  --accent: #89B4FA;
+  --accent-text: #1E1E2E;
+  --danger: #F38BA8;
+  --ok: #A6E3A1;
+  --tile-from: #3E3E4B;
+  --tile-to: #292938;
+  --tile-border: rgba(255, 255, 255, 0.07);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --wallpaper: radial-gradient(120% 55% at 50% 110%, #3E4B6B 0%, transparent 60%), linear-gradient(var(--bg), var(--bg));
+}

@@ -1,0 +1,53 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] net: qrtr: ns: wait for our HELLO before announcing servers
+
+When the modem's HELLO reaches the name server before the router core has
+sent its own HELLO (a work item queued at endpoint registration),
+qrtr_node_enqueue() returns -EAGAIN for every non-HELLO packet, so
+announce_servers() fails on the first server and returns. The modem never
+hears about tqftpserv, rmtfs or the in-kernel pd-mapper and stops in init
+40 s later ("DOG detects stalled initialization"). Seen on roughly half of
+modem starts on the OnePlus 10T: every crashed start had "failed to
+announce new service" in the log 4 ms before the modem came up, no clean
+start had it. The retry after the crash worked about half the time.
+
+Retry the announcement (20 ms steps, 2 s at most) while the error is
+-EAGAIN.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+--- a/net/qrtr/ns.c
++++ b/net/qrtr/ns.c
+@@ -231,7 +231,8 @@
+ 			if (ret == -ENODEV)
+ 				continue;
+ 
+-			pr_err("failed to announce new service\n");
++			if (ret != -EAGAIN)
++				pr_err("failed to announce new service\n");
+ 			return ret;
+ 		}
+ 	}
+@@ -329,7 +330,21 @@
+ 
+ static int ctrl_cmd_hello(struct sockaddr_qrtr *sq)
+ {
+-	return announce_servers(sq);
++	int tries = 0;
++	int ret;
++
++	/*
++	 * The router core sends its own HELLO from a work item after the
++	 * endpoint registers. A remote that answers first finds hello_sent
++	 * still clear, every announcement fails with -EAGAIN, and the remote
++	 * never learns about the local servers (the modem then stalls in
++	 * init). Wait for our HELLO instead of giving up.
++	 */
++	while ((ret = announce_servers(sq)) == -EAGAIN && tries++ < 100)
++		msleep(20);
++	if (ret == -EAGAIN)
++		pr_err("failed to announce new service\n");
++	return ret;
+ }
+ 
+ static int ctrl_cmd_bye(struct sockaddr_qrtr *from)

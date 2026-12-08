@@ -1,0 +1,40 @@
+Licensing of the OnePlus 10T Linux port (port/)
+
+The port mixes original work with changes to other projects, so different parts are under different licences:
+
+1. Original work of this port (tools/, rootfs/ scripts and rootfs/overlay/, initramfs/ scripts and sources,
+   phone-seed/ (the phone shell, apps and docs), docker/, docs/, build.sh, fingerprint/ (except
+   fingerprint/fpjv-backend/fsmsg.h, see NOTICE), keyboard/ (except the word list and language model in
+   keyboard/data/, see NOTICE), assistant/ (except assistant/ortinc/, see NOTICE), camera-hdrplus/, camera-zsl/,
+   camera-cct/, camera-pdaf/, research/, and every file carrying "SPDX-License-Identifier: MIT"): MIT licence, text
+   below. A file in these folders whose own SPDX-License-Identifier names another licence (for example
+   camera-hdrplus/src/awb_core.*, LGPL-2.1-or-later, from libcamera) is under that licence, and third-party files
+   (fonts, vendored libraries, data, logos) keep their own licences, as listed in NOTICE.
+2. Linux kernel changes (kernel/patches/, kernel/drafts/, kernel/dts/, kernel/src/, kernel/dtbo/, kernel/ovaltine.config):
+   GPL-2.0-only, like the kernel they change. See docs/SOURCE.md.
+3. Changes to other packages (packages/<name>/, rootfs/pkgs-patches/): the licence of the project
+   each one changes (Hyprland: BSD-3-Clause; libcamera: LGPL-2.1-or-later, some tools GPL-2.0;
+   the others as listed in NOTICE).
+4. Third-party files kept in this tree under their own licences: see NOTICE.
+5. Firmware. Qualcomm and OnePlus firmware is not in this repository or in the release images: each phone copies its
+   own on first boot, and it is NOT covered by any licence in this file. The few firmware files that are in this tree
+   (initramfs/firmware/: Wi-Fi, GPU and wireless regulatory files from linux-firmware and wireless-regdb, under their
+   own redistributable licences) and the files made by this port (rootfs/firmware/ audio topology, rootfs/qcom-share/
+   SoC id values) are listed in NOTICE.
+
+---- MIT licence (part 1) ----
+
+Copyright (c) 2026 Michael Joiner
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

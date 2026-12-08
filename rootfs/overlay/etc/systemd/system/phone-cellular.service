@@ -1,0 +1,17 @@
+[Unit]
+# Cellular, ready for a SIM (2026-11-18, modem2 lane; docs/MODEM.md "Automatic"): boots the modem parked, starts
+# ModemManager, keeps the "mobile" connection ready and watches the SIM tray. With no SIM nothing wakes: ModemManager
+# sits in failed/sim-missing (0 CPU, 0 wakeups measured) and the modem stays in low-power.
+Description=Cellular: modem, ModemManager and the SIM tray
+After=NetworkManager.service dbus.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/phone-cellular daemon
+Restart=on-failure
+RestartSec=30
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

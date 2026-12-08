@@ -1,0 +1,1 @@
+{"api": ["camera", "contacts", "controls", "location", "photos", "share", "shots", "wifi"], "name": "Camera", "icon": "stock:camera", "color": "#1c1c1e", "description": "Photos with the main, ultrawide and front cameras, saved to Pictures."}

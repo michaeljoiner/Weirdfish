@@ -1,0 +1,71 @@
+diff -ru a/src/output/MonitorResources.cpp b/src/output/MonitorResources.cpp
+--- a/src/output/MonitorResources.cpp	2026-11-01 09:05:54
++++ b/src/output/MonitorResources.cpp	2026-11-01 09:05:54
+@@ -10,6 +10,11 @@
+ 
+ static const int MAX_WORK_BUFFERS   = 8;
+ static const int MAX_UNUSED_SECONDS = 5;
++// The mirror FB outlives the screencopy that needed it by this much. Released at the first frame without an active
++// session, it was allocated again for every short capture (grim -g, a new client and session each time): one
++// monitor-sized buffer of page faults on the main thread per capture, 10.4 MB on a 2400x1080 panel, 33-81 ms of an
++// A510 core before the copy could finish (OnePlus 10T, 2026-11-01). While kept, it only tracks stale damage.
++static const int MIRROR_FB_KEEP_SECONDS = 30;
+ 
+ CMonitorResources::CMonitorResources(WP<CMonitor> monitor, DRMFormat format, Vector2D size, NColorManagement::PImageDescription imageDescription) :
+     m_stencilTex(g_pHyprRenderer->createStencilTexture(monitor->m_pixelSize.x, monitor->m_pixelSize.y)),
+@@ -79,6 +84,15 @@
+     return !m_monitor->m_mirrors.empty() || Screenshare::mgr()->isOutputBeingSSd(m_monitor.lock());
+ }
+ 
++bool CMonitorResources::mirrorFBExpired() {
++    if (shouldKeepMirrorFB()) {
++        m_mirrorFBLastNeeded.reset();
++        return false;
++    }
++
++    return m_mirrorFBLastNeeded.getSeconds() >= MIRROR_FB_KEEP_SECONDS;
++}
++
+ void CMonitorResources::releaseMirrorFB() {
+     if (m_monitorMirrorFB)
+         m_monitorMirrorFB->release();
+@@ -128,6 +142,7 @@
+     if (!m_monitorMirrorFB->isAllocated()) {
+         m_monitorMirrorFB->alloc(m_size.x, m_size.y, m_monitor->m_activeMonitorRule.m_enable10bit ? DRM_FORMAT_XRGB2101010 : DRM_FORMAT_XRGB8888);
+         m_monitorMirrorFB->setImageDescription(getMirrorTexImageDescription());
++        m_mirrorFBLastNeeded.reset();
+     }
+ 
+     return m_monitorMirrorFB;
+diff -ru a/src/output/MonitorResources.hpp b/src/output/MonitorResources.hpp
+--- a/src/output/MonitorResources.hpp	2026-11-01 09:05:54
++++ b/src/output/MonitorResources.hpp	2026-11-01 09:05:54
+@@ -16,6 +16,8 @@
+         void                     forEachUnusedFB(std::function<void(SP<Render::IFramebuffer>)> callback, bool includeNamed = false);
+         bool                     hasMirrorFB() const;
+         bool                     shouldKeepMirrorFB() const;
++        // true once nothing needed the mirror FB for MIRROR_FB_KEEP_SECONDS (it is released then)
++        bool                     mirrorFBExpired();
+         void                     releaseMirrorFB();
+         void                     invalidateMirrorFB();
+         void                     markMirrorFBStale(const CRegion& damage);
+@@ -50,6 +52,7 @@
+         NColorManagement::PImageDescription m_imageDescription;
+         bool                                m_mirrorFBValid            = false;
+         bool                                m_mirrorFBNeedsFullRefresh = true;
++        CTimer                              m_mirrorFBLastNeeded;
+ 
+         std::vector<SResource>              m_workBuffers;
+ 
+diff -ru a/src/render/Renderer.cpp b/src/render/Renderer.cpp
+--- a/src/render/Renderer.cpp	2026-11-01 09:05:54
++++ b/src/render/Renderer.cpp	2026-11-01 09:05:54
+@@ -1754,7 +1754,7 @@
+     const auto RESOURCES     = g_pHyprRenderer->m_renderData.pMonitor->resources();
+     const bool HAS_MIRROR_FB = RESOURCES->hasMirrorFB();
+ 
+-    if (HAS_MIRROR_FB && !RESOURCES->shouldKeepMirrorFB())
++    if (HAS_MIRROR_FB && RESOURCES->mirrorFBExpired())
+         RESOURCES->releaseMirrorFB();
+ 
+     if (m_renderMode == RENDER_MODE_FULL_FAKE)

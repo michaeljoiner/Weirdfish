@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+# Load the front, main and macro camera sensor drivers once the SLPI has booted (issue #419, #401, #450).
+# The front S5K3P9 shares CCI1 pins with the SSC (always-on camera); a CCI1 transfer during SLPI init timed
+# out at 7.88 s on one boot. Until 2026-10-30 this unit waited for multi-user.target plus 10 s (sensors bound
+# at about 34 s). Now it starts early and waits for the SLPI remoteproc to report "running" plus 2 s
+# (ovaltine-cameras-wait), so the sensors bind at about 10 s, before the user's WirePlumber starts.
+# Backstop: kernel patch 0098 retries a chip id read that gets no answer; ovaltine-cameras-ready reloads a
+# driver that did not bind once.
+[Unit]
+Description=Load the front, main and macro camera sensor drivers after the SLPI boots
+After=systemd-modules-load.service systemd-udev-trigger.service
+Wants=systemd-udev-trigger.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/lib/ovaltine/ovaltine-cameras-wait
+ExecStart=-/usr/bin/modprobe s5k3p9
+ExecStart=-/usr/bin/modprobe imx766
+ExecStart=-/usr/bin/modprobe ov02b10
+ExecStartPost=-/usr/lib/ovaltine/ovaltine-cameras-ready
+
+[Install]
+WantedBy=multi-user.target

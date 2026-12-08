@@ -1,0 +1,6 @@
+# Replaces Arch's file of the same name in /usr/share/dbus-1/services (this directory comes first in
+# XDG_DATA_DIRS): Nautilus is the phone's file picker, started through phone-nautilus-service, which
+# avoids a 25 s hang of xdg-desktop-portal at login (see that script).
+[D-BUS Service]
+Name=org.gnome.Nautilus
+Exec=/usr/local/bin/phone-nautilus-service

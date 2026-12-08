@@ -1,0 +1,59 @@
+name: Bug report
+description: Something on a running Weirdfish phone doesn't work as the docs say it should.
+title: "Bug: <short description>"
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Before you file, check KNOWN-ISSUES.md and docs/HARDWARE.md: calls, VoLTE,
+        emergency calls, fast charging, optical stabilisation and the other listed gaps are known.
+
+        **Keep your phone's data out.** No IMEI, IMSI, ICCID, serial numbers, Wi-Fi or Bluetooth addresses,
+        Wi-Fi names, phone numbers or partition images. Read logs before you paste them; kernel logs can hold
+        hardware addresses. No screenshots that show notifications, messages, accounts or places.
+
+        Security problems go privately, not here: see SECURITY.md.
+  - type: dropdown
+    id: model
+    attributes:
+      label: Model
+      options: [CPH2417 (North America), CPH2415 (EU, UK, rest of world), CPH2413 (India), PGP110 (China), Not sure]
+    validations: {required: true}
+  - type: input
+    id: kernel
+    attributes:
+      label: Kernel build
+      description: Output of `uname -v` on the phone.
+    validations: {required: true}
+  - type: input
+    id: oxygenos
+    attributes:
+      label: OxygenOS build you installed from
+      placeholder: "e.g. OxygenOS 12 A.09"
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [Shell or built-in app, Agents or voice assistant, Display or touch, Sound, Cameras, Sensors, Wi-Fi or Bluetooth, Modem or SIM, Battery, charging or sleep, Boot, rollback or updates, Android apps (Waydroid), Flatpak or Steam, Other]
+    validations: {required: true}
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead. Steps to make it happen again, if you know them.
+    validations: {required: true}
+  - type: dropdown
+    id: often
+    attributes:
+      label: How often
+      options: [Every time, Sometimes, Once]
+    validations: {required: true}
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Relevant parts of `journalctl -b`, `systemctl --failed`, or `journalctl -u <unit>`. For a restart, the
+        previous boot's log is `journalctl -b -1`. Read it first and remove anything from the list above.
+      render: text

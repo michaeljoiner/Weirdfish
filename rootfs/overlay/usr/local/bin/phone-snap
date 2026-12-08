@@ -1,0 +1,439 @@
+#!/usr/bin/python3
+"""phone-snap: per-turn undo points for the phone, built on snapper.
+
+Run as root through sudo by the shell server (not by agents). All input is
+treated as untrusted: ids are validated, descriptions are capped, and snapper
+is always called with an argv list, never through a shell.
+
+  phone-snap pre <turn-id> <description>
+  phone-snap post <turn-id>
+  phone-snap undo <turn-id> [--force]
+  phone-snap restore-before <turn-id> --force
+  phone-snap list
+  phone-snap changes <turn-id>
+  phone-snap undo-update <snapshot> [--force]   revert one system update on / (pre..post pair, board #40)
+
+Output is JSON on stdout. Exit codes: 0 ok, 1 failure, 2 bad input,
+3 conflicts (undo refused without --force).
+"""
+
+import contextlib
+import datetime
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+
+CONFIGS = ("root", "home")
+STATE_DIR = "/var/lib/phone-snap"
+STATE_FILE = STATE_DIR + "/turns.json"
+LOCK_FILE = STATE_DIR + "/.lock"
+TURN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+MAX_DESC = 200
+PATH_CAP = 200
+CHANGES_CAP = 2000
+SNAPPER_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/bin", "LANG": "C", "HOME": "/root"}
+# Files every login, service or Python run rewrites. A later change to one of them is not a
+# conflict with an agent's turn (it would refuse almost every undo); the undo still restores
+# whatever the turn itself wrote there.
+# /var/lib/phone-{flight,crash,boot,rtc,lock,locd}: recorders and safety state the services keep (the flight log, crash
+# records, boot-health counters, the RTC offset, the lock's failed-PIN state): never a reason to refuse, never reverted
+# by an update undo (#40: the flight log blocked the first real one on the phone)
+VOLATILE = re.compile(r"(^/var/(log|cache|tmp)/|^/var/lib/(lastlog|systemd|NetworkManager|bluetooth|upower|"
+                      r"snapper|phone-snap|pacman/sync|waydroid|phone-flight|phone-crash|phone-boot|phone-rtc|"
+                      r"phone-lock|phone-locd)/|/__pycache__/|\.pyc$|^/home/[^/]+/\.(cache|local/state)/|"
+                      r"^/home/[^/]+/\.local/share/(phone|recently-used|gvfs-metadata|keyrings|webkitgtk|python_history)|"
+                      r"\.bash_history$|\.python_history$|\.lesshst$|\.viminfo$)")
+
+
+class SnapError(Exception):
+    def __init__(self, msg, code=1, extra=None):
+        super().__init__(msg)
+        self.code = code
+        self.extra = extra or {}
+
+
+# -- helpers (patched in tests) ------------------------------------------------
+
+def run_cmd(argv, timeout=900):
+    """Run argv without a shell. Returns stdout, raises SnapError on failure."""
+    try:
+        res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                             env=SNAPPER_ENV, check=False, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SnapError("cannot run %s: %s" % (argv[0], exc))
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout or "").strip().splitlines()
+        raise SnapError("%s failed: %s" % (" ".join(argv[:5]), msg[-1] if msg else res.returncode))
+    return res.stdout
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def snapper(cfg, *args):
+    return run_cmd(["snapper", "--no-dbus", "-c", cfg] + [str(a) for a in args])
+
+
+# -- validation ----------------------------------------------------------------
+
+def valid_turn(tid):
+    if not isinstance(tid, str) or not TURN_RE.match(tid):
+        raise SnapError("turn id must match [A-Za-z0-9_-]{1,64}", 2)
+    return tid
+
+
+def clean_desc(text):
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text or "")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:MAX_DESC]
+
+
+# -- state -----------------------------------------------------------------------
+
+@contextlib.contextmanager
+def locked():
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+    except FileNotFoundError:
+        return {"version": 1, "order": [], "turns": {}}
+    except (OSError, ValueError) as exc:
+        raise SnapError("state file is unreadable: %s" % exc)
+    st.setdefault("order", [])
+    st.setdefault("turns", {})
+    return st
+
+
+def save_state(st):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(st, fh, indent=1)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, STATE_FILE)
+
+
+def get_turn(st, tid):
+    valid_turn(tid)
+    turn = st["turns"].get(tid)
+    if not turn:
+        raise SnapError("unknown turn %s" % tid, 2)
+    return turn
+
+
+# -- snapper wrappers --------------------------------------------------------------
+
+def parse_status(out):
+    rows = []
+    for line in out.splitlines():
+        if len(line) > 7 and line[6] == " ":
+            rows.append((line[:6], line[7:]))
+    return rows
+
+
+def status(cfg, a, b):
+    return parse_status(snapper(cfg, "status", "%s..%s" % (a, b)))
+
+
+def create_snap(cfg, kind, desc, tid, pre=None, extra_userdata=""):
+    args = ["create", "--type", kind, "--cleanup-algorithm", "number", "--print-number",
+            "--description", desc, "--userdata", "turn=%s%s" % (tid, extra_userdata)]
+    if pre is not None:
+        args += ["--pre-number", pre]
+    out = snapper(cfg, *args).strip()
+    if not out.isdigit():
+        raise SnapError("snapper returned an unexpected snapshot number: %r" % out[:40])
+    return int(out)
+
+
+def paths_of(rows, cfg):
+    return [{"config": cfg, "status": s, "path": p} for s, p in rows]
+
+
+# -- commands ----------------------------------------------------------------------
+
+def cmd_pre(tid, desc):
+    valid_turn(tid)
+    desc = clean_desc(desc)
+    with locked():
+        st = load_state()
+        if tid in st["turns"]:
+            raise SnapError("turn %s already exists" % tid, 2)
+        made = {}
+        try:
+            for cfg in CONFIGS:
+                made[cfg] = create_snap(cfg, "pre", "agent %s: %s" % (tid, desc), tid)
+        except SnapError:
+            for cfg, num in made.items():
+                with contextlib.suppress(SnapError):
+                    snapper(cfg, "delete", num)
+            raise
+        st["turns"][tid] = {"id": tid, "created": now(), "description": desc,
+                            "pre": made, "post": None, "changes": None, "undone": False}
+        st["order"].append(tid)
+        save_state(st)
+    return dict(made)
+
+
+def cmd_post(tid):
+    valid_turn(tid)
+    with locked():
+        st = load_state()
+        turn = get_turn(st, tid)
+        if turn["post"]:
+            # Asked again (the server resumed the turn after a restart or a reset, not knowing the post
+            # was taken): the same answer, so a retry is safe and the turn keeps its Undo.
+            post, rows_all = turn["post"], []
+            for cfg in CONFIGS:
+                if turn.get("changes", {}).get(cfg) == 0:
+                    continue        # snapper deletes an identical pre/post pair
+                try:
+                    rows_all += paths_of([r for r in status(cfg, turn["pre"][cfg], post[cfg])
+                                          if not VOLATILE.search(r[1])], cfg)
+                except SnapError:
+                    pass
+            return {"turn": tid, "pre": turn["pre"], "post": post, "root": post["root"],
+                    "home": post["home"], "changes": turn.get("changes", {}), "paths": rows_all[:PATH_CAP],
+                    "truncated": len(rows_all) > PATH_CAP, "again": True}
+        post, counts, rows_all = {}, {}, []
+        for cfg in CONFIGS:
+            post[cfg] = create_snap(cfg, "post", "agent %s: %s" % (tid, turn["description"]),
+                                    tid, pre=turn["pre"][cfg])
+            # Count what the turn changed, not files every login or service rewrites (VOLATILE),
+            # so a read-only turn reports 0 changes and the UI offers no Undo for it.
+            rows = [r for r in status(cfg, turn["pre"][cfg], post[cfg]) if not VOLATILE.search(r[1])]
+            counts[cfg] = len(rows)
+            rows_all += paths_of(rows, cfg)
+        turn["post"] = post
+        turn["changes"] = counts
+        turn["post_time"] = now()
+        save_state(st)
+    return {"turn": tid, "pre": turn["pre"], "post": post, "root": post["root"],
+            "home": post["home"], "changes": counts, "paths": rows_all[:PATH_CAP],
+            "truncated": len(rows_all) > PATH_CAP}
+
+
+def cmd_changes(tid):
+    valid_turn(tid)
+    with locked():
+        st = load_state()
+        turn = get_turn(st, tid)
+        end = turn["post"]
+        out, truncated = {}, False
+        for cfg in CONFIGS:
+            if end and (turn.get("changes") or {}).get(cfg) == 0:
+                out[cfg] = []       # as in cmd_post and cmd_undo: snapper may have deleted the identical pair
+                continue
+            rows = [r for r in status(cfg, turn["pre"][cfg], end[cfg] if end else 0) if not VOLATILE.search(r[1])]
+            if len(rows) > CHANGES_CAP:
+                truncated = True
+            out[cfg] = paths_of(rows[:CHANGES_CAP], cfg)
+    return {"turn": tid, "in_progress": not end, "changes": out, "truncated": truncated}
+
+
+def backup_before_revert(cfgs, tid):
+    """Take a single snapshot so the revert itself can be undone by hand."""
+    nums = {}
+    for cfg in cfgs:
+        nums[cfg] = create_snap(cfg, "single", "phone-snap backup before revert of %s" % tid,
+                                tid, extra_userdata=",undo-backup=yes")
+    return nums
+
+
+def cmd_undo(tid, force):
+    valid_turn(tid)
+    with locked():
+        st = load_state()
+        turn = get_turn(st, tid)
+        if not turn["post"]:
+            raise SnapError("turn %s has no post snapshot yet" % tid, 2)
+        if turn.get("undone"):
+            raise SnapError("turn %s was already undone" % tid, 2)
+        own, conflicts = {}, []
+        for cfg in CONFIGS:
+            # A config the turn did not change has nothing to undo, and snapper's empty pre/post cleanup
+            # may have deleted that identical pair already ("Snapshot not found" before 2026-10-22).
+            if (turn.get("changes") or {}).get(cfg) == 0:
+                continue
+            rows = status(cfg, turn["pre"][cfg], turn["post"][cfg])
+            if rows:
+                own[cfg] = rows
+                mine = {p for _, p in rows}
+                later = {p for _, p in status(cfg, turn["post"][cfg], 0)}
+                conflicts += [{"config": cfg, "path": p} for p in sorted(mine & later) if not VOLATILE.search(p)]
+        if conflicts and not force:
+            raise SnapError("later changes touched the same files; use --force to undo anyway", 3,
+                            {"conflicts": conflicts[:PATH_CAP], "conflict_count": len(conflicts)})
+        backup = backup_before_revert(list(own), tid) if own else {}
+        reverted = {cfg: 0 for cfg in CONFIGS}
+        for cfg, rows in own.items():
+            snapper(cfg, "undochange", "%s..%s" % (turn["pre"][cfg], turn["post"][cfg]))
+            reverted[cfg] = len(rows)
+        turn["undone"] = True
+        turn["undone_at"] = now()
+        turn["undo_backup"] = backup
+        save_state(st)
+    return {"ok": True, "reverted": reverted, "backup": backup}
+
+
+def cmd_restore_before(tid, force):
+    valid_turn(tid)
+    if not force:
+        raise SnapError("restore-before undoes this turn and everything after it; pass --force", 2)
+    with locked():
+        st = load_state()
+        turn = get_turn(st, tid)
+        own = {}
+        for cfg in CONFIGS:
+            rows = status(cfg, turn["pre"][cfg], 0)
+            if rows:
+                own[cfg] = rows
+        backup = backup_before_revert(list(own), tid) if own else {}
+        reverted = {cfg: 0 for cfg in CONFIGS}
+        for cfg, rows in own.items():
+            snapper(cfg, "undochange", "%s..0" % turn["pre"][cfg])
+            reverted[cfg] = len(rows)
+        start = st["order"].index(tid)
+        for other in st["order"][start:]:
+            st["turns"][other]["undone"] = True
+            st["turns"][other]["undone_at"] = now()
+        save_state(st)
+    return {"ok": True, "reverted": reverted, "backup": backup}
+
+
+UPDATE_PRE = "Before system update"          # phone-core snapshot-update
+UPDATE_STATE = STATE_DIR + "/updates.json"
+
+
+def update_pair(pre):
+    """(pre, post) of a system update: pre is phone-core's "Before system update" snapshot, post the one
+    phone-core snapshot-update-done made with --pre-number pre after pacman ended."""
+    import csv
+    out = run_cmd(["snapper", "--no-dbus", "--csvout", "-c", "root", "list", "--columns", "number,type,pre-number,description"])
+    rows = list(csv.DictReader(out.splitlines()))
+    me = [r for r in rows if r.get("number") == str(pre)]
+    if not me or me[0].get("type") != "pre" or me[0].get("description") != UPDATE_PRE:
+        raise SnapError("snapshot %s is not a system update snapshot" % pre, 2)
+    posts = [int(r["number"]) for r in rows if r.get("type") == "post" and r.get("pre-number") == str(pre)]
+    if not posts:
+        raise SnapError("update %s has no after-update snapshot (it did not finish), so it cannot be undone safely" % pre, 2)
+    return pre, posts[-1]
+
+
+def load_updates():
+    try:
+        with open(UPDATE_STATE, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise SnapError("update state file is unreadable: %s" % exc)
+
+
+def cmd_undo_update(pre, force):
+    """Revert what one system update changed on / (board #40). File level (undochange pre..post), never
+    snapper rollback: the initramfs mounts subvol=/@ by name, so a new default subvolume would do nothing."""
+    if not isinstance(pre, str) or not pre.isdigit() or len(pre) > 7:
+        raise SnapError("update snapshot must be a number", 2)
+    pre = int(pre)
+    with locked():
+        done = load_updates()
+        if str(pre) in done:
+            raise SnapError("update %s was already undone" % pre, 2)
+        pre, post = update_pair(pre)
+        mine = {p for _, p in status("root", pre, post)}
+        rows = sorted(p for p in mine if not VOLATILE.search(p))     # what the update changed and the undo reverts
+        later = {p for _, p in status("root", post, 0)}
+        conflicts = [{"config": "root", "path": p} for p in sorted(mine & later) if not VOLATILE.search(p)]
+        if conflicts and not force:
+            raise SnapError("later changes touched the same files; use --force to undo anyway", 3,
+                            {"conflicts": conflicts[:PATH_CAP], "conflict_count": len(conflicts)})
+        backup = create_snap("root", "single", "phone-snap backup before undo of update %s" % pre, "update-%s" % pre,
+                             extra_userdata=",undo-backup=yes") if rows else None
+        # only the update's own files (snapper undochange takes a file list): a plain pre..post would also put back
+        # anything a service wrote in that window, such as the boot-health counters
+        for i in range(0, len(rows), 400):
+            snapper("root", "undochange", "%s..%s" % (pre, post), *rows[i:i + 400])
+        done[str(pre)] = {"post": post, "backup": backup, "reverted": len(rows), "at": now()}
+        tmp = UPDATE_STATE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(done, fh, indent=1)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, UPDATE_STATE)
+    return {"ok": True, "update": pre, "post": post, "reverted": len(rows), "backup": backup}
+
+
+def cmd_list():
+    with locked():
+        st = load_state()
+    out = []
+    for tid in st["order"]:
+        t = st["turns"][tid]
+        out.append({"id": tid, "created": t["created"], "description": t["description"],
+                    "pre": t["pre"], "post": t["post"], "changes": t["changes"],
+                    "undone": bool(t.get("undone"))})
+    return {"turns": out}
+
+
+# -- cli ---------------------------------------------------------------------------
+
+def dispatch(argv):
+    if not argv:
+        raise SnapError("usage: phone-snap pre|post|undo|restore-before|list|changes ...", 2)
+    cmd, rest = argv[0], argv[1:]
+    force = "--force" in rest
+    rest = [a for a in rest if a != "--force"]
+    if cmd == "pre":
+        if len(rest) < 1:
+            raise SnapError("usage: phone-snap pre <turn-id> <description>", 2)
+        return cmd_pre(rest[0], " ".join(rest[1:]))
+    if cmd in ("post", "changes", "undo", "restore-before"):
+        if len(rest) != 1:
+            raise SnapError("usage: phone-snap %s <turn-id>" % cmd, 2)
+        if cmd == "post":
+            return cmd_post(rest[0])
+        if cmd == "changes":
+            return cmd_changes(rest[0])
+        if cmd == "undo":
+            return cmd_undo(rest[0], force)
+        return cmd_restore_before(rest[0], force)
+    if cmd == "undo-update":
+        if len(rest) != 1:
+            raise SnapError("usage: phone-snap undo-update <snapshot> [--force]", 2)
+        return cmd_undo_update(rest[0], force)
+    if cmd == "list" and not rest:
+        return cmd_list()
+    raise SnapError("unknown command %r" % cmd[:40], 2)
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if os.geteuid() != 0:
+        print(json.dumps({"ok": False, "error": "must run as root"}))
+        return 1
+    try:
+        result = dispatch(argv)
+    except SnapError as exc:
+        print(json.dumps(dict({"ok": False, "error": str(exc)}, **exc.extra)))
+        return exc.code
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

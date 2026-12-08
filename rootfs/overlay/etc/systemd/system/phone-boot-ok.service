@@ -1,0 +1,13 @@
+[Unit]
+Description=Mark this boot healthy (reset boot attempt counter, take good snapshot)
+After=graphical.target phone-firstboot.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=300
+ExecStartPre=/usr/bin/sleep 20
+ExecStart=/usr/local/lib/phone-agent/boot-ok.sh
+
+[Install]
+WantedBy=graphical.target

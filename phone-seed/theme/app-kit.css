@@ -1,0 +1,221 @@
+/* app-kit.css: the shared look of every built-in app (docs/APP-DESIGN.md is the spec, this file is the code).
+   Load it after theme.css:  <link rel="stylesheet" href="/theme/app-kit.css">
+   Classes are prefixed pk- so they never clash with an app's own. Theme variables only, no colours of its own.
+   Element resets sit in :where() (specificity 0,0,1) so any class, the kit's or an app's, overrides them. */
+
+:root {
+  --pk-gutter: 16px;          /* left and right page margin */
+  --pk-top: 8px;              /* space between the status bar and the first header row */
+  --pk-row: 44px;             /* header row, icon buttons, minimum touch target */
+  --pk-tabbar: 60px;          /* bottom tab bar (the home pill strip sits below the app frame) */
+  --pk-list-row: 56px;
+  --pk-field: 40px;
+  --pk-raised: var(--surface-2, var(--surface));
+  --pk-hair: var(--border);
+  --pk-ease: cubic-bezier(.2, .8, .2, 1);
+  --pk-fast: 180ms;
+  --pk-med: 280ms;
+  /* type scale (px at Text size 1): large title, title, headline, body, subhead, footnote, caption. Settings > Text size
+     writes --text-scale into theme.css (appearance.mjs), which every app loads; before #146 these were fixed px and the
+     built-in apps ignored it. */
+  --pk-t-large: calc(32px * min(var(--text-scale, 1), 1.45));     /* #185: large titles stop at 145%, as iOS's */
+  --pk-t-title: calc(22px * var(--text-scale, 1));
+  --pk-t-head: calc(17px * var(--text-scale, 1));
+  --pk-t-nav: calc(17px * min(var(--text-scale, 1), 1.35));     /* #185: back button and bar title stop at 135% */
+  --pk-t-body: calc(16px * var(--text-scale, 1));
+  --pk-t-sub: calc(15px * var(--text-scale, 1));
+  --pk-t-foot: calc(13px * var(--text-scale, 1));
+  --pk-t-cap: calc(11px * var(--text-scale, 1));
+}
+
+/* ---------- page: full screen, opaque, no rubber band ---------- */
+.pk, .pk body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font-family: var(--font);
+  font-size: var(--pk-t-body); overflow: hidden; overscroll-behavior: none; -webkit-tap-highlight-color: transparent;
+  user-select: none; -webkit-user-select: none; -webkit-font-smoothing: antialiased; }
+:where(.pk) *, :where(.pk) *::before, :where(.pk) *::after { box-sizing: border-box; }
+.pk [hidden] { display: none !important; }
+:where(.pk) button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: pointer; }
+:where(.pk) :is(input, textarea, select) { font: inherit; color: inherit; user-select: text; -webkit-user-select: text; }
+:where(.pk) :is(svg.pk-i, .pk-i svg) { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.8;
+  stroke-linecap: round; stroke-linejoin: round; flex: none; }
+
+/* the app body: header + scroller + optional tab bar */
+.pk-app { position: absolute; inset: 0; display: flex; flex-direction: column; }
+.pk-app.pk-has-tabs { bottom: var(--pk-tabbar); }
+.pk-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
+  touch-action: pan-y; scrollbar-width: none; position: relative; padding: 0 var(--pk-gutter) 24px; }
+.pk-scroll::-webkit-scrollbar { display: none; }
+.pk-scroll.pk-flush { padding-left: 0; padding-right: 0; }
+
+/* ---------- header: nav row (back, actions) + large title ---------- */
+.pk-header { flex: none; padding: var(--pk-top) var(--pk-gutter) 6px; background: var(--bg); position: relative; z-index: 5; }
+.pk-nav { display: flex; align-items: center; gap: 4px; min-height: var(--pk-row); margin: 0 -8px; }
+.pk-nav .pk-grow { flex: 1; min-width: 0; }
+.pk-nav-title { flex: 1; min-width: 0; text-align: center; font-size: var(--pk-t-nav); font-weight: 600;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0; transition: opacity var(--pk-fast); }
+.pk-header.pk-collapsed .pk-nav-title { opacity: 1; }
+.pk-header.pk-collapsed { border-bottom: 1px solid var(--pk-hair); }
+.pk-title { margin: 2px 0 4px; font-size: var(--pk-t-large); font-weight: 700; letter-spacing: -.5px; line-height: 1.15;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pk-subtitle { margin: -2px 0 6px; font-size: var(--pk-t-foot); color: var(--text-dim); }
+.pk-header.pk-collapsed .pk-title, .pk-header.pk-collapsed .pk-subtitle { display: none; }
+/* A top level screen (no Back, no control on the left) has no empty row above its large title: the title takes the
+   first row and the nav row's buttons sit on its line at the right, as in Android's Material top app bar (owner
+   2026-10-29: "unnecessary space above Library" in Photos). Scrolled (pk-collapsed) it is the nav row again; both are
+   one row high, so the content does not jump. A screen with Back keeps the row for Back above its title. */
+.pk-header:not(.pk-collapsed):has(> .pk-title):not(:has(.pk-back:not([hidden]), .pk-nav .pk-seg)) {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 8px; }
+.pk-header:not(.pk-collapsed):has(> .pk-title):not(:has(.pk-back:not([hidden]), .pk-nav .pk-seg)) > * { grid-column: 1 / -1; }
+.pk-header:not(.pk-collapsed):has(> .pk-title):not(:has(.pk-back:not([hidden]), .pk-nav .pk-seg)) > .pk-title {
+  grid-column: 1; grid-row: 1; margin: 0 0 4px; min-height: var(--pk-row); display: block; line-height: 1.25; font-size: min(var(--pk-t-large), 11vw); }
+.pk-header:not(.pk-collapsed):has(> .pk-title):not(:has(.pk-back:not([hidden]), .pk-nav .pk-seg)) > .pk-nav {
+  grid-column: 2; grid-row: 1; position: static; margin: 0 -8px 4px 0; }
+.pk-header:not(.pk-collapsed):has(> .pk-title):not(:has(.pk-back:not([hidden]), .pk-nav .pk-seg)) > .pk-nav > :is(.pk-grow, .pk-nav-title) { display: none; }
+
+/* back: chevron + previous screen's name, accent coloured */
+.pk-back { display: inline-flex; align-items: center; gap: 2px; height: var(--pk-row); padding: 0 8px 0 2px;
+  color: var(--accent); font-size: var(--pk-t-nav); max-width: 50%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pk-back::before { content: ""; width: 12px; height: 12px; margin: 0 6px 0 8px; border: solid currentColor;
+  border-width: 0 0 2.5px 2.5px; transform: rotate(45deg); flex: none; }
+
+/* icon button (44 x 44) and text button in a header */
+.pk-ib { width: var(--pk-row); height: var(--pk-row); display: inline-grid; place-items: center; border-radius: 50%;
+  color: var(--text); flex: none; }
+.pk-ib.pk-accent { color: var(--accent); }
+.pk-tb { min-height: 34px; height: auto; min-width: var(--pk-row); padding: 4px 14px; border-radius: var(--radius-pill); display: inline-flex;
+  align-items: center; justify-content: center; gap: 6px; font-size: calc(15px * min(var(--text-scale, 1), 1.25)); font-weight: 600;
+  background: var(--pk-raised); flex: none; }
+.pk-tb.pk-on { background: var(--accent); color: var(--accent-text); }
+
+/* ---------- search field ---------- */
+.pk-search { display: flex; align-items: center; gap: 8px; height: var(--pk-field); padding: 0 12px; margin: 4px 0 6px;
+  border-radius: var(--radius-sm); background: var(--pk-raised); color: var(--text-dim); }
+.pk-search::before { content: ""; width: 14px; height: 14px; border: 2px solid currentColor; border-radius: 50%; flex: none;
+  box-shadow: 5px 5px 0 -3.5px currentColor; margin-right: 2px; }
+.pk-search input { flex: 1; min-width: 0; background: none; border: 0; outline: 0; font-size: var(--pk-t-body); color: var(--text); }
+.pk-search input::placeholder { color: var(--text-dim); }
+
+/* ---------- bottom tab bar: icon over label, 3 to 5 tabs ---------- */
+.pk-tabbar { position: absolute; left: 0; right: 0; bottom: 0; height: var(--pk-tabbar); display: flex; z-index: 20;
+  background: var(--bg); border-top: 1px solid var(--pk-hair); }
+.pk-tabbar > button { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+  font-size: calc(11px * min(var(--text-scale, 1), 1.15)); font-weight: 600; color: var(--text-dim); min-width: 0; }   /* #185: tab labels stop at 115% (iOS keeps them fixed) */
+.pk-tabbar > button svg, .pk-tabbar > button .pk-i { width: 26px; height: 26px; }
+.pk-tabbar > button.pk-on, .pk-tabbar > button[aria-selected="true"] { color: var(--accent); }
+.pk-badge { min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--danger); color: #fff;
+  font-size: 11px; font-weight: 700; display: inline-grid; place-items: center; }
+
+/* ---------- segmented control (modes inside one screen) ---------- */
+.pk-seg { display: flex; flex-wrap: wrap; padding: 2px; gap: 2px; border-radius: 10px; background: var(--pk-raised); margin: 4px 0 8px; }
+.pk-seg > button { flex: 1 1 0; min-width: max-content; min-height: 30px; height: auto; padding: 4px 8px; border-radius: 8px; font-size: calc(13px * min(var(--text-scale, 1), 1.35)); font-weight: 600; color: var(--text-dim);
+  text-align: center; transition: background var(--pk-fast), color var(--pk-fast); }
+.pk-seg > button.pk-on { background: var(--bg); color: var(--text); box-shadow: 0 1px 3px rgba(0, 0, 0, .25); }
+
+/* ---------- lists: inset grouped sections ---------- */
+.pk-section-h { margin: 18px 4px 6px; font-size: var(--pk-t-foot); font-weight: 600; color: var(--text-dim);
+  text-transform: var(--label-transform, none); letter-spacing: .01em; }
+.pk-group { background: var(--pk-raised); border-radius: var(--radius-sm); overflow: hidden; }
+.pk-row { display: flex; align-items: center; gap: 12px; min-height: var(--pk-list-row); padding: 8px 14px; width: 100%;
+  text-align: left; position: relative; }
+.pk-group > .pk-row + .pk-row::before { content: ""; position: absolute; top: 0; right: 0; left: 14px; border-top: 1px solid var(--pk-hair); }
+.pk-row .pk-main { flex: 1; min-width: 0; }
+/* a label wraps onto a second line instead of ending in an ellipsis (scale2 2026-11-18: "Orange status bar clock" cut at
+   text 130% on Largest); words break only when one is wider than the row */
+.pk-row .pk-label { font-size: var(--pk-t-body); overflow-wrap: break-word; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.pk-row .pk-detail { font-size: var(--pk-t-foot); color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+.pk-row .pk-value { color: var(--text-dim); font-size: var(--pk-t-sub); flex: none; }
+.pk-row.pk-chev::after { content: ""; width: 8px; height: 8px; border: solid var(--text-dim); border-width: 2px 2px 0 0;
+  transform: rotate(45deg); flex: none; margin-left: 2px; }
+.pk-row.pk-danger .pk-label { color: var(--danger); }
+
+/* ---------- buttons ---------- */
+.pk-btn { min-height: 48px; height: auto; padding: 8px 22px; border-radius: var(--radius-pill); display: inline-flex; align-items: center;
+  justify-content: center; gap: 8px; font-size: var(--pk-t-head); font-weight: 600; text-align: center; background: var(--pk-raised); color: var(--text); }
+.pk-btn.pk-primary { background: var(--accent); color: var(--accent-text); }
+.pk-btn.pk-danger { color: var(--danger); }
+.pk-btn.pk-block { width: 100%; }
+.pk-btn:disabled, .pk-tb:disabled { opacity: .4; }
+.pk-link { color: var(--accent); font-weight: 600; }
+.pk-fab { position: absolute; right: var(--pk-gutter); bottom: calc(var(--pk-tabbar) + 16px); width: 56px; height: 56px;
+  border-radius: 18px; display: grid; place-items: center; background: var(--accent); color: var(--accent-text);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, .35); z-index: 15; }
+.pk-app:not(.pk-has-tabs) ~ .pk-fab, .pk-fab.pk-no-tabs { bottom: 20px; }
+
+/* press feedback for everything tappable (no hover on a phone) */
+:where(.pk) :where(button, [role="button"], .pk-tap) { transition: opacity var(--pk-fast), transform var(--pk-fast); }
+:where(.pk) :where(button:active:not(:disabled), [role="button"]:active, .pk-tap:active) { opacity: .55; }
+.pk-btn:active:not(:disabled), .pk-fab:active { transform: scale(.97); opacity: .85; }
+
+/* ---------- switch ---------- */
+.pk-switch { appearance: none; -webkit-appearance: none; width: 51px; height: 31px; border-radius: 16px; background: var(--track, var(--border));
+  position: relative; flex: none; transition: background var(--pk-fast); margin: 0; }
+.pk-switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 27px; height: 27px; border-radius: 50%;
+  background: #fff; box-shadow: 0 2px 4px rgba(0, 0, 0, .3); transition: transform var(--pk-fast) var(--pk-ease); }
+.pk-switch:checked { background: var(--ok); }
+.pk-switch:checked::after { transform: translateX(20px); }
+
+/* ---------- empty, loading ---------- */
+.pk-empty { text-align: center; padding: 72px 32px; color: var(--text-dim); font-size: var(--pk-t-sub); line-height: 1.45; }
+.pk-empty .pk-i, .pk-empty svg { width: 52px; height: 52px; opacity: .5; margin-bottom: 10px; }
+.pk-empty b { display: block; color: var(--text); font-size: var(--pk-t-title); font-weight: 700; margin-bottom: 6px; }
+.pk-empty .pk-btn { margin-top: 18px; }
+.pk-spin { width: 28px; height: 28px; margin: 56px auto; border-radius: 50%; border: 3px solid var(--pk-hair);
+  border-top-color: var(--accent); animation: pk-spin 1s linear infinite; }
+@keyframes pk-spin { to { transform: rotate(360deg); } }
+.pk-skel { background: linear-gradient(90deg, var(--pk-raised), var(--surface), var(--pk-raised)); background-size: 200% 100%;
+  animation: pk-skel 1.4s ease infinite; border-radius: 8px; }
+@keyframes pk-skel { to { background-position: -200% 0; } }
+
+/* ---------- bottom sheet (PK.sheet) ---------- */
+.pk-sheet-bg { position: fixed; inset: 0; z-index: 100; background: rgba(0, 0, 0, .5); opacity: 0; transition: opacity var(--pk-med); }
+.pk-sheet-bg.pk-open { opacity: 1; }
+.pk-sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 101; max-height: 92%; display: flex; flex-direction: column;
+  background: var(--surface); border-radius: var(--radius-lg, 22px) var(--radius-lg, 22px) 0 0; padding: 6px 0 16px;
+  transform: translateY(100%); transition: transform var(--pk-med) var(--pk-ease); touch-action: none; }
+.pk-sheet.pk-open { transform: none; }
+.pk-sheet .pk-grabber { width: 36px; height: 5px; border-radius: 3px; background: var(--text-dim); opacity: .45; margin: 4px auto 6px; flex: none; }
+.pk-sheet .pk-sheet-h { display: flex; align-items: center; min-height: var(--pk-row); padding: 0 8px; flex: none; }
+.pk-sheet .pk-sheet-h h2 { flex: 1; margin: 0; text-align: center; font-size: var(--pk-t-nav); font-weight: 600; }
+.pk-sheet .pk-sheet-body { overflow-y: auto; padding: 0 var(--pk-gutter); touch-action: pan-y; overscroll-behavior: contain; }
+/* action sheet: a list of choices + Cancel (PK.actions) */
+.pk-actions .pk-row { justify-content: center; font-size: var(--pk-t-head); }
+.pk-actions .pk-row.pk-menu { justify-content: flex-start; font-size: var(--pk-t-body); }
+.pk-actions .pk-row.pk-menu.pk-danger .pk-label, .pk-actions .pk-row.pk-menu.pk-danger .pk-i { color: var(--danger); }
+.pk-search.pk-field-only::before { display: none; }
+.pk-actions .pk-row.pk-danger { color: var(--danger); }
+
+/* ---------- toast (PK.toast) ---------- */
+.pk-toast { position: fixed; left: 50%; bottom: calc(var(--pk-tabbar) + 18px); transform: translate(-50%, 12px); z-index: 120;
+  max-width: calc(100% - 40px); padding: 11px 18px; border-radius: var(--radius-pill); background: var(--text); color: var(--bg);
+  font-size: var(--pk-t-sub); font-weight: 600; opacity: 0; pointer-events: none;
+  transition: opacity var(--pk-fast), transform var(--pk-fast) var(--pk-ease); }
+.pk-toast.pk-open { opacity: 1; transform: translate(-50%, 0); }
+.pk-toast.pk-has-action { display: flex; align-items: center; gap: 14px; padding-right: 8px; pointer-events: auto; }
+.pk-toast .pk-toast-act { color: var(--accent); font-weight: 700; padding: 6px 10px; margin: -6px 0; border-radius: var(--radius-pill); }
+
+/* ---------- pushed screens (PK.push): slide in from the right, back slides out ---------- */
+.pk-screen { position: absolute; inset: 0; background: var(--bg); display: flex; flex-direction: column; z-index: 30;
+  transform: translateX(100%); transition: transform var(--pk-med) var(--pk-ease); }
+.pk-screen.pk-open { transform: none; }
+
+/* Reduce motion: the OS query, or html[data-rm="1"] (app-kit.js sets it from the shell's Reduce motion setting, #146).
+   Nothing slides: transitions are off, and sheets, pushed screens and toasts cross-fade in 150 ms instead. Not
+   "transition-duration: 1ms" (style.css:1084 says why: every element got a 1 ms transition). */
+html[data-rm="1"]:where(.pk) *, html[data-rm="1"]:where(.pk) *::before, html[data-rm="1"]:where(.pk) *::after {
+  transition: none !important; animation-duration: 1ms !important; animation-iteration-count: 1 !important; }
+html[data-rm="1"] :is(.pk-sheet, .pk-screen) { transform: none; opacity: 0; visibility: hidden; transition: opacity 150ms, visibility 0s 150ms !important; }
+html[data-rm="1"] :is(.pk-sheet, .pk-screen).pk-open { opacity: 1; visibility: visible; transition: opacity 150ms !important; }
+html[data-rm="1"] .pk-toast, html[data-rm="1"] .pk-toast.pk-open { transform: translate(-50%, 0); transition: opacity 150ms !important; }
+html[data-rm="1"] .pk-sheet-bg { transition: opacity 150ms !important; }
+@media (prefers-reduced-motion: reduce) {
+  :where(.pk) *, :where(.pk) *::before, :where(.pk) *::after { transition: none !important; animation-duration: 1ms !important; animation-iteration-count: 1 !important; }
+  :is(.pk-sheet, .pk-screen) { transform: none; opacity: 0; visibility: hidden; transition: opacity 150ms, visibility 0s 150ms !important; }
+  :is(.pk-sheet, .pk-screen).pk-open { opacity: 1; visibility: visible; transition: opacity 150ms !important; }
+  .pk-toast, .pk-toast.pk-open { transform: translate(-50%, 0); transition: opacity 150ms !important; }
+  .pk-sheet-bg { transition: opacity 150ms !important; }
+}
+/* 44 px to touch (ui lane, 2026-11-07): the header text buttons (34 px) and the segmented control's buttons (30 px)
+   keep their look and get an invisible hit box, centred, never smaller than the button (the shell's #523 pattern). */
+:where(.pk-tb, .pk-seg > button) { position: relative; }
+:where(.pk-tb, .pk-seg > button)::before { content: ""; position: absolute;
+  top: min(0px, calc(50% - 22px)); bottom: min(0px, calc(50% - 22px)); left: min(0px, calc(50% - 22px)); right: min(0px, calc(50% - 22px)); }

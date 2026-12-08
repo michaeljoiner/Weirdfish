@@ -1,0 +1,16 @@
+[Unit]
+StartLimitIntervalSec=0
+Description=Night light: warm screen colors through hyprsunset (Hyprland CTM, done by the display hardware)
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+# shell/nightlight.mjs writes TEMP (kelvin) here
+EnvironmentFile=-%h/.local/share/phone/nightlight.env
+ExecStart=/usr/bin/hyprsunset -t ${TEMP}
+Restart=on-failure
+RestartSec=5
+# Never give up after a crash loop (no start limit: the default 5 starts in 10 s would leave it dead until
+# reboot, #80), but back off to 30 s between tries while it keeps failing.
+RestartSteps=5
+RestartMaxDelaySec=30

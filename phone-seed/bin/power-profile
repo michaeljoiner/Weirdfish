@@ -1,0 +1,187 @@
+#!/bin/sh
+# Power profile and charge limit helper (Settings > Battery, shell/idled.py).
+#   power-profile saver      cap CPU big/prime max frequency and GPU max, dim to 40 percent
+#   power-profile normal     lift the caps, restore the brightness saver took away
+#   power-profile thermal L B P G  thermal caps in percent of the maximum for A510, A710, X2 and the GPU
+#                            (phone-thermald), or thermal N with N 0..3 (fixed presets): extra caps on top
+#                            of saver; the lower cap of saver and thermal wins on every cluster
+#   power-profile status     print the current caps and the charge limit knob
+#   power-profile charge N   set the charge end threshold (80 to 100); needs the battmgr knob
+#   power-profile charge status
+# The sysfs files are made writable for group input by rootfs/overlay/etc/tmpfiles.d/phone-power.conf
+# and rootfs/overlay/etc/udev/rules.d/84-phone-power.rules. Missing files are skipped silently, so
+# the script is safe on a kernel that lacks a knob.
+# The phone user's runtime dir even when root runs this (ssh, sudo): the saver and thermal state files
+# live there, and /run/user/0 would show "thermal level 0" next to caps phone-thermald set.
+if [ "$(id -u)" = 0 ]; then run=/run/user/1000; else run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}; fi
+if [ "$(id -u)" = 0 ]; then home=$(getent passwd 1000 | cut -d: -f6); else home=$HOME; fi   # settings.json's owner
+BAT=/sys/class/power_supply/qcom-battmgr-bat
+# percent of the policy maximum, per cluster (policy0 A510 stays free: it is the cheap core)
+LITTLE_PCT=100
+BIG_PCT=60       # policy4, 3x A710
+PRIME_PCT=40     # policy7, X2
+GPU_PCT=50
+SAVER_HZ=60            # panel refresh while saving (kernel #66+ offers 60, 90 and 120 Hz)
+
+# highest value in the list "$1" that is <= "$2"
+pick_le() { echo $1 | tr ' ' '\n' | awk -v l="$2" '$1+0<=l+0 && $1+0>m {m=$1+0} END{if (m) print m}'; }
+
+cap_policy() {   # policy percent
+  p=/sys/devices/system/cpu/cpufreq/policy$1
+  [ -w "$p/scaling_max_freq" ] || return 0
+  max=$(cat "$p/cpuinfo_max_freq")
+  if [ "$2" -ge 100 ]; then
+    echo "$max" > "$p/scaling_max_freq"
+  else
+    f=$(pick_le "$(cat "$p/scaling_available_frequencies" 2>/dev/null)" $((max * $2 / 100)))
+    [ -n "$f" ] && echo "$f" > "$p/scaling_max_freq"
+  fi
+}
+
+cap_gpu() {      # percent
+  for d in /sys/class/devfreq/*gpu*; do
+    [ -w "$d/max_freq" ] || continue
+    avail=$(cat "$d/available_frequencies" 2>/dev/null)
+    top=$(echo $avail | tr ' ' '\n' | sort -n | tail -1)
+    if [ "$1" -ge 100 ]; then
+      echo "$top" > "$d/max_freq"
+    else
+      f=$(pick_le "$avail" $((top * $1 / 100)))
+      [ -n "$f" ] && echo "$f" > "$d/max_freq"
+    fi
+  done
+}
+
+# Thermal levels: percent of the policy maximum per cluster, GPU percent. Level 0 is no cap.
+# A510 stays near full because it is the cheap core; the A710 and X2 clusters and the GPU take the cut.
+SAVER_FILE=$run/phone-saver-on
+LEVEL_FILE=$run/phone-thermal-level
+thermal_pcts() {   # prints: little big prime gpu; $1 is a preset 0..3 or "L B P G" percents
+  case "$1" in
+    *" "*) echo "$1" ;;
+    1) echo "100 80 70 75" ;;
+    2) echo "100 60 45 50" ;;
+    3) echo "80 40 30 30" ;;
+    *) echo "100 100 100 100" ;;
+  esac
+}
+min2() { [ "$1" -le "$2" ] && echo "$1" || echo "$2"; }
+
+# Apply the lower of the saver caps and the thermal caps. Saver on means the saver numbers above.
+# Panel refresh for the saver, runtime only: ~/.local/share/phone/display.lua keeps the owner's choice (else the default in
+# hypr/display.lua).
+# $run/phone-refresh holds the override; shell/rotate.py reads it too, so a rotation keeps it.
+saved_hz() { grep -ho 'refresh = [0-9]*' "$home/.local/share/phone/display.lua" "$home/phone/hypr/display.lua" 2>/dev/null | head -1 | grep -o '[0-9]*$'; }
+set_hz() {   # HZ: switch now, keeping the live scale and rotation; no-op if the mode is not offered
+  export XDG_RUNTIME_DIR="$run"
+  [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] || export HYPRLAND_INSTANCE_SIGNATURE=$(ls -t "$run/hypr" 2>/dev/null | head -1)
+  mon=$(hyprctl -j monitors 2>/dev/null) || return 1
+  printf '%s' "$mon" | jq -e --arg m "1080x2412@$1.00Hz" '.[0].availableModes | index($m)' >/dev/null 2>&1 || return 1
+  sc=$(printf '%s' "$mon" | jq -r '.[0].scale'); tf=$(printf '%s' "$mon" | jq -r '.[0].transform')
+  hyprctl eval "hl.monitor({ output = \"DSI-1\", mode = \"1080x2412@$1\", position = \"0x0\", scale = \"$sc\", transform = $tf })" >/dev/null 2>&1
+  echo "$1" > "$run/phone-modeset" 2>/dev/null || true   # phone-idled: the panel is back at the mode's rate (#357)
+}
+
+apply_caps() {
+  lvl=$(cat "$LEVEL_FILE" 2>/dev/null); lvl=${lvl:-0}
+  set -- $(thermal_pcts "$lvl")
+  tl=$1; tb=$2; tp=$3; tg=$4
+  if [ -e "$SAVER_FILE" ]; then
+    tl=$(min2 $tl $LITTLE_PCT); tb=$(min2 $tb $BIG_PCT); tp=$(min2 $tp $PRIME_PCT); tg=$(min2 $tg $GPU_PCT)
+  fi
+  cap_policy 0 $tl; cap_policy 4 $tb; cap_policy 7 $tp; cap_gpu $tg
+}
+
+# Brightness in percent of the panel's normal maximum, DBV 3515 (#376): levels above it are the
+# high brightness range (panel 0004 exposes max_brightness 4095), so percent never maps into it.
+bright_norm() {
+  _bm=$(brightnessctl -m -c backlight 2>/dev/null | cut -d, -f5)
+  case "$_bm" in ''|*[!0-9]*|0) echo 3515 ;; *) [ "$_bm" -lt 3515 ] && echo "$_bm" || echo 3515 ;; esac
+}
+bright_pct() {
+  _br=$(brightnessctl -m -c backlight 2>/dev/null | cut -d, -f3); _bn=$(bright_norm)
+  case "$_br" in ''|*[!0-9]*) return 0 ;; esac
+  _bp=$(( (_br * 100 + _bn / 2) / _bn )); [ "$_bp" -gt 100 ] && _bp=100; echo "$_bp"
+}
+bright_set_pct() {
+  _bn=$(bright_norm); _bl=$(( ($1 * _bn + 50) / 100 )); [ "$_bl" -lt 1 ] && _bl=1
+  brightnessctl -q -c backlight set "$_bl" 2>/dev/null
+}
+
+case "$1" in
+  saver)
+    # The 40 percent dim only when saver turns on, not when it is applied again (phone-idled's "apply" after every
+    # start of the service: pushes and restarts dimmed the screen to 40 percent each time, 2026-11-18), and never
+    # with auto-brightness on (shell/autobright.py owns the level then; it would sit at 40 percent until the light
+    # changed). The boot case (no flag yet): shell/autobright.py caps the owner's restored level at 40 percent too.
+    was_on=0; [ -e "$SAVER_FILE" ] && was_on=1
+    auto=0; grep -q '"autoBrightness": *true' "$home/.local/share/phone/settings.json" 2>/dev/null && auto=1
+    : > "$SAVER_FILE"
+    apply_caps
+    if [ "$(saved_hz || echo 120)" -gt "$SAVER_HZ" ]; then
+      set_hz "$SAVER_HZ" && echo "$SAVER_HZ" > "$run/phone-refresh"   # only if the mode exists
+    fi
+    cur=$(bright_pct)
+    if [ "$was_on" = 0 ] && [ "$auto" = 0 ] && [ -n "$cur" ] && [ "$cur" -gt 40 ]; then
+      echo "$cur" > "$run/phone-saver-bright"
+      bright_set_pct 40
+    fi
+    ;;
+  normal)
+    rm -f "$SAVER_FILE"
+    apply_caps
+    if [ -e "$run/phone-refresh" ]; then
+      rm -f "$run/phone-refresh"; set_hz "$(saved_hz || echo 120)" || true
+    fi
+    if [ -r "$run/phone-saver-bright" ]; then
+      sb=$(cat "$run/phone-saver-bright")
+      case "$sb" in ''|*[!0-9]*) ;; *) [ "$sb" -le 100 ] && bright_set_pct "$sb" ;; esac
+      rm -f "$run/phone-saver-bright"
+    fi
+    ;;
+  thermal)
+    if [ $# -eq 5 ]; then   # percents: each 10..100
+      for v in "$2" "$3" "$4" "$5"; do
+        case "$v" in ''|*[!0-9]*) echo "usage: power-profile thermal 0|1|2|3 | L B P G" >&2; exit 2 ;; esac
+        [ "$v" -ge 10 ] && [ "$v" -le 100 ] || { echo "percent out of range 10..100" >&2; exit 2; }
+      done
+      if [ "$2 $3 $4 $5" = "100 100 100 100" ]; then echo 0 > "$LEVEL_FILE"; else echo "$2 $3 $4 $5" > "$LEVEL_FILE"; fi
+    else
+      case "$2" in 0|1|2|3) ;; *) echo "usage: power-profile thermal 0|1|2|3 | L B P G" >&2; exit 2 ;; esac
+      echo "$2" > "$LEVEL_FILE"
+    fi
+    apply_caps
+    ;;
+  status)
+    echo "thermal level $(cat "$LEVEL_FILE" 2>/dev/null || echo 0), saver $([ -e "$SAVER_FILE" ] && echo on || echo off)"
+    for p in 0 4 7; do
+      d=/sys/devices/system/cpu/cpufreq/policy$p
+      [ -r "$d/scaling_max_freq" ] && echo "policy$p max $(cat "$d/scaling_max_freq") of $(cat "$d/cpuinfo_max_freq")"
+    done
+    for d in /sys/class/devfreq/*gpu*; do
+      [ -r "$d/max_freq" ] && echo "gpu max $(cat "$d/max_freq")"
+    done
+    "$0" charge status
+    ;;
+  charge)
+    f=$BAT/charge_control_end_threshold
+    case "$2" in
+      status)
+        if [ -e "$f" ]; then echo "charge limit $(cat "$f")"; else echo "charge limit unsupported"; fi ;;
+      [0-9]*)
+        [ -w "$f" ] || { echo "charge limit unsupported" >&2; exit 1; }
+        n=$2; [ "$n" -lt 50 ] && n=50; [ "$n" -gt 100 ] && n=100
+        s=$BAT/charge_control_start_threshold
+        # the start threshold has to stay below the end threshold: drop it, move the end, set it
+        [ -w "$s" ] && echo 50 > "$s" 2>/dev/null
+        echo "$n" > "$f"
+        if [ -w "$s" ]; then
+          if [ "$n" -ge 100 ]; then echo 95 > "$s" 2>/dev/null; else echo $((n - 5)) > "$s" 2>/dev/null; fi
+        fi
+        ;;
+      *) echo "usage: power-profile charge N|status" >&2; exit 2 ;;
+    esac
+    ;;
+  *) echo "usage: power-profile saver|normal|thermal N|thermal L B P G|status|charge N" >&2; exit 2 ;;
+esac
+exit 0

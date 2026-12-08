@@ -1,0 +1,22 @@
+[Unit]
+Description=Clock from the PMIC RTC plus the saved offset at boot, offset saved at shutdown (issue #671)
+Documentation=file:///usr/lib/ovaltine/ovaltine-rtc-offset
+# Early, but not in the way of sysinit: it waits up to 20 s for rtc0 (rtc-pm8xxx is a module), so it is not
+# ordered before systemd-timesyncd or sysinit.target. time-set.target waits for it (timers with calendar times).
+DefaultDependencies=no
+After=systemd-udev-trigger.service local-fs.target systemd-remount-fs.service
+Before=time-set.target shutdown.target
+Wants=time-set.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+StateDirectory=phone-rtc
+ExecStart=/usr/lib/ovaltine/ovaltine-rtc-offset restore
+ExecStop=/usr/lib/ovaltine/ovaltine-rtc-offset save shutdown
+TimeoutStartSec=40
+TimeoutStopSec=10
+
+[Install]
+WantedBy=sysinit.target

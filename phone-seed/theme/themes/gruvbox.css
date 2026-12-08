@@ -1,0 +1,45 @@
+/* name: Gruvbox, mode: dark, accent: #7DAEA3 */
+:root {
+  --bg: #282828;
+  --bg-outer: #161616;
+  --surface: #333333;
+  --surface-2: #404040;
+  --surface-3: #363636;
+  --card: #2E2E2E;
+  --border: #3E3E3E;
+  --border-2: #464646;
+  --track: #3E3E3E;
+  --dot-off: #575757;
+  --text: #E4D7BF;
+  --text-dim: #B3ACA1;
+  --text-dim-2: #B7AD9B;
+  --text-dim-3: #B3AEA4;
+  --text-dim-4: #B3AEA4;
+  --text-dim-5: #B4AEA3;
+  --text-label: #C8BDA8;
+  --accent: #7DAEA3;
+  --accent-text: #282828;
+  --danger: #F09691;
+  --ok: #A9B665;
+  --tile-from: #464646;
+  --tile-to: #333333;
+  --tile-border: rgba(255, 255, 255, 0.07);
+  --bar-bg: transparent;
+  --bar-text: var(--text);
+  --bar-text-dim: var(--text-dim);
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-lg: 28px;
+  --radius-card: 24px;
+  --radius-round: 50%;
+  --radius-pill: 999px;
+  --font: "Geist", "Inter", system-ui, "Noto Sans", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono Nerd Font", ui-monospace, monospace;
+  --label-transform: none;
+  --label-tracking: 0.06em;
+  --shadow-pop: 0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --wallpaper: radial-gradient(120% 55% at 50% 110%, #42504D 0%, transparent 60%), linear-gradient(var(--bg), var(--bg));
+}

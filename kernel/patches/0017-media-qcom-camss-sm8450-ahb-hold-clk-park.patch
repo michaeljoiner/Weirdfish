@@ -1,0 +1,224 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Subject: [PATCH DEBUG 3/4] media: qcom: camss: sm8450 ahb_hold and clk_park for the hang after stream off
+
+The SoC hangs about 1 s after stream off, when the CCI runtime suspends and
+the last reference to cam_cc_cpas_ahb_clk / cam_cc_slow_ahb_clk_src (and with
+them CAM_CC_PLL0, which camss moved them onto) goes away. Two knobs, both off
+by default, both runtime writable (/sys/module/qcom_camss/parameters/):
+
+ - ahb_hold=1: at the first CSID power off, take an extra cpas_ahb reference
+   and a runtime PM reference on the TITAN_TOP genpd device and keep them until
+   remove. Mitigation; costs idle power (UNVERIFIED how much).
+ - clk_park=1: after the CSID and VFE release their clocks, set cpas_ahb,
+   cpas_fast_ahb and camnoc_axi to 19.2 MHz (XO). Downstream sets shared and
+   source clocks to rate 0 after disabling them (cam_soc_util.c
+   cam_soc_util_clk_disable). Discriminates "PLL0 turned off under a clock that
+   Linux does not own (core_ahb)" from "cpas_ahb gated with the CAMNOC busy".
+
+Applies after 0016. Step markers 0x5000 (hold taken) and 0x5001 (park).
+---
+diff --git a/drivers/media/platform/qcom/camss/camss-csid.c b/drivers/media/platform/qcom/camss/camss-csid.c
+index 05d95c6..6bf731f 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid.c
++++ b/drivers/media/platform/qcom/camss/camss-csid.c
+@@ -743,6 +743,8 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
+ 		}
+ 		camss_dbg_step(0x4001, "csid%d power off: before disable_irq", csid->id);
+ 		disable_irq(csid->irq);
++		/* before the VFE or CSID drop their cpas_ahb references */
++		camss_8450_ahb_hold(camss);
+ 		if (camss_stop_fix & BIT(2)) {
+ 			/* data path order: IFE and CAMNOC go down before the GCC AXI branches */
+ 			camss_dbg_step(0x4007, "csid%d early parent (vfe) put", csid->id);
+@@ -754,6 +756,7 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
+ 			camss_dbg_step(0x4003, "csid%d before clock disable", csid->id);
+ 			camss_disable_clocks(csid->nclocks, csid->clock);
+ 			camss_dbg_step(0x4004, "csid%d clocks off", csid->id);
++			camss_park_clocks(camss, csid->nclocks, csid->clock);
+ 		}
+ 		regulator_bulk_disable(csid->num_supplies,
+ 				       csid->supplies);
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index 83356c6..f013f78 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -1208,6 +1208,7 @@ void vfe_put(struct vfe_device *vfe)
+ 			camss_dbg_step(0x3002, "vfe%d before clock disable", vfe->id);
+ 			camss_disable_clocks(vfe->nclocks, vfe->clock);
+ 			camss_dbg_step(0x3003, "vfe%d clocks off", vfe->id);
++			camss_park_clocks(vfe->camss, vfe->nclocks, vfe->clock);
+ 		}
+ 		pm_runtime_put_sync(vfe->camss->dev);
+ 		camss_dbg_step(0x3004, "vfe%d rpm put done", vfe->id);
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index 0db91f1..d31938a 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -5731,6 +5731,25 @@ bool camss_skip_csiphy_poweroff;
+  */
+ unsigned int camss_stop_fix = 0x4;
+ unsigned int camss_stop_drain_ms = 100;
++/*
++ * SM8450 hang about 1 s after stream off, at the CCI runtime suspend, when the
++ * last reference to cam_cc_cpas_ahb_clk / cam_cc_slow_ahb_clk_src goes away
++ * (STAGE1-NOTES.md, "CPAS AHB after a stream").
++ *
++ * ahb_hold: at the first CSID power off, take an extra cpas_ahb reference and
++ *   a runtime PM reference on the TITAN_TOP genpd device, and keep both until
++ *   the driver is removed. The camera AHB clock and TITAN_TOP then never turn
++ *   off after the first stream. Costs idle power (TITAN_TOP on, the slow AHB
++ *   RCG running, PLL0 too unless clk_park moves it to XO).
++ * clk_park: after the CSID and VFE release their clocks, set cpas_ahb
++ *   (slow_ahb_clk_src), cpas_fast_ahb (fast_ahb_clk_src) and camnoc_axi back to
++ *   19.2 MHz, the XO entry of their tables. camss raises them to 80, 100 and
++ *   400 MHz from CAM_CC_PLL0, the CCI later keeps them at those rates and its
++ *   suspend turns PLL0 off. Downstream sets shared and source clocks to rate 0
++ *   (their lowest level) after disabling them.
++ */
++bool camss_ahb_hold;
++bool camss_clk_park = true;	/* default on: without it the SoC hangs after a stream (2026-10-16) */
+ 
+ static void __iomem *camss_dbg_step_map;
+ 
+@@ -5789,9 +5808,93 @@ module_param_named(stop_fix, camss_stop_fix, uint, 0644);
+ MODULE_PARM_DESC(stop_fix, "SM8450 stop fix bit mask: 1 csid halt+drain, 2 vfe flush+settle, 4 vfe put before csid clocks (default 4)");
+ module_param_named(stop_drain_ms, camss_stop_drain_ms, uint, 0644);
+ MODULE_PARM_DESC(stop_drain_ms, "Frame drain wait after the CSID halt, ms (default 100, capped at 1000)");
++module_param_named(ahb_hold, camss_ahb_hold, bool, 0644);
++MODULE_PARM_DESC(ahb_hold, "SM8450: keep cpas_ahb and TITAN_TOP on from the first stream off until remove (mitigation, costs idle power)");
++module_param_named(clk_park, camss_clk_park, bool, 0644);
++MODULE_PARM_DESC(clk_park, "SM8450: set cpas_ahb, cpas_fast_ahb and camnoc_axi to 19.2 MHz (XO) after release");
+ module_param_named(skip_csiphy_poweroff, camss_skip_csiphy_poweroff, bool, 0644);
+ MODULE_PARM_DESC(skip_csiphy_poweroff, "Skip all of csiphy_set_power(0) (leaks power)");
+ 
++/*
++ * camss_8450_ahb_hold - pin the camera AHB clock and TITAN_TOP (ahb_hold=1)
++ *
++ * Called from the CSID power off path before any CSID or VFE clock is released,
++ * so the cpas_ahb enable count never drops to zero after the first stream.
++ */
++void camss_8450_ahb_hold(struct camss *camss)
++{
++	int ret;
++
++	if (!camss_ahb_hold || camss->ahb_held || !camss->ahb_hold_clk)
++		return;
++
++	if (camss->genpd) {
++		ret = pm_runtime_resume_and_get(camss->genpd);
++		if (ret < 0) {
++			dev_err(camss->dev, "ahb_hold: TITAN_TOP get failed: %d\n", ret);
++			return;
++		}
++	}
++
++	ret = clk_prepare_enable(camss->ahb_hold_clk);
++	if (ret < 0) {
++		dev_err(camss->dev, "ahb_hold: cpas_ahb enable failed: %d\n", ret);
++		if (camss->genpd)
++			pm_runtime_put_sync(camss->genpd);
++		return;
++	}
++
++	camss->ahb_held = true;
++	camss_dbg_step(0x5000, "ahb_hold: cpas_ahb and TITAN_TOP pinned until remove");
++	dev_info(camss->dev, "ahb_hold: cpas_ahb pinned at %lu Hz\n",
++		 clk_get_rate(camss->ahb_hold_clk));
++}
++
++static void camss_8450_ahb_release(struct camss *camss)
++{
++	if (!camss->ahb_held)
++		return;
++
++	/* rmmod after a stream hung on the same edge, expect the same here */
++	clk_disable_unprepare(camss->ahb_hold_clk);
++	if (camss->genpd)
++		pm_runtime_put_sync(camss->genpd);
++	camss->ahb_held = false;
++}
++
++/*
++ * camss_park_clocks - return the PLL0 fed camera clocks to XO (clk_park=1)
++ *
++ * Runs after camss_disable_clocks(). Other consumers (the CCI) may still hold
++ * these clocks enabled; the RCG switches source while running, which is what
++ * the rate change at stream start does too.
++ */
++void camss_park_clocks(struct camss *camss, int nclocks, struct camss_clock *clock)
++{
++	static const char * const park[] = { "cpas_ahb", "cpas_fast_ahb", "camnoc_axi" };
++	unsigned long before;
++	int i, j, ret;
++
++	if (!camss_clk_park || camss->res->version != CAMSS_8450)
++		return;
++
++	for (i = 0; i < nclocks; i++) {
++		for (j = 0; j < ARRAY_SIZE(park); j++)
++			if (!strcmp(clock[i].name, park[j]))
++				break;
++		if (j == ARRAY_SIZE(park))
++			continue;
++
++		before = clk_get_rate(clock[i].clk);
++		if (before <= 19200000)
++			continue;
++
++		ret = clk_set_rate(clock[i].clk, 19200000);
++		camss_dbg_step(0x5001, "park %s: %lu -> %lu Hz (%d)", clock[i].name,
++			       before, clk_get_rate(clock[i].clk), ret);
++	}
++}
++
+ void camss_dbg_step(unsigned int step, const char *fmt, ...)
+ {
+ 	struct va_format vaf;
+@@ -5867,6 +5970,13 @@ static int camss_probe(struct platform_device *pdev)
+ 	if (ret < 0)
+ 		return ret;
+ 
++	if (camss->res->version == CAMSS_8450) {
++		/* extra handle for ahb_hold, the CSID and VFE keep their own */
++		camss->ahb_hold_clk = devm_clk_get_optional(dev, "cpas_ahb");
++		if (IS_ERR(camss->ahb_hold_clk))
++			camss->ahb_hold_clk = NULL;
++	}
++
+ 	ret = camss_configure_pd(camss);
+ 	if (ret < 0) {
+ 		dev_err(dev, "Failed to configure power domains: %d\n", ret);
+@@ -5968,6 +6078,7 @@ static void camss_remove(struct platform_device *pdev)
+ 	if (atomic_read(&camss->ref_count) == 0)
+ 		camss_delete(camss);
+ 
++	camss_8450_ahb_release(camss);
+ 	camss_genpd_cleanup(camss);
+ }
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss.h b/drivers/media/platform/qcom/camss/camss.h
+index dea722a..d2e3be5 100644
+--- a/drivers/media/platform/qcom/camss/camss.h
++++ b/drivers/media/platform/qcom/camss/camss.h
+@@ -139,6 +139,9 @@ struct camss {
+ 	struct device_link *genpd_link;
+ 	struct icc_path *icc_path[ICC_SM8250_COUNT];
+ 	const struct camss_resources *res;
++	/* SM8450 stop hang mitigation (ahb_hold), see camss.c */
++	struct clk *ahb_hold_clk;
++	bool ahb_held;
+ };
+ 
+ struct camss_camera_interface {
+@@ -198,6 +201,11 @@ extern bool camss_skip_vfe_gdsc_off;
+ extern bool camss_skip_csiphy_poweroff;
+ extern unsigned int camss_stop_fix;
+ extern unsigned int camss_stop_drain_ms;
++extern bool camss_ahb_hold;
++extern bool camss_clk_park;
++
++void camss_8450_ahb_hold(struct camss *camss);
++void camss_park_clocks(struct camss *camss, int nclocks, struct camss_clock *clock);
+ 
+ __printf(2, 3)
+ void camss_dbg_step(unsigned int step, const char *fmt, ...);

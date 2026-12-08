@@ -1,0 +1,22 @@
+#!/bin/sh
+# phone-mods [FILE|file://URI]: open the Mods app, on the import preview of FILE (a .phonemod or .json file) in the
+# owner's home (docs/MODS.md "Sharing mods"): nothing is saved before the owner taps Import in that preview.
+# Handler for mods files, application/x-phone-mod (*.phonemod; share/applications/phone-mods.desktop and
+# share/mime/packages/phone-mod.xml, linked and installed under ~/.local/share), so Files and the share sheet offer
+# "Mods" for a mods file and not for every .json. A plain .json works too: phone-mods FILE.json.
+ptok=@${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-api-header; [ -r "${ptok#@}" ] || ptok="X-Phone-Token:"   # phone-server's token (docs/API.md "Token")
+api=${PHONE_API:-http://127.0.0.1:7777}
+f=${1:-}
+case "$f" in file://*) f=$(printf %s "${f#file://}" | sed 's/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g' | xargs -0 printf '%b') ;; esac
+if [ -n "$f" ] && [ -f "$f" ]; then
+  f=$(realpath "$f")
+  body=$(jq -cn --arg p "$f" '{view: "app", app: "mods", link: ("import=" + ($p | @uri))}')
+else
+  body='{"view":"app","app":"mods"}'
+fi
+code=$(curl -H "$ptok" -s -o /dev/null -w '%{http_code}' -m 8 -X POST -H 'Content-Type: application/json' -d "$body" "$api/api/navigate")
+case "$code" in
+  2*) ;;
+  423) echo "phone-mods: the phone is locked; unlock it and open the file again" >&2; exit 1 ;;
+  *) echo "phone-mods: the phone shell did not answer (HTTP $code)" >&2; exit 1 ;;
+esac

@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<title>Agents</title>
+<link rel="stylesheet" href="/theme/fonts.css">
+<link rel="stylesheet" href="/theme/theme.css">
+<link rel="stylesheet" href="/theme/app-kit.css">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/trays.css">
+<link rel="stylesheet" href="/glass.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body class="agents-app">
+<!-- The Agents app (docs/APPS.md, "Agents app"): where the agents live since the home screen's Agents page went (owner
+     2026-11-14). It runs the shell's /chat.js, and the ids are the ones chat.js and style.css know, so the shell's rules
+     style it; app.css drops the status bar and dock offsets and sets the header to the app kit's (large title, icons
+     right). app-kit.css loads before style.css so the shell's element rules win ties with the kit's resets. -->
+<div id="app"><div id="pager"><div id="track">
+<section class="page" id="page-main">
+<div id="agentsview">
+  <div id="ag-scroll">
+    <div id="ag-top">
+      <!-- New chat and History are always one tap away; More holds the rare ones (Undo last change, Agent settings). -->
+      <header id="ag-head">
+        <h1 id="ag-title">Agents</h1>
+        <button type="button" id="ag-hist" class="round-ghost" aria-label="History">
+          <svg viewBox="0 0 24 24"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3M4.5 4.5v3.2h3.2"/><path d="M12 8v4.2l2.8 1.8"/></svg>
+        </button>
+        <button type="button" id="ag-new" class="round-ghost" aria-label="New chat">
+          <svg viewBox="0 0 24 24"><path d="M11 4.5H7A2.5 2.5 0 0 0 4.5 7v10A2.5 2.5 0 0 0 7 19.5h10a2.5 2.5 0 0 0 2.5-2.5v-4"/><path d="M17.8 3.9a1.6 1.6 0 0 1 2.3 2.3L12.5 13.8 9.5 14.5l.7-3z"/></svg>
+        </button>
+        <button type="button" id="plus-btn" class="round-ghost" aria-label="More" aria-haspopup="menu" aria-expanded="false">
+          <svg viewBox="0 0 24 24"><circle cx="5.5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="18.5" cy="12" r="1.2"/></svg>
+        </button>
+      </header>
+    </div>
+    <!-- The chat box: the field with mic (chat.js addMic puts it before Send) and Send under it, then Provider, Model and
+         Effort (board #112). Send steers while the chat runs; Stop is on the chat's "Working now" card. -->
+    <div id="ag-hero">
+      <div id="agentbar" class="hero">
+        <form id="composer" class="composer" autocomplete="off">
+          <textarea id="prompt" rows="3" enterkeyhint="send" placeholder="Ask anything" autocomplete="off" autocapitalize="sentences" aria-label="Message the agent"></textarea>
+          <button type="submit" id="send-btn" class="round-accent" aria-label="Send">
+            <svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+          </button>
+        </form>
+        <div id="ag-pick" data-n="1">
+          <button type="button" id="pick-agent" class="ag-pick-b" aria-label="Choose provider"><span class="pk-l">Provider</span><span id="pick-agent-v" class="pk-v">&nbsp;</span></button>
+          <button type="button" id="model-chip" class="ag-pick-b" aria-label="Choose model" hidden><span class="pk-l">Model</span><span id="model-chip-text" class="pk-v"></span></button>
+          <button type="button" id="pick-effort" class="ag-pick-b" aria-label="Choose effort" hidden><span class="pk-l">Effort</span><span id="pick-effort-v" class="pk-v"></span></button>
+        </div>
+      </div>
+    </div>
+    <section id="ag-use" hidden>
+      <div class="ag-label">Using the phone</div>
+      <div id="ag-use-card" class="ag-use"></div>
+    </section>
+    <section id="ag-active" hidden>
+      <div class="ag-label">Working now</div>
+      <div id="ag-active-list" class="ag-list"></div>
+    </section>
+    <section id="ag-recent" hidden>
+      <div class="ag-label-row"><div class="ag-label">Recent</div><button type="button" id="ag-undo" class="ag-link">Undo last change</button></div>
+      <div id="ag-recent-list" class="ag-list"></div>
+    </section>
+    <!-- chat.js sets data-kind: "none" (no chats yet), "free" (signed out, free models active), or "signin" (no agent ready); app.css shows the matching copy -->
+    <div id="ag-empty" class="ag-empty" data-kind="none" hidden>
+      <b class="e-none">No chats yet</b><span class="e-none">Ask anything above. Chats you start here or on your computer show up in this list.</span>
+      <b class="e-free">Not signed in · Free models active</b><span class="e-free">Ask anything above with OpenCode's free models, or sign in for full access.</span>
+      <button type="button" id="ag-signin-free" class="e-free ag-cta">Sign in to an agent</button>
+      <b class="e-signin">No agent signed in</b><span class="e-signin">Sign in to an agent in Agent settings, then ask it anything.</span>
+      <button type="button" id="ag-signin" class="e-signin ag-cta">Open Agent settings</button>
+    </div>
+  </div>
+</div>
+</section>
+</div></div></div>
+<!-- Thread view (the chat sheet) -->
+  <section id="transcript" class="sheet" aria-hidden="true">
+    <header id="tr-head">
+      <div class="grab"></div>
+      <span id="tr-logo" class="logo"></span>
+      <button type="button" id="tr-title" class="tr-title">Chat</button>
+      <input id="tr-rename" class="cfield tr-rename" type="text" maxlength="80" enterkeyhint="done" autocomplete="off" aria-label="Chat title" hidden>
+      <button type="button" id="tr-chip" class="chip" aria-label="Choose model" hidden>
+        <span id="tr-chip-text"></span><svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>
+      </button>
+      <button type="button" id="tr-list-btn" class="round-ghost" aria-label="Chats">
+        <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
+      </button>
+    </header>
+    <div id="tr-body">
+      <div id="tr-list"></div>
+      <button type="button" id="tr-new" class="newpill" hidden>New</button>
+    </div>
+    <div id="tr-homebar" class="pill-zone" aria-label="Home gesture area"></div>
+    <form id="tr-compose" class="tr-compose" autocomplete="off">
+      <textarea id="tr-input" rows="1" enterkeyhint="send" placeholder="Reply" autocomplete="off" autocapitalize="sentences" aria-label="Reply to the agent"></textarea>
+      <button type="button" id="tr-stop" class="round-accent" aria-label="Stop agent" hidden><i class="sq"></i></button>
+      <button type="submit" id="tr-send" class="round-accent" aria-label="Send">
+        <svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+      </button>
+    </form>
+  </section>
+
+  <!-- Picker sheet: agent, model, chats -->
+  <section id="csheet" aria-hidden="true">
+    <div id="cs-scrim" class="cs-scrim"></div>
+    <div id="cs-panel" class="cs-panel" role="dialog" aria-modal="true">
+      <header id="cs-head">
+        <div class="grab"></div>
+        <div id="cs-title" class="cs-title"></div>
+        <button type="button" id="cs-act" class="cs-act" hidden></button>
+      </header>
+      <div id="cs-body"></div>
+    </div>
+  </section>
+
+  <div id="undo-toast" aria-live="polite"><span id="undo-text"></span><button type="button" id="undo-btn">Undo</button></div>
+
+  <div id="popup" class="popup" hidden></div>
+<script src="/theme/app-kit.js"></script>
+<script type="module" src="main.js"></script>
+</body></html>

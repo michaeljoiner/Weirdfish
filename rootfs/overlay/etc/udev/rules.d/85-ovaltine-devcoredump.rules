@@ -1,0 +1,3 @@
+# Keep device coredumps (GPU hangs, Wi-Fi firmware crashes) past the kernel's 5-minute expiry:
+# /var/lib/ovaltine/coredumps/<time>-<driver>.bin.gz, newest 10 (kernel lane, 2026-11-01, after an IFPC fault lost its dump).
+ACTION=="add", SUBSYSTEM=="devcoredump", RUN+="/usr/lib/ovaltine/ovaltine-devcoredump %k"

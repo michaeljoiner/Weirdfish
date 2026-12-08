@@ -1,0 +1,8 @@
+# libcamera runtime configuration (docs/CAMERA.md).
+# software_isp.mode cpu: the EGL (GPU) debayer of libcamera 0.7.2 returns all-zero frames on
+# this phone (Adreno 730, mesa), the CPU debayer works (1600x1200 at 30 fps).
+---
+version: 1
+configuration:
+  software_isp:
+    mode: cpu

@@ -1,0 +1,163 @@
+#!/usr/bin/python3
+# phone-mms: a JSON bridge to mmsd-tng (org.ofono.mms on the session bus) for shell/mms.mjs (board #225).
+# mmsd-tng does the MMS work (WAP push, download from the carrier's MMSC, send); this only turns its D-Bus API into
+# one JSON object per line, so the server needs no D-Bus library and no GVariant text parser.
+#
+#   phone-mms status                      {ok, running, service, settings?}
+#   phone-mms list                        {ok, messages: [msg]}
+#   phone-mms monitor                     one line per event, until killed:
+#                                           {ev:"up"} {ev:"down"} {ev:"added", msg} {ev:"removed", path}
+#                                           {ev:"status", path, status} {ev:"send-error", path} {ev:"receive-error"}
+#   phone-mms send JSONFILE               {to:[..], subject?, parts:[{id, type, file}]} -> {ok, path}
+#   phone-mms delete PATH                 phone-mms read PATH
+#   phone-mms push FILE                   hand a WAP push (the binary SMS data, raw bytes) to mmsd-tng -> {ok}
+#   phone-mms settings [JSON]             view, or change {CarrierMMSC, MMS_APN, CarrierMMSProxy, ...}
+#   phone-mms process                     ask mmsd-tng to work through its queue now
+#
+# msg: {path, status, date (ms), sender, recipients, own, subject, attachments: [{id, type, file, offset, len}]}
+# Nothing here prints a number or a body to a log; stdout goes to the server only.
+import datetime
+import json
+import sys
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+NAME = "org.ofono.mms"
+ROOT = "/org/ofono/mms"
+SERVICE = ROOT + "/modemmanager"
+I_SVC = "org.ofono.mms.Service"
+I_MSG = "org.ofono.mms.Message"
+I_MM = "org.ofono.mms.ModemManager"
+TIMEOUT = 15000
+
+
+def out(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+
+
+def bus():
+    return Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+
+def call(b, path, iface, method, args=None, timeout=TIMEOUT):
+    return b.call_sync(NAME, path, iface, method, args, None, Gio.DBusCallFlags.NO_AUTO_START, timeout, None)
+
+
+def running(b):
+    r = b.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+                    GLib.Variant("(s)", (NAME,)), None, Gio.DBusCallFlags.NONE, 5000, None)
+    return bool(r.unpack()[0])
+
+
+def date_ms(s):
+    try:
+        return int(datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%S%z").timestamp() * 1000)
+    except (ValueError, TypeError):
+        return 0
+
+
+def msg(path, p):
+    return {
+        "path": path,
+        "status": p.get("Status", ""),
+        "date": date_ms(p.get("Date", "")),
+        "sender": p.get("Sender", ""),
+        "recipients": list(p.get("Recipients", [])),
+        "own": p.get("Modem Number", ""),
+        "subject": p.get("Subject", ""),
+        "attachments": [{"id": a[0], "type": a[1], "file": a[2], "offset": a[3], "len": a[4]}
+                        for a in p.get("Attachments", [])],
+    }
+
+
+def err(e):
+    m = getattr(e, "message", str(e))
+    return {"ok": False, "error": m.split(":")[-1].strip()[:200] if m else "failed"}
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    b = bus()
+    if cmd == "status":
+        up = running(b)
+        o = {"ok": True, "running": up, "service": False}
+        if up:
+            try:
+                call(b, SERVICE, I_SVC, "GetProperties")
+                o["service"] = True
+            except GLib.Error:
+                pass
+            try:
+                o["settings"] = call(b, ROOT, I_MM, "ViewSettings").unpack()[0]
+            except GLib.Error:
+                pass
+        return out(o)
+    if cmd == "monitor":
+        return monitor(b)
+    if not running(b):
+        return out({"ok": False, "error": "mmsd-tng is not running"})
+    try:
+        if cmd == "list":
+            r = call(b, SERVICE, I_SVC, "GetMessages").unpack()[0]
+            return out({"ok": True, "messages": [msg(p, d) for p, d in r]})
+        if cmd == "send":
+            j = json.load(open(argv[2]))
+            opts = {"smil": GLib.Variant("s", "")}
+            if j.get("subject"):
+                opts["Subject"] = GLib.Variant("s", str(j["subject"]))
+            parts = [(str(p["id"]), str(p["type"]), str(p["file"])) for p in j["parts"]]
+            args = GLib.Variant("(asva(sss))", ([str(t) for t in j["to"]], GLib.Variant("a{sv}", opts), parts))
+            r = call(b, SERVICE, I_SVC, "SendMessage", args, 30000)
+            return out({"ok": True, "path": r.unpack()[0]})
+        if cmd in ("delete", "read"):
+            call(b, argv[2], I_MSG, "Delete" if cmd == "delete" else "MarkRead")
+            return out({"ok": True})
+        if cmd == "push":
+            data = open(argv[2], "rb").read()
+            call(b, ROOT, I_MM, "PushNotify", GLib.Variant("(ay)", (data,)))
+            return out({"ok": True})
+        if cmd == "settings":
+            if len(argv) > 2:
+                j = json.loads(argv[2])
+                v = {k: GLib.Variant("b", x) if isinstance(x, bool) else GLib.Variant("s", str(x)) for k, x in j.items()}
+                call(b, ROOT, I_MM, "ChangeAllSettings", GLib.Variant("(a{sv})", (v,)))
+            return out({"ok": True, "settings": call(b, ROOT, I_MM, "ViewSettings").unpack()[0]})
+        if cmd == "process":
+            call(b, ROOT, I_MM, "ProcessMessageQueue")
+            return out({"ok": True})
+    except GLib.Error as e:
+        return out(err(e))
+    except (OSError, ValueError, KeyError, IndexError) as e:
+        return out({"ok": False, "error": type(e).__name__})
+    out({"ok": False, "error": "usage: phone-mms status|list|monitor|send|delete|read|push|settings|process"})
+    return 2
+
+
+def monitor(b):
+    loop = GLib.MainLoop()
+
+    def on_signal(_c, _sender, path, iface, name, params):
+        v = params.unpack()
+        if iface == I_SVC and name == "MessageAdded":
+            out({"ev": "added", "msg": msg(v[0], v[1])})
+        elif iface == I_SVC and name == "MessageRemoved":
+            out({"ev": "removed", "path": v[0]})
+        elif iface == I_SVC and name == "MessageSendError":
+            out({"ev": "send-error", "path": (v[0] or {}).get("MessagePath", "")})
+        elif iface == I_SVC and name == "MessageReceiveError":
+            out({"ev": "receive-error"})
+        elif iface == I_MSG and name == "PropertyChanged" and str(v[0]).lower() == "status":
+            out({"ev": "status", "path": path, "status": v[1]})
+
+    b.signal_subscribe(NAME, None, None, None, None, Gio.DBusSignalFlags.NONE, on_signal)
+    Gio.bus_watch_name_on_connection(b, NAME, Gio.BusNameWatcherFlags.NONE,
+                                     lambda *_: out({"ev": "up"}), lambda *_: out({"ev": "down"}))
+    loop.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv) or 0)

@@ -1,0 +1,271 @@
+#!/bin/bash
+# phone-waydroid-setup: install and initialise Waydroid (Android apps) on this phone.
+# Run as root (sudo). Idempotent: every step checks first, so it is safe to run again.
+#
+#   sudo phone-waydroid-setup [--gapps] [--force-init] [--no-init] [--no-subvol] [--idle-stop]
+#                             [--user NAME] [--check]
+#
+#   --gapps       use the GAPPS image (Google Play Services, about 1.3 GB) instead of VANILLA (0.9 GB)
+#   --force-init  run `waydroid init -f` again (re-downloads nothing if the cached images match)
+#   --no-init     install packages and services only, skip image download
+#   --no-subvol   keep /var/lib/waydroid inside the root subvolume (snapshots and rollbacks will
+#                 then carry the 2 GB images). Default: own btrfs subvolume @waydroid, see below.
+#   --idle-stop   also enable phone-waydroid-idle.timer (stops Android after 10 min without a window)
+#   --check       only report the kernel and system state, change nothing
+#
+# Steps marked [DOWNLOAD] fetch large files:
+#   pacman waydroid + deps          about 60 MB (waydroid, lxc, dnsmasq, python-gbinder, libgbinder)
+#   waydroid init                   system image 912 MB (VANILLA) or 1.33 GB (GAPPS),
+#                                   vendor image 148 MB (MAINLINE, includes Mesa for freedreno);
+#                                   unpacked on disk about 2.5 GB (VANILLA) to 3.5 GB (GAPPS)
+# Source of the numbers: https://ota.waydro.id/system/lineage/waydroid_arm64/ and
+# https://ota.waydro.id/vendor/waydroid_arm64/MAINLINE.json (LineageOS 20, build 2026-09-27).
+#
+# Not done here (needs the Wayland session, so it runs as the phone user): starting the session,
+# window mode, density. Use `~/phone/bin/phone-waydroid start` afterwards. Docs: docs/ANDROID-APPS.md.
+set -u
+
+GAPPS=0; FORCE=0; INIT=1; SUBVOL=1; IDLE=0; CHECK=0
+PUSER=${PHONE_USER:-${SUDO_USER:-}}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --gapps) GAPPS=1 ;;
+    --force-init) FORCE=1 ;;
+    --no-init) INIT=0 ;;
+    --no-subvol) SUBVOL=0 ;;
+    --idle-stop) IDLE=1 ;;
+    --check) CHECK=1 ;;
+    --user) PUSER=$2; shift ;;
+    -h|--help) sed -n 2,28p "$0"; exit 0 ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+[ -n "$PUSER" ] || PUSER=$(getent passwd 1000 | cut -d: -f1)
+PHOME=$(getent passwd "$PUSER" | cut -d: -f6)
+[ "$(id -u)" = 0 ] || { echo "run as root: sudo $0" >&2; exit 1; }
+[ -n "$PHOME" ] || { echo "cannot find the phone user (use --user NAME)" >&2; exit 1; }
+
+say()  { printf '\n== %s\n' "$*"; }
+ok()   { printf '  ok   %s\n' "$*"; }
+warn() { printf '  WARN %s\n' "$*"; WARNED=1; }
+WARNED=0
+
+# ---- 0. kernel and system preflight ------------------------------------------------------
+say "Preflight (kernel $(uname -r))"
+cfg=
+if [ -r /proc/config.gz ]; then cfg=$(zcat /proc/config.gz)
+elif [ -r "/boot/config-$(uname -r)" ]; then cfg=$(cat "/boot/config-$(uname -r)"); fi
+kc() {   # kc CONFIG_X: y, m, or empty
+  [ -n "$cfg" ] || return 2
+  printf '%s\n' "$cfg" | sed -n "s/^$1=\(.*\)$/\1/p"
+}
+if [ -z "$cfg" ]; then
+  warn "no /proc/config.gz: cannot check the kernel config (needs CONFIG_IKCONFIG_PROC); relying on runtime probes"
+else
+  for o in CONFIG_ANDROID_BINDER_IPC CONFIG_ANDROID_BINDERFS CONFIG_PSI CONFIG_MEMFD_CREATE CONFIG_BLK_DEV_LOOP \
+           CONFIG_VETH CONFIG_BRIDGE CONFIG_NF_TABLES CONFIG_NFT_MASQ CONFIG_NFT_NAT CONFIG_NFT_CT CONFIG_NF_NAT \
+           CONFIG_NF_CT_NETLINK CONFIG_IPV6 CONFIG_FUSE_FS CONFIG_USER_NS CONFIG_CGROUP_FREEZER CONFIG_SECCOMP_FILTER \
+           CONFIG_NETFILTER_XTABLES_LEGACY CONFIG_IP_NF_IPTABLES_LEGACY; do
+    v=$(kc $o)
+    if [ -n "$v" ]; then ok "$o=$v"; else warn "$o is not set (see docs/ANDROID-APPS.md, kernel section)"; fi
+  done
+  d=$(kc CONFIG_ANDROID_BINDER_DEVICES)
+  [ "$d" = '""' ] && ok 'CONFIG_ANDROID_BINDER_DEVICES=""  (binderfs)' || ok "CONFIG_ANDROID_BINDER_DEVICES=$d (misc devices; binderfs preferred)"
+fi
+grep -q '^psi' /proc/cmdline 2>/dev/null && ok "psi on cmdline"
+[ -r /proc/pressure/memory ] && ok "PSI present" || warn "/proc/pressure/memory missing (Android lmkd needs PSI)"
+if ! grep -qw binder /proc/filesystems 2>/dev/null && [ ! -e /dev/binder ]; then
+  warn "no binderfs and no /dev/binder: waydroid-container will fail until the kernel has binder"
+fi
+df -h /var/lib | tail -1 | awk '{print "  free space under /var/lib: " $4}'
+free_kb=$(df --output=avail -k /var/lib | tail -1)
+if [ "$INIT" = 1 ] && [ "$free_kb" -lt 7000000 ]; then
+  warn "less than 7 GB free: the image download needs about 4 GB plus the unpacked 3.5 GB; free space first"
+  [ "$CHECK" = 1 ] || { echo "stopping (not enough space)"; exit 1; }
+fi
+[ "$CHECK" = 1 ] && { say "check only, nothing changed"; exit 0; }
+
+# ---- 1. packages ------------------------------------------------------------------------
+say "Packages"
+# waydroid is in the Arch Linux ARM extra repo (1.6.3, nftables build; no AUR needed):
+# https://archlinuxarm.org/packages/aarch64/waydroid
+# pulse-native-provider must be pipewire-pulse (already used here), never pulseaudio.
+pacman -Q pipewire-pulse >/dev/null 2>&1 || pacman -S --needed --noconfirm pipewire-pulse
+# [DOWNLOAD about 60 MB]
+pacman -S --needed --noconfirm waydroid lxc dnsmasq nftables wl-clipboard android-tools python-pyclip 2>/dev/null \
+  || pacman -S --needed --noconfirm waydroid lxc dnsmasq nftables wl-clipboard android-tools
+# python-pyclip (clipboard bridge) is AUR only; try a user-side AUR build if it is missing.
+if ! pacman -Q python-pyclip >/dev/null 2>&1; then
+  if command -v git >/dev/null && command -v makepkg >/dev/null && id "$PUSER" >/dev/null 2>&1; then
+    pacman -S --needed --noconfirm base-devel git python-setuptools python-pip >/dev/null 2>&1
+    build=$(sudo -u "$PUSER" mktemp -d /tmp/pyclip.XXXXXX)
+    if sudo -u "$PUSER" git clone --depth 1 https://aur.archlinux.org/python-pyclip.git "$build/p" >/dev/null 2>&1; then
+      (cd "$build/p" && sudo -u "$PUSER" makepkg -s --noconfirm >/dev/null 2>&1) \
+        && pacman -U --noconfirm "$build"/p/python-pyclip-*.pkg.tar.* >/dev/null 2>&1
+    fi
+    rm -rf "$build"
+  fi
+  pacman -Q python-pyclip >/dev/null 2>&1 && ok "python-pyclip (clipboard bridge) built from AUR" \
+    || warn "python-pyclip not installed: Android and Wayland clipboards stay separate (optional)"
+fi
+ok "waydroid $(pacman -Q waydroid | cut -d' ' -f2)"
+
+# ---- 2. storage: own btrfs subvolume so snapshots and boot rollbacks do not carry 2 GB -----
+say "Storage for /var/lib/waydroid"
+root_fs=$(findmnt -no FSTYPE /)
+if [ "$SUBVOL" = 1 ] && [ "$root_fs" = btrfs ] && ! findmnt -rn /var/lib/waydroid >/dev/null; then
+  # The root is @ (snapshotted by snapper, swapped on rollback). A separate top-level subvolume
+  # mounted at /var/lib/waydroid keeps the Android images out of snapshots and survives rollback.
+  label=$(findmnt -no SOURCE / | sed 's/\[.*//')
+  mnt=$(mktemp -d /run/wd-top.XXXXXX)
+  if mount -o subvolid=5 "$label" "$mnt" 2>/dev/null; then
+    [ -d "$mnt/@waydroid" ] || btrfs subvolume create "$mnt/@waydroid" >/dev/null
+    chattr +C "$mnt/@waydroid" 2>/dev/null   # no copy-on-write for the big raw images
+    umount "$mnt"; rmdir "$mnt"
+    mkdir -p /var/lib/waydroid
+    if ! grep -q '/var/lib/waydroid' /etc/fstab; then
+      echo 'LABEL=ovaltine-root  /var/lib/waydroid  btrfs  rw,noatime,subvol=/@waydroid  0 0' >> /etc/fstab
+      systemctl daemon-reload
+    fi
+    mount /var/lib/waydroid && ok "@waydroid mounted on /var/lib/waydroid" || warn "could not mount @waydroid"
+  else
+    rmdir "$mnt" 2>/dev/null; warn "could not mount the btrfs top level; images stay in the root subvolume"
+  fi
+elif findmnt -rn /var/lib/waydroid >/dev/null; then ok "/var/lib/waydroid already a mount"
+else ok "root is $root_fs or --no-subvol: /var/lib/waydroid stays in /"
+fi
+
+# ---- 3. modules and sysctl -----------------------------------------------------------------
+say "Modules and sysctl"
+# Android 11+ serves /sdcard through FUSE; loop mounts the system and vendor images.
+if [ "$(kc CONFIG_FUSE_FS)" = m ]; then
+  install -d /etc/modules-load.d
+  printf 'fuse\n' > /etc/modules-load.d/phone-fuse.conf
+  modprobe fuse 2>/dev/null; ok "fuse loaded now and at boot"
+fi
+[ "$(kc CONFIG_BLK_DEV_LOOP)" = m ] && { echo loop > /etc/modules-load.d/phone-loop.conf; modprobe loop 2>/dev/null; }
+# waydroid-net needs forwarding; the package sets it when the session starts, but a persistent
+# value avoids a race with NetworkManager.
+install -d /etc/sysctl.d
+printf 'net.ipv4.ip_forward = 1\n' > /etc/sysctl.d/91-phone-waydroid.conf
+sysctl -q -p /etc/sysctl.d/91-phone-waydroid.conf 2>/dev/null; ok "ip_forward on"
+# NetworkManager must not take over the bridge Waydroid creates.
+install -d /etc/NetworkManager/conf.d
+cat > /etc/NetworkManager/conf.d/90-waydroid.conf <<'EOF'
+[keyfile]
+unmanaged-devices=interface-name:waydroid0;interface-name:veth*
+EOF
+ok "NetworkManager ignores waydroid0"
+
+# ---- 4. services ----------------------------------------------------------------------------
+say "Container service"
+# The container is a SYSTEM service (system.slice), never under the user manager's app.slice,
+# so phone-memd cannot freeze or kill it. Android's own suspend (persist.waydroid.suspend)
+# freezes it when no app is visible. Kernel OOM prefers it over the shell:
+install -d /etc/systemd/system/waydroid-container.service.d
+cat > /etc/systemd/system/waydroid-container.service.d/10-phone.conf <<'EOF'
+[Service]
+# Android is the first thing to lose if RAM runs out; the session (-900) is not.
+OOMScoreAdjust=300
+# A memory soft cap so an Android leak is slowed and reclaimed (zram) before it starves the shell.
+MemoryHigh=3G
+MemoryMax=4G
+EOF
+systemctl daemon-reload
+systemctl disable waydroid-container.service >/dev/null 2>&1; ok "waydroid-container starts on demand (phone-waydroid start, or D-Bus activation from a launch); not at boot (#143)"
+
+# ---- 5. image -------------------------------------------------------------------------------
+say "Android image"
+variant=VANILLA; [ "$GAPPS" = 1 ] && variant=GAPPS
+if [ "$INIT" = 0 ]; then ok "skipped (--no-init)"
+elif [ -f /var/lib/waydroid/waydroid.cfg ] && [ "$FORCE" = 0 ]; then
+  ok "already initialised ($(grep -E '^system_ota|^images_path' /var/lib/waydroid/waydroid.cfg | tr '\n' ' ')); use --force-init to redo"
+else
+  systemctl stop waydroid-container.service 2>/dev/null
+  # [DOWNLOAD] 0.9 GB or 1.3 GB system zip + 148 MB vendor zip, resumable only by rerunning.
+  # arm64 is detected by waydroid itself; -c/-v are the official OTA channels.
+  args=(init -s "$variant" -c https://ota.waydro.id/system -v https://ota.waydro.id/vendor)
+  [ "$FORCE" = 1 ] && args+=(-f)
+  waydroid "${args[@]}" || { echo "waydroid init failed; rerun the script to resume" >&2; exit 1; }
+  ok "image: $variant"
+fi
+systemctl start waydroid-container.service && ok "container service running" || warn "container service did not start: journalctl -u waydroid-container"
+
+# ---- 6. image properties for this phone ----------------------------------------------------
+say "Properties (/var/lib/waydroid/waydroid.cfg)"
+cfgf=/var/lib/waydroid/waydroid.cfg
+if [ -f "$cfgf" ]; then
+  setprop() {   # setprop KEY VALUE: set under [properties], replacing any old line
+    python3 - "$cfgf" "$1" "$2" <<'PY'
+import configparser, sys
+p = configparser.ConfigParser(delimiters=("=",), interpolation=None)
+p.optionxform = str
+p.read(sys.argv[1])
+if "properties" not in p: p["properties"] = {}
+p["properties"][sys.argv[2]] = sys.argv[3]
+with open(sys.argv[1], "w") as f: p.write(f)
+PY
+  }
+  # Mainline freedreno: the MAINLINE vendor image ships Mesa with the msm (freedreno) gallium
+  # driver and minigbm_gbm_mesa. These are already the arm64 defaults; written explicitly so a
+  # later `waydroid upgrade` cannot change them, and so they are easy to flip for debugging.
+  setprop ro.hardware.gralloc gbm
+  setprop ro.hardware.egl mesa
+  # Fallback if the GPU path crashes the UI (slower, always works):
+  #   ro.hardware.gralloc=default  ro.hardware.egl=swiftshader   then `waydroid upgrade --offline`
+  # Behave like a phone, not a desktop: keeps apps in portrait layout, and the build fingerprint
+  # of a real Pixel makes fewer apps refuse to run.
+  setprop ro.product.brand google
+  setprop ro.product.model "Pixel 5"
+  setprop ro.product.manufacturer Google
+  setprop ro.product.device redfin
+  setprop ro.product.name redfin
+  setprop ro.build.product redfin
+  setprop ro.build.characteristics default
+  # Density is tuned per screen after the first start (phone-waydroid density N); 320 is a sane start.
+  setprop ro.sf.lcd_density "${PHONE_WAYDROID_DENSITY:-320}"
+  waydroid upgrade --offline >/dev/null 2>&1 && ok "properties applied" || warn "waydroid upgrade --offline failed (will apply at next init)"
+  # Waydroid adds debug.stagefright.ccodec=0 when it uses gbm gralloc; that disables Codec2 and no audio
+  # decoder works. Remove it (phone-waydroid start does the same after every upgrade).
+  sed -i '/^debug.stagefright.ccodec/d' /var/lib/waydroid/waydroid_base.prop 2>/dev/null && ok "Codec2 left on (no ccodec=0)"
+else
+  warn "no waydroid.cfg yet (run without --no-init)"
+fi
+
+# ---- 7. user side: units, helper, desktop entries ------------------------------------------
+say "User units for $PUSER"
+seed="$PHOME/phone"
+udir="$PHOME/.config/systemd/user"
+if [ -d "$seed/systemd" ]; then
+  sudo -u "$PUSER" mkdir -p "$udir"
+  for u in phone-waydroid-session.service phone-waydroid-idle.service phone-waydroid-idle.timer; do
+    [ -f "$seed/systemd/$u" ] && sudo -u "$PUSER" ln -sfn "$seed/systemd/$u" "$udir/$u"
+  done
+  ok "linked phone-waydroid-* units (session unit is started on demand by phone-waydroid start)"
+  if [ "$IDLE" = 1 ]; then
+    uid=$(id -u "$PUSER")
+    sudo -u "$PUSER" XDG_RUNTIME_DIR=/run/user/$uid systemctl --user daemon-reload 2>/dev/null
+    sudo -u "$PUSER" XDG_RUNTIME_DIR=/run/user/$uid systemctl --user enable --now phone-waydroid-idle.timer 2>/dev/null \
+      && ok "idle stop timer enabled" || warn "enable it yourself: systemctl --user enable --now phone-waydroid-idle.timer"
+  fi
+else
+  warn "$seed/systemd missing: sync ~/phone first"
+fi
+# Waydroid writes ~/.local/share/applications/waydroid.<pkg>.desktop itself each time the app list
+# changes (session start, install, uninstall). The Apps grid reads that directory already.
+sudo -u "$PUSER" mkdir -p "$PHOME/.local/share/applications"
+
+say "Done"
+cat <<EOF
+Next, as $PUSER on the phone (not root), with the Hyprland session running:
+
+  ~/phone/bin/phone-waydroid start              # container + session, multi-window on; first boot takes 1 to 3 min
+  ~/phone/bin/phone-waydroid status
+  ~/phone/bin/phone-waydroid install-fdroid     # F-Droid via waydroid app install (downloads a small apk)
+  waydroid app list
+
+Then open the Apps grid: Android apps appear with their own icons (refresh within 20 s).
+EOF
+[ "$WARNED" = 1 ] && echo "There were warnings above; read them before testing."
+exit 0

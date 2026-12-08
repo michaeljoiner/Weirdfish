@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Mods
+Comment=Look at a mods file and import it
+Exec=/home/phoneuser/phone/bin/phone-mods %f
+Icon=/home/phoneuser/phone/apps/mods/icon.png
+MimeType=application/x-phone-mod;
+NoDisplay=true
+Terminal=false

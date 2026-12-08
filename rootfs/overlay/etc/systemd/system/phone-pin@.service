@@ -1,0 +1,11 @@
+[Unit]
+Description=Phone lock screen PIN check
+
+[Service]
+ExecStart=/usr/local/sbin/phone-pin serve
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+TimeoutStartSec=20
+RuntimeMaxSec=30
+Nice=5

@@ -1,0 +1,125 @@
+From: gpu2 lane <draft>
+Subject: [PATCH] drm/msm/a6xx: A730: optionally vote the first GPU level before HFI START
+
+drm/msm/a6xx: A730: optionally vote the first GPU level before HFI START
+
+On every GPU runtime resume a6xx_gmu_resume() sends the perf and bw tables,
+CORE_FW_START and START, and only then the first GX_BW_PERF_VOTE (GPU level
+plus, with the A730 BCM list, the DDR row). The downstream driver votes the
+default level and its bus level before START, which it sends from its
+hw_init equivalent.
+
+The 10T's silent resets (issue #912) end within about 20 ms of a GPU
+runtime resume followed by a devfreq step. This adds a knob, default off, that
+sends the first vote between CORE_FW_START and START, so the A/B can test
+whether the vote's place matters. HFI acks are polled, so the vote works before
+the HFI interrupt is enabled. With the knob off nothing changes.
+
+msm.a730_dcvs_before_start=1 (writable at runtime, read at each resume).
+---
+diff -ru a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c	2026-11-04 14:28:55
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c	2026-11-04 14:28:55
+@@ -180,6 +180,16 @@
+ module_param_named(a730_ifpc, a730_ifpc, bool, 0644);
+ MODULE_PARM_DESC(a730_ifpc, "Let the GMU collapse GX between frames (IFPC) on A730");
+ 
++/*
++ * On power up mainline sends H2F START and then the first GX_BW_PERF_VOTE.
++ * The downstream driver votes the default GPU level and its bus level before
++ * START. A/B knob for the silent resets that follow a GPU runtime resume
++ * (issue #912); read at each resume.
++ */
++static bool a730_dcvs_before_start;
++module_param_named(a730_dcvs_before_start, a730_dcvs_before_start, bool, 0644);
++MODULE_PARM_DESC(a730_dcvs_before_start, "A730: send the first perf and bus vote before HFI START, as downstream does");
++
+ static u32 a730_hfi_bw_word(void)
+ {
+ 	switch (READ_ONCE(a730_bw_mode)) {
+@@ -1486,6 +1496,7 @@
+ 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
+ 	struct msm_gpu *gpu = &adreno_gpu->base;
+ 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
++	bool early_vote;
+ 	int status, ret;
+ 
+ 	if (WARN(!gmu->initialized, "The GMU is not set up yet\n"))
+@@ -1545,10 +1556,21 @@
+ 	if (ret)
+ 		goto disable_irq;
+ 
+-	ret = a6xx_hfi_start(gmu, status);
++	early_vote = adreno_is_a730(adreno_gpu) && READ_ONCE(a730_dcvs_before_start);
++
++	ret = a6xx_hfi_start(gmu, status, !early_vote);
+ 	if (ret)
+ 		goto disable_irq;
+ 
++	if (early_vote) {
++		/* HFI acks are polled, so this works before the HFI interrupt is on */
++		a6xx_gmu_set_initial_freq(gpu, gmu);
++
++		ret = a6xx_hfi_send_start(gmu);
++		if (ret)
++			goto disable_irq;
++	}
++
+ 	/*
+ 	 * Turn on the GMU firmware fault interrupt after we know the boot
+ 	 * sequence is successful
+@@ -1558,7 +1580,8 @@
+ 	enable_irq(gmu->hfi_irq);
+ 
+ 	/* Set the GPU to the current freq */
+-	a6xx_gmu_set_initial_freq(gpu, gmu);
++	if (!early_vote)
++		a6xx_gmu_set_initial_freq(gpu, gmu);
+ 
+ 	return 0;
+ 
+diff -ru a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h	2026-11-04 14:28:55
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h	2026-11-04 14:28:55
+@@ -233,7 +233,8 @@
+ };
+ 
+ void a6xx_hfi_init(struct a6xx_gmu *gmu);
+-int a6xx_hfi_start(struct a6xx_gmu *gmu, int boot_state);
++int a6xx_hfi_start(struct a6xx_gmu *gmu, int boot_state, bool send_start);
++int a6xx_hfi_send_start(struct a6xx_gmu *gmu);
+ void a6xx_hfi_stop(struct a6xx_gmu *gmu);
+ int a6xx_hfi_send_prep_slumber(struct a6xx_gmu *gmu);
+ int a6xx_hfi_set_freq(struct a6xx_gmu *gmu, u32 perf_index, u32 bw_index);
+diff -ru a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+--- a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c	2026-11-04 14:28:55
++++ b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c	2026-11-04 14:28:55
+@@ -927,7 +927,7 @@
+ 		NULL, 0);
+ }
+ 
+-static int a6xx_hfi_send_start(struct a6xx_gmu *gmu)
++int a6xx_hfi_send_start(struct a6xx_gmu *gmu)
+ {
+ 	struct a6xx_hfi_msg_start msg = { 0 };
+ 
+@@ -1000,7 +1000,7 @@
+ 	return 0;
+ }
+ 
+-int a6xx_hfi_start(struct a6xx_gmu *gmu, int boot_state)
++int a6xx_hfi_start(struct a6xx_gmu *gmu, int boot_state, bool send_start)
+ {
+ 	int ret;
+ 
+@@ -1027,6 +1027,10 @@
+ 	ret = a6xx_hfi_send_core_fw_start(gmu);
+ 	if (ret)
+ 		return ret;
++
++	/* The caller sends START itself after its first perf vote */
++	if (!send_start)
++		return 0;
+ 
+ 	/*
+ 	 * Downstream driver sends this in its "a6xx_hw_init" equivalent,

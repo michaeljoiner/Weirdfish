@@ -1,0 +1,63 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Wed, 4 Nov 2026 01:25:00 -0800
+Subject: [PATCH] watchdog: gunyah: one-shot bark test without a panic
+
+Applies on top of 0130, 0138 and 0144. The bark has been armed since #152
+("bark at 3/4 of the timeout (irq) ... (as NMI)", SET_TIME accepted), but
+no boot has ever shown it delivered. The warm-then-hard silent resets
+(10-19, 10-29, 11-03 x2) printed nothing, which so far was read as "no CPU
+could take even an NMI, so a bus stall". That reading needs the bark to
+work. If Gunyah never routes SPI 0 to this VM, a plain software hang looks
+the same.
+
+Add bark_test (bool, 0600, one shot). While it is set, the next bark logs
+which CPU took it and whether it came as an NMI, pets the watchdog and
+returns instead of panicking, then clears the knob. Off (the default), the
+driver behaves as before.
+
+Test, no reset either way (owner's go, risky-lock):
+  echo 1 > /sys/module/gunyah_wdt/parameters/bark_test
+  stop systemd's pings (RuntimeWatchdogUSec=0, it stops the watchdog), open
+  /dev/watchdog0 from a script, timeout 20 s, ping once, sleep 17 s (bark
+  due at 15 s), ping, magic close, give RuntimeWatchdogUSec back (20 s).
+  dmesg: "bark test: delivered on CPU n (NMI)" = the bark works, and the
+  silent resets are hangs no CPU could report. No line = the bark never
+  arrives; fix the route (SPI number, trigger, vGIC) before reading
+  anything into the silence.
+---
+diff --git a/drivers/watchdog/gunyah_wdt.c b/drivers/watchdog/gunyah_wdt.c
+--- a/drivers/watchdog/gunyah_wdt.c
++++ b/drivers/watchdog/gunyah_wdt.c
+@@ -52,6 +52,17 @@
+ static bool gunyah_wdt_bark;
+ static bool gunyah_wdt_bark_nmi;
+ 
++/*
++ * One-shot check that the bark is delivered at all, without a reset: with
++ * bark_test set, the next bark is logged (CPU, NMI or not), pets the
++ * watchdog and returns instead of panicking, then the knob clears itself.
++ * Test: set the knob, keep the watchdog open but unpetted past 3/4 of the
++ * timeout, pet it before the bite. No log line means the bark never came.
++ */
++static bool bark_test;
++module_param(bark_test, bool, 0600);
++MODULE_PARM_DESC(bark_test, "Log the next bark and carry on instead of panicking (one shot)");
++
+ /**
+  * gunyah_error_remap() - Remap Gunyah hypervisor errors into a Linux error code
+  * @gunyah_error: Gunyah hypercall return value
+@@ -167,6 +178,12 @@
+ 
+ 	/* A full period back, so the bite does not cut the report short. */
+ 	gunyah_wdt_ping(wdd);
++	if (READ_ONCE(bark_test)) {
++		WRITE_ONCE(bark_test, false);
++		pr_emerg("gunyah-wdt: bark test: delivered on CPU %d (%s), no panic\n",
++			 raw_smp_processor_id(), in_nmi() ? "NMI" : "IRQ");
++		return IRQ_HANDLED;
++	}
+ 	pr_emerg("gunyah-wdt: bark: no ping for %u of %u s, backtraces follow\n",
+ 		 wdd->timeout / 4 * 3, wdd->timeout);
+ 	trigger_all_cpu_backtrace();
+-- 
+2.47.0

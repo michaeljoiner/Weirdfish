@@ -1,0 +1,99 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# ovaltine-macs: the factory Bluetooth and Wi-Fi addresses of this phone.
+#
+#   ovaltine-macs bt          set hci0's public address (btmgmt public-addr) while the controller is unconfigured
+#   ovaltine-macs wlan IFINDEX set that interface's address while it is down (80-ovaltine-wlan-mac.rules)
+#   ovaltine-macs check       say whether each address is found and in use; prints no address
+#
+# Where they are: the oplusdycnvbk partition ("OEMNVBK" header) holds the modem NV backup as records
+# "01 09 ff <flag> | u16 LE item | u16 LE length | data | trailer" from offset 0x224. NV 447 is the Bluetooth
+# address, NV 4678 the WLAN address, both 6 bytes least significant octet first, as BD_ADDR goes over
+# HCI: read backwards, both start with a OnePlus OUI and the WLAN address is the Bluetooth one plus 1.
+# Read forwards, NV 4678 would be a group address. Stock's bdroid.bdaddr property prints NV 447 in the
+# stored order. Layout: port/kernel/drafts/hygiene/STOCK-CONFIG-FACTS.md section 2.
+# The WCN6855 has neither address in OTP (btqca sees the NVM's placeholder address and marks the
+# controller unconfigured; ath11k makes up a new MAC every boot), and the bootloader does not fill
+# local-bd-address or local-mac-address, so userspace sets them, as postmarketOS bootmac does.
+# Fallback when the partition is missing or the record is invalid: a stable locally administered
+# address derived from /etc/machine-id (never a fixed address shared by every phone).
+set -u
+
+part() {
+	for u in /sys/class/block/*/uevent; do
+		if grep -qx 'PARTNAME=oplusdycnvbk' "$u"; then
+			echo "/dev/$(sed -n 's/^DEVNAME=//p' "$u")"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# nv ITEM: the 6-byte record as aa:bb:cc:dd:ee:ff, or nothing
+nv() {
+	dev=$(part) || return 1
+	[ "$(dd if="$dev" bs=7 count=1 2>/dev/null)" = OEMNVBK ] || return 1
+	dd if="$dev" bs=4096 count=1 2>/dev/null | od -An -v -tu1 | tr -s ' \n' '\n\n' | awk -v want="$1" '
+		NF { b[n++] = $1 }
+		END {
+			# records are not packed back to back (each carries a trailer), so scan for the header
+			for (i = 548; i + 14 <= n; i++) {	# from 0x224
+				if (b[i] != 1 || b[i + 1] != 9 || b[i + 2] != 255)
+					continue
+				if (b[i + 4] + 256 * b[i + 5] == want && b[i + 6] + 256 * b[i + 7] == 6) {
+					printf "%02x:%02x:%02x:%02x:%02x:%02x\n", b[i+13], b[i+12], b[i+11], b[i+10], b[i+9], b[i+8]
+					exit
+				}
+			}
+		}'
+}
+
+# valid ADDR: unicast, not all zero, not all ones
+valid() {
+	case "$1" in
+	??:??:??:??:??:??) ;;
+	*) return 1 ;;
+	esac
+	[ "$1" != 00:00:00:00:00:00 ] && [ "$1" != ff:ff:ff:ff:ff:ff ] || return 1
+	[ $(( 0x${1%%:*} & 1 )) -eq 0 ]
+}
+
+# fallback SALT: locally administered unicast address from the machine id
+fallback() {
+	h=$(printf '%s-%s' "$(cat /etc/machine-id 2>/dev/null)" "$1" | sha256sum | cut -c1-12)
+	first=$(( (0x$(echo "$h" | cut -c1-2) & 0xfc) | 0x02 ))
+	printf '%02x:%s:%s:%s:%s:%s\n' "$first" "$(echo "$h" | cut -c3-4)" "$(echo "$h" | cut -c5-6)" \
+		"$(echo "$h" | cut -c7-8)" "$(echo "$h" | cut -c9-10)" "$(echo "$h" | cut -c11-12)"
+}
+
+addr() {	# ITEM SALT
+	a=$(nv "$1")
+	if valid "$a"; then echo "$a"; else
+		logger -t ovaltine-macs "NV $1 not found, using the machine-id address" 2>/dev/null
+		fallback "$2"
+	fi
+}
+
+case "${1:-}" in
+bt)
+	exec btmgmt --index 0 public-addr "$(addr 447 bt)" ;;
+wlan)
+	[ -n "${2:-}" ] || exit 2
+	for i in /sys/class/net/*/ifindex; do
+		[ "$(cat "$i")" = "$2" ] && exec ip link set dev "$(basename "$(dirname "$i")")" address "$(addr 4678 wlan)"
+	done
+	exit 1 ;;
+check)
+	for x in "447 bt" "4678 wlan"; do
+		set -- $x
+		a=$(nv "$1")
+		if valid "$a"; then f=found; else f="not found"; a=; fi
+		if [ "$2" = bt ]; then cur=$(btmgmt --index 0 info 2>/dev/null | sed -n 's/^.*addr \([0-9A-Fa-f:]*\) .*/\1/p' | head -1)
+		else cur=$(cat /sys/class/net/wlp1s0/address 2>/dev/null); fi
+		cur=$(echo "$cur" | tr 'A-F' 'a-f')
+		[ -n "$a" ] && [ "$a" = "$cur" ] && use="in use" || use="not in use"
+		echo "$2: NV $1 $f, $use"
+	done ;;
+*)
+	sed -n '4,7p' "$0"; exit 2 ;;
+esac

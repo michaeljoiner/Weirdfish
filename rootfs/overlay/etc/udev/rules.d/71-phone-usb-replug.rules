@@ -1,0 +1,3 @@
+# USB gadget re-enumeration after a plug: see /usr/local/bin/phone-usb-replug (a start while the
+# oneshot runs is merged, so bursts of power_supply events cost nothing)
+ACTION=="change", SUBSYSTEM=="power_supply", KERNEL=="qcom-battmgr-usb", RUN+="/usr/bin/systemctl --no-block start phone-usb-replug.service"

@@ -1,0 +1,216 @@
+#!/usr/bin/python3
+# phone-touch: inject touch gestures through a virtual touchscreen (uinput),
+# so agents and scripts can test touch UIs: swipes, taps, long presses.
+# Coordinates are panel pixels, portrait: x 0..1079, y 0..2411 (logical
+# coordinates times the display scale). Needs root: `sudo phone-touch ...`.
+#   phone-touch --holder NAME --expect locked|unlocked|any tap X Y
+#   phone-touch ... press X Y MS                   long press
+#   phone-touch ... swipe X1 Y1 X2 Y2 [MS] [HOLD]  drag over MS ms (default 250),
+#                                                  then rest HOLD ms before lifting
+# Steps are sent at 120 Hz, like the real panel.
+# Guarded (2026-11-04, /usr/local/lib/phone-input/guard.py): refuses (exit 77) unless NAME holds phone-lock (the
+# lease tools/phone-lock writes on the phone), the owner has not touched the panel or the power key for 3 s, and
+# the phone's lock state is what --expect says; a real touch or a lock state change mid-gesture lifts the finger
+# and stops (exit 78). PHONE_LOCK_HOLDER and PHONE_INPUT_EXPECT give the flags from the environment. Every attempt
+# is logged to /var/log/phone-input.log. PHONE_TOUCH_DRYRUN=1 sends nothing (tests).
+import os
+import sys
+import time
+
+sys.path.insert(0, os.environ.get("PHONE_INPUT_LIB", "/usr/local/lib/phone-input"))
+from guard import EXIT_REFUSED, Guard, Refused, take_flags  # noqa: E402
+
+DRY = os.environ.get("PHONE_TOUCH_DRYRUN") == "1"
+if DRY:
+    class _Names:
+        def __getattr__(self, k):
+            return k
+    e = _Names()
+
+    class AbsInfo(tuple):
+        def __new__(cls, *a):
+            return tuple.__new__(cls, a)
+
+    class UInput:
+        """Records what would be sent (PHONE_TOUCH_EVENTS names a file to write them to)."""
+        def __init__(self, *a, **k):
+            self.ev = []
+
+        def write(self, *a):
+            self.ev.append(a)
+
+        def syn(self):
+            self.ev.append(("SYN",))
+
+        def close(self):
+            out = os.environ.get("PHONE_TOUCH_EVENTS")
+            if out:
+                with open(out, "w") as f:
+                    for x in self.ev:
+                        f.write(" ".join(str(v) for v in x) + "\n")
+else:
+    from evdev import AbsInfo, UInput, ecodes as e
+EXIT_ABORTED = 78
+
+W, H = 1080, 2412
+RATE = 120
+# Same axis ranges as the real panel (Synaptics TouchComm reports 8x the pixel grid),
+# plus pressure and contact size, so every layer treats it like a finger.
+SX = SY = 8
+
+
+def device():
+    caps = {
+        e.EV_KEY: [e.BTN_TOUCH],
+        e.EV_ABS: [
+            (e.ABS_X, AbsInfo(0, 0, W * SX - 1, 0, 0, 0)),
+            (e.ABS_Y, AbsInfo(0, 0, H * SY - 1, 0, 0, 0)),
+            (e.ABS_PRESSURE, AbsInfo(0, 0, 255, 0, 0, 0)),
+            (e.ABS_MT_SLOT, AbsInfo(0, 0, 9, 0, 0, 0)),
+            (e.ABS_MT_TOUCH_MAJOR, AbsInfo(0, 0, 4095, 0, 0, 0)),
+            (e.ABS_MT_TOUCH_MINOR, AbsInfo(0, 0, 4095, 0, 0, 0)),
+            (e.ABS_MT_POSITION_X, AbsInfo(0, 0, W * SX - 1, 0, 0, 0)),
+            (e.ABS_MT_POSITION_Y, AbsInfo(0, 0, H * SY - 1, 0, 0, 0)),
+            (e.ABS_MT_TRACKING_ID, AbsInfo(0, 0, 65535, 0, 0, 0)),
+            (e.ABS_MT_PRESSURE, AbsInfo(0, 0, 255, 0, 0, 0)),
+        ],
+    }
+    ui = UInput(caps, name="phone-touch", input_props=[e.INPUT_PROP_DIRECT])
+    time.sleep(0 if DRY else 0.8)    # let the compositor pick the new device up
+    return ui
+
+
+def frame(ui):
+    ui.syn()
+    time.sleep(1 / RATE)
+
+
+def grant():
+    """Count as a finger for phone-osk (phone-shell's touch reader only watches the real panel), so a
+    field tapped here shows the keyboard like a real tap (docs/KEYBOARD.md, touch grant)."""
+    try:
+        uid = int(os.environ.get("PHONE_UID", "1000"))
+        path = f"/run/user/{uid}/phone-osk-grant"
+        with open(path, "w") as f:
+            f.write(f"{time.monotonic():.3f}")
+        os.chown(path, uid, uid)
+    except OSError:
+        pass
+
+
+def down(ui, x, y):
+    grant()
+    ui.write(e.EV_ABS, e.ABS_MT_SLOT, 0)
+    ui.write(e.EV_ABS, e.ABS_MT_TRACKING_ID, int(time.time() * 1000) & 0xFFFF)
+    ui.write(e.EV_ABS, e.ABS_MT_TOUCH_MAJOR, 40)
+    ui.write(e.EV_ABS, e.ABS_MT_TOUCH_MINOR, 30)
+    ui.write(e.EV_ABS, e.ABS_MT_PRESSURE, 60)
+    ui.write(e.EV_ABS, e.ABS_PRESSURE, 60)
+    move(ui, x, y)
+    ui.write(e.EV_KEY, e.BTN_TOUCH, 1)
+    frame(ui)
+
+
+def move(ui, x, y):
+    x = max(0, min(W * SX - 1, int(x * SX)))
+    y = max(0, min(H * SY - 1, int(y * SY)))
+    ui.write(e.EV_ABS, e.ABS_MT_POSITION_X, x)
+    ui.write(e.EV_ABS, e.ABS_MT_POSITION_Y, y)
+    ui.write(e.EV_ABS, e.ABS_X, x)
+    ui.write(e.EV_ABS, e.ABS_Y, y)
+
+
+def up(ui):
+    grant()
+    ui.write(e.EV_ABS, e.ABS_MT_TRACKING_ID, -1)
+    ui.write(e.EV_ABS, e.ABS_PRESSURE, 0)
+    ui.write(e.EV_KEY, e.BTN_TOUCH, 0)
+    frame(ui)
+
+
+def wait(g, ms):
+    """Sleep ms, checking the guard every 10 ms; False if it says stop."""
+    end = time.monotonic() + ms / 1000
+    while time.monotonic() < end:
+        if not g.still_ok():
+            return False
+        time.sleep(min(0.01, max(0, end - time.monotonic())))
+    return g.still_ok()
+
+
+def main(argv):
+    holder, expect, argv = take_flags(argv)
+    if len(argv) < 3 or argv[0] not in ("tap", "press", "swipe"):
+        print("usage: phone-touch --holder NAME --expect locked|unlocked|any tap|press|swipe ...", file=sys.stderr)
+        return 2
+    cmd, n = argv[0], [float(a) for a in argv[1:]]
+    g = Guard("phone-touch", holder, expect, " ".join(argv))
+    try:
+        g.check()
+    except Refused as why:
+        print(f"phone-touch: refused: {why}", file=sys.stderr)
+        return EXIT_REFUSED
+    ui = device()
+    g.start_watch()
+    try:
+        if not g.still_ok():
+            print(f"phone-touch: stopped before the first event: {g.abort}", file=sys.stderr)
+            return EXIT_ABORTED
+        if cmd == "tap":
+            down(ui, n[0], n[1])
+            time.sleep(0.05)
+            up(ui)
+        elif cmd == "press":
+            down(ui, n[0], n[1])
+            wait(g, n[2] if len(n) > 2 else 600)
+            up(ui)
+        elif cmd == "swipe":
+            x1, y1, x2, y2 = n[:4]
+            ms = n[4] if len(n) > 4 else 250
+            hold = n[5] if len(n) > 5 else 0
+            steps = max(1, int(ms / 1000 * RATE))
+            down(ui, x1, y1)
+            for i in range(1, steps + 1):
+                if not g.still_ok():
+                    break
+                t = i / steps
+                move(ui, x1 + (x2 - x1) * t, y1 + (y2 - y1) * t)
+                frame(ui)
+            if hold and g.abort is None:
+                wait(g, hold)
+            up(ui)            # always lifted, also after an abort
+        g.done()
+        if g.abort is not None:
+            print(f"phone-touch: stopped: {g.abort}", file=sys.stderr)
+            return EXIT_ABORTED
+        # Keep the virtual device a moment after the last lift: removing it stalls Hyprland for a
+        # frame (25-51 ms), which showed as a dropped frame about 120 ms into every pager settle and
+        # made tests read 80-110 fps instead of 120 (perf lane, 2026-10-16). At 0.5 s it still fell
+        # inside every app open and close on the motion layer (one 25-51 ms frame at ~510 ms in 4 of 5,
+        # none in 5 of 5 at 2 s; media lane, 2026-11-01). The command returns TOUCH_RETURN s after the
+        # lift (0.5, as before, so callers' timing is unchanged); a child keeps the device until
+        # TOUCH_TAIL s (default 2) and removes it then, after the motion a gesture starts has ended.
+        tail = float(os.environ.get("TOUCH_TAIL", "2.0"))
+        ret = min(tail, float(os.environ.get("TOUCH_RETURN", "0.5")))
+        time.sleep(ret)
+        if tail > ret:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            if os.fork() == 0:
+                try:
+                    os.setsid()
+                    nul = os.open(os.devnull, os.O_RDWR)   # a caller reading our output must not wait for the child
+                    for fd in (0, 1, 2):
+                        os.dup2(nul, fd)
+                    time.sleep(tail - ret)
+                    ui.close()
+                finally:
+                    os._exit(0)
+            os._exit(0)          # not ui.close(): that destroys the device the child still holds
+    finally:
+        ui.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

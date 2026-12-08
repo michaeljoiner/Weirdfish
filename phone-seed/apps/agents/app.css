@@ -1,0 +1,33 @@
+/* The Agents app runs under the home status bar and over the pill strip (the frame is already that tall), so the page
+   needs none of the offsets the pager page has for them (style.css "agents full bleed"). */
+html, body, .pk, .pk body { background: var(--bg); }
+/* the kit sets a fixed 16 px body; the shell scales text with the display size */
+.pk body { font-size: calc(16px * var(--t)); }
+#app { padding-top: 0; }
+#page-main { --ag-et: calc(10px * var(--u)); --ag-eb: calc(12px * var(--u)); top: 0; bottom: 0; }
+.kb #page-main { --ag-eb: calc(12px * var(--u)); }
+/* The thread view is the whole frame, not a sheet under the status bar */
+#transcript { top: 0; border-radius: 0; }
+#tr-homebar { display: none; }
+#undo-toast { top: calc(12px * var(--u)); }
+/* Header as in every kit app: 16 px gutter, large title (32/700), icon buttons on the right (44 px) */
+#ag-head { padding: var(--pk-top) 8px 0 var(--pk-gutter); height: auto; min-height: calc(var(--pk-row) + var(--pk-top)); }
+#ag-title { font-size: var(--pk-t-large); font-weight: 700; letter-spacing: -.5px; line-height: 1.15; }
+#ag-head .round-ghost { width: var(--pk-row); height: var(--pk-row); }
+#ag-head .round-ghost svg { width: 24px; height: 24px; stroke-width: 1.8; }
+/* PK.toast at the top, where the shell's toasts show (the composer sits at the bottom) */
+.pk-toast { top: calc(12px * var(--u)); bottom: auto; }
+/* More (the header's third button) opens the menu under it (chat.js showPopup anchors it); keep the title's room. */
+#ag-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#plus-btn[aria-expanded="true"] { background: color-mix(in srgb, var(--text) 10%, transparent); }
+/* Empty states: one block, the copy chosen by data-kind (chat.js renderAgents). */
+#ag-empty[data-kind="none"] .e-signin, #ag-empty[data-kind="none"] .e-free,
+#ag-empty[data-kind="free"] .e-none, #ag-empty[data-kind="free"] .e-signin,
+#ag-empty[data-kind="signin"] .e-none, #ag-empty[data-kind="signin"] .e-free { display: none; }
+#ag-empty span { max-width: 30ch; margin: 0 auto; line-height: 1.4; }
+.ag-cta { align-self: center; min-height: 44px; margin-top: calc(10px * var(--u)); padding: 0 calc(18px * var(--u)); border: 0;
+  border-radius: var(--radius-round); background: var(--accent); color: var(--accent-text); font-size: calc(15px * var(--t)); font-weight: 600; }
+.ag-cta:active { opacity: 0.75; }
+/* The Undo link and the pickers keep 44 px or more (style.css .ag-link, .ag-pick-b 48 px). */
+/* #185: the title shares its line with the head buttons, so it stops at 125% ("Computer" fits at 200%). */
+#ag-title { font-size: calc(32px * min(var(--text-scale, 1), 1.25)); }

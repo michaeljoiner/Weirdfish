@@ -1,0 +1,134 @@
+From: media lane <draft>
+Subject: [PATCH] media: iris: do not wait for the IRQ thread with core->lock held
+
+Hung-task panic on #161 (2026-10-31 23:32:55, ttyGS0) on `rmmod qcom_iris`:
+
+  INFO: task irq/261-iris:656 blocked for more than 120 seconds.
+   mutex_lock <- iris_hfi_isr_handler <- irq_thread_fn
+  INFO: task irq/261-iris:656 is blocked on a mutex likely owned by task rmmod:13961.
+  INFO: task rmmod:13961 blocked for more than 120 seconds.
+   __synchronize_irq <- disable_irq <- iris_vpu_power_off <- iris_core_deinit <- iris_remove
+
+Every caller of iris_vpu_power_off() holds core->lock (iris_core_deinit(), iris_pm_suspend() through
+iris_hfi_pm_suspend(), the error paths of iris_core_init() and iris_hfi_pm_resume()). disable_irq() waits for
+the threaded handler, and iris_hfi_isr_handler() starts with mutex_lock(&core->lock). An interrupt that arrives
+while the lock is held (here the one the firmware raises around iris_fw_unload()) deadlocks both. The same path
+runs from iris_sys_error_handler() after a firmware crash, and the IRQ thread itself takes core->lock again
+whenever a response handler queues a command (iris_hfi_queue_cmd_write()).
+
+Mask the line with disable_irq_nosync() instead and record that the hardware is off (hw_power_on, under
+core->lock). When the IRQ thread gets the lock after a power off it leaves the registers alone and only balances
+the hard handler's disable_irq_nosync(); the line stays masked until iris_vpu_power_on(). iris_core_deinit()
+still has to wait for a thread that is reading the queues without the lock, so it calls synchronize_irq()
+after dropping core->lock and frees the queues afterwards.
+
+Built (W=1, no new warnings); not run: module unload tests reset the phone, so this is checked in a full kernel
+(rmmod is not part of the check).
+---
+ drivers/media/platform/qcom/iris/iris_core.c       | 10 ++++++++++
+ drivers/media/platform/qcom/iris/iris_core.h       |  2 ++
+ drivers/media/platform/qcom/iris/iris_hfi_common.c | 12 ++++++++++++
+ drivers/media/platform/qcom/iris/iris_vpu_common.c | 10 +++++++++-
+ 4 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_core.c b/drivers/media/platform/qcom/iris/iris_core.c
+index 8c335db..1a45ad7 100644
+--- a/drivers/media/platform/qcom/iris/iris_core.c
++++ b/drivers/media/platform/qcom/iris/iris_core.c
+@@ -22,7 +22,17 @@ void iris_core_deinit(struct iris_core *core)
+ 
+ 		if (!ret)
+ 			iris_vpu_power_off(core);
++	}
++	mutex_unlock(&core->lock);
++
++	/*
++	 * A running IRQ thread reads the queues without core->lock and may
++	 * be waiting for it: let it finish before the queues go away.
++	 */
++	synchronize_irq(core->irq);
+ 
++	mutex_lock(&core->lock);
++	if (core->state != IRIS_CORE_DEINIT) {
+ 		iris_hfi_queues_deinit(core);
+ 		core->state = IRIS_CORE_DEINIT;
+ 	}
+diff --git a/drivers/media/platform/qcom/iris/iris_core.h b/drivers/media/platform/qcom/iris/iris_core.h
+index 7f5fae9..2922780 100644
+--- a/drivers/media/platform/qcom/iris/iris_core.h
++++ b/drivers/media/platform/qcom/iris/iris_core.h
+@@ -38,6 +38,7 @@ struct qcom_ubwc_cfg_data;
+  * @dev: reference to device structure
+  * @reg_base: IO memory base address
+  * @irq: iris irq
++ * @hw_power_on: the VPU is powered and its interrupt unmasked (changed under @lock)
+  * @v4l2_dev: a holder for v4l2 device structure
+  * @vdev_dec: iris video device structure for decoder
+  * @vdev_enc: iris video device structure for encoder
+@@ -84,6 +85,7 @@ struct iris_core {
+ 	struct device				*dev;
+ 	void __iomem				*reg_base;
+ 	int					irq;
++	bool					hw_power_on;
+ 	struct v4l2_device			v4l2_dev;
+ 	struct video_device			*vdev_dec;
+ 	struct video_device			*vdev_enc;
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_common.c b/drivers/media/platform/qcom/iris/iris_hfi_common.c
+index 8769ec6..9369460 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_common.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_common.c
+@@ -105,6 +105,18 @@ irqreturn_t iris_hfi_isr_handler(int irq, void *data)
+ 		return IRQ_NONE;
+ 
+ 	mutex_lock(&core->lock);
++	if (!core->hw_power_on) {
++		/*
++		 * Powered off while this interrupt waited for the lock: the
++		 * registers are gone. Only balance iris_hfi_isr()'s
++		 * disable_irq_nosync(); iris_vpu_power_off() keeps the line
++		 * masked until the next power on.
++		 */
++		mutex_unlock(&core->lock);
++		if (!iris_vpu_watchdog(core, core->intr_status))
++			enable_irq(irq);
++		return IRQ_HANDLED;
++	}
+ 	pm_runtime_mark_last_busy(core->dev);
+ 	iris_vpu_clear_interrupt(core);
+ 	mutex_unlock(&core->lock);
+diff --git a/drivers/media/platform/qcom/iris/iris_vpu_common.c b/drivers/media/platform/qcom/iris/iris_vpu_common.c
+index e4847c1..dbd1d0d 100644
+--- a/drivers/media/platform/qcom/iris/iris_vpu_common.c
++++ b/drivers/media/platform/qcom/iris/iris_vpu_common.c
+@@ -229,15 +229,22 @@ void iris_vpu_power_off_hw(struct iris_core *core)
+ 	iris_disable_unprepare_clock(core, IRIS_HW_CLK);
+ }
+ 
++/*
++ * Called with core->lock held. The IRQ thread takes core->lock too, so do not
++ * wait for it here (disable_irq() did, and deadlocked when an interrupt came
++ * in during deinit or suspend): mask the line, and the thread, once it gets
++ * the lock, sees hw_power_on == false and leaves the hardware alone.
++ */
+ void iris_vpu_power_off(struct iris_core *core)
+ {
++	core->hw_power_on = false;
+ 	iris_opp_set_rate(core->dev, 0);
+ 	core->iris_platform_data->vpu_ops->power_off_hw(core);
+ 	core->iris_platform_data->vpu_ops->power_off_controller(core);
+ 	iris_unset_icc_bw(core);
+ 
+ 	if (!iris_vpu_watchdog(core, core->intr_status))
+-		disable_irq(core->irq);
++		disable_irq_nosync(core->irq);
+ }
+ 
+ int iris_vpu_power_on_controller(struct iris_core *core)
+@@ -487,6 +494,7 @@ int iris_vpu_power_on(struct iris_core *core)
+ 
+ 	iris_vpu_interrupt_init(core);
+ 	core->intr_status = 0;
++	core->hw_power_on = true;
+ 	enable_irq(core->irq);
+ 
+ 	return 0;

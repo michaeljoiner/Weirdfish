@@ -1,0 +1,103 @@
+/* Clock: the kit (theme/app-kit.css) gives the page, header, tab bar, lists, sheets and buttons.
+   This file keeps only the clock's own pieces: big times, wheels, timer cards, stopwatch, the ringing screen. */
+#main { flex: 1; min-height: 0; position: relative; }
+.tab { position: absolute; inset: 0; padding-top: 4px; }
+.warn { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 14px; margin-bottom: 10px; font-size: 14px; color: var(--text-dim); }
+.warn .pk-link { margin-left: 6px; }
+.pk-search.plain::before { display: none; }
+
+/* alarm rows (inside .pk-group) */
+.al { min-height: 84px; }
+.al .t { flex: 1; min-width: 0; text-align: left; padding: 4px 0; }
+.al .hm { font-size: 48px; font-weight: 300; letter-spacing: -1px; line-height: 1.05; font-variant-numeric: tabular-nums; }
+.al .hm small { font-size: 20px; font-weight: 400; margin-left: 4px; letter-spacing: 0; }
+.al .sub { font-size: var(--pk-t-foot); color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.al .sub em { font-style: normal; color: var(--accent); }
+.al.off .hm, .al.off .sub { opacity: .45; }
+
+/* wheels: scroll-snap columns */
+.wheels { position: relative; display: flex; justify-content: center; gap: 6px; height: 220px; margin: 8px 0 14px; }
+.wheels::before { content: ""; position: absolute; left: 8px; right: 8px; top: 88px; height: 44px; border-radius: var(--radius-sm); background: var(--pk-raised); pointer-events: none; }
+.pk-sheet .wheels::before { background: var(--bg); }
+.wheel { position: relative; width: 78px; height: 220px; overflow-y: scroll; scroll-snap-type: y mandatory; scrollbar-width: none; overscroll-behavior: contain; touch-action: pan-y;
+  -webkit-mask-image: linear-gradient(transparent, #000 30%, #000 70%, transparent); mask-image: linear-gradient(transparent, #000 30%, #000 70%, transparent); }
+.wheel::-webkit-scrollbar { display: none; }
+.wheel div { height: 44px; line-height: 44px; text-align: center; font-size: 26px; font-variant-numeric: tabular-nums; scroll-snap-align: center; }
+.wheel .pad { scroll-snap-align: none; }
+.wheel-unit { align-self: center; z-index: 1; font-size: 15px; color: var(--text-dim); width: 34px; }
+
+/* timer */
+.chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-bottom: 18px; }
+.chips button { height: 44px; padding: 0 16px; border-radius: var(--radius-pill); background: var(--pk-raised); font-size: var(--pk-t-sub); }
+#newtimer .pk-search { margin-bottom: 14px; }
+.tm { background: var(--pk-raised); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 12px; }
+.tm .left { font-size: 52px; font-weight: 300; font-variant-numeric: tabular-nums; letter-spacing: -1px; line-height: 1.1; }
+.tm .lab { font-size: 14px; color: var(--text-dim); }
+.tm .bar { height: 4px; border-radius: 2px; background: var(--track, var(--border)); margin: 10px 0 12px; overflow: hidden; }
+.tm .bar b { display: block; height: 100%; background: var(--accent); transform-origin: 0 50%; }
+.tm .acts { display: flex; gap: 10px; }
+.tm .acts .pk-btn { flex: 1; height: 44px; background: var(--bg); }
+
+/* stopwatch */
+.sw { font-size: min(72px, 18vw); font-weight: 200; text-align: center; margin: 40px 0 30px; font-variant-numeric: tabular-nums; letter-spacing: -2px; }
+.row2 { display: flex; justify-content: space-between; padding: 0 12px 18px; }
+.round { width: 84px; height: 84px; border-radius: 50%; background: var(--pk-raised); font-size: 17px; font-weight: 600; }
+.round.go { background: var(--ok); color: #06210f; }
+.round.stop { background: var(--danger); color: #fff; }
+#laps div { display: flex; justify-content: space-between; padding: 12px 6px; border-top: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+#laps div.best { color: var(--ok); }
+#laps div.worst { color: var(--danger); }
+
+/* world clock rows (inside .pk-group) */
+.wc { min-height: 76px; }
+.wc .tm2 { font-size: 40px; font-weight: 300; font-variant-numeric: tabular-nums; letter-spacing: -1px; flex: none; }
+.wc .tm2 small { font-size: 16px; margin-left: 3px; }
+.wc .dn { width: 22px; display: grid; place-items: center; opacity: .8; flex: none; }
+.wc .dn .pk-i { width: 20px; height: 20px; }
+.wc .rm { margin-right: -10px; color: var(--text-dim); }
+.wc .pk-label { font-size: 20px; font-weight: 500; }
+
+/* sheets */
+.days { display: flex; justify-content: space-between; margin-bottom: 14px; }
+/* Bedtime (board #78) */
+.bed .pk-row { gap: 12px; }
+.bed .bt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; text-align: left; background: none; border: 0; color: inherit; font: inherit; padding: 6px 0; }
+.bed .bt .hm { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.bed .bt .sub { font-size: 13px; color: var(--text-dim); }
+.btimes { display: flex; gap: 12px; margin-bottom: 6px; }
+.btimes label { flex: 1; display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--text-dim); }
+.btimes input { min-height: 52px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--border-2, var(--border)); background: var(--pk-raised); color: var(--text); font: inherit; font-size: 22px; font-weight: 600; flex: none; }
+#b-remind button { flex: 1; min-width: 0; }
+.chips button.add { color: var(--accent); }
+.days button { width: 44px; height: 44px; border-radius: 50%; background: var(--bg); font-size: 15px; font-weight: 600; color: var(--text-dim); }
+.days button.on { background: var(--accent); color: var(--accent-text); }
+.pk-sheet .pk-search, .pk-sheet .pk-group { background: var(--bg); }
+.pk-sheet .pk-group .pk-tb { background: var(--pk-raised); }
+.pk-sheet .pk-search { margin: 0 0 12px; }
+.sbtns { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
+.sbtns .pk-btn { background: var(--bg); }
+.pk-row select { height: 44px;   /* 44 px target (#150) */ max-width: 46%; border-radius: var(--radius-sm); border: 0; background: var(--pk-raised); color: var(--text); padding: 0 12px;
+  -webkit-appearance: none; appearance: none; text-overflow: ellipsis; }
+.pk-row input[type=range] { width: 55%; height: 44px; accent-color: var(--accent); }
+.step { display: flex; align-items: center; gap: 4px; flex: none; }
+.step button { width: 44px; height: 44px; border-radius: 50%; background: var(--pk-raised); font-size: 22px; }
+.step b { min-width: 64px; text-align: center; font-weight: 600; }
+.note { color: var(--text-dim); font-size: var(--pk-t-foot); margin: 12px 4px 0; }
+#wres { margin-bottom: 8px; }
+#wres .pk-row { min-height: 48px; }
+#wres .pk-row small { color: var(--text-dim); margin-left: 8px; }
+#wres .none { padding: 24px; text-align: center; color: var(--text-dim); }
+
+/* ringing: full screen over everything */
+#ring { position: fixed; inset: 0; z-index: 200; background: var(--bg); display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 0 24px 60px;
+  opacity: 0; pointer-events: none; transition: opacity .25s; }
+#ring.on { opacity: 1; pointer-events: auto; }
+.ring-date { font-size: 20px; color: var(--text-dim); }
+.ring-time { font-size: min(96px, 24vw); font-weight: 200; letter-spacing: -3px; font-variant-numeric: tabular-nums; margin-top: auto; }
+.ring-label { font-size: 22px; color: var(--text-dim); margin: 6px 0 auto; padding-top: 4px; text-align: center; }
+.ring-btns { width: 100%; display: flex; flex-direction: column; gap: 14px; }
+.ring-btns .pk-btn { height: 64px; font-size: 20px; }
+/* #185: at large text sizes the Sound label, the menu and Play don't fit on one line. The menu and Play then move to a
+   second line on the right instead of cutting the label to "S...". At 100% they still share one line. */
+.pk-row:has(> select) { flex-wrap: wrap; justify-content: flex-start; row-gap: 8px; }   /* dropped controls sit left, under the label (#234) */
+.pk-row:has(> select) > .pk-main { flex: 1 0 auto; }

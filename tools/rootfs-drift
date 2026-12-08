@@ -1,0 +1,62 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# rootfs-drift: what the running phone has that rootfs/build-rootfs.sh would not reproduce. READ-ONLY on the
+# phone (pacman queries, systemctl list, find with -newer; no file contents are read or copied except
+# package names and versions).
+#
+#   tools/rootfs-drift            capture now, write rootfs/manifest/ and tmp/rootfs-drift/<ts>/report.txt
+#
+# Outputs:
+#   rootfs/manifest/packages-native.txt   explicitly installed repo packages (pacman -Qqen), one per line
+#   rootfs/manifest/packages-foreign.txt  explicitly or implicitly installed non-repo packages (pacman -Qm):
+#                                         "name version"; each must exist as a built .pkg in rootfs/pkgs/<name>/
+#   rootfs/manifest/units-enabled.txt     system units enabled on the phone
+#   rootfs/manifest/user-units-*.txt      the phone user's units: enabled, and linked in ~/.config/systemd/user
+#   tmp/rootfs-drift/<ts>/report.txt      paths only: changed package config files, files under /etc, /usr/local
+#                                         and /opt that no package owns and the overlay does not have.
+# Never listed, even by path: NetworkManager system-connections, /var/lib/bluetooth, ssh host keys, /root,
+# /home (the shell comes from port/phone-seed; agent logins and browser data are the owner's).
+# Run it while the owner is idle; it takes a few seconds of CPU on the phone.
+set -euo pipefail
+PORT=$(cd "$(dirname "$0")/.." && pwd)
+SSH="$PORT/tools/phone-ssh"
+TS=$(date +%Y%m%d-%H%M%S)
+M=$PORT/rootfs/manifest; R=$PORT/tmp/rootfs-drift/$TS
+mkdir -p "$M" "$R"
+# Never listed, even as a path (keys, Wi-Fi and Bluetooth secrets, accounts, persist).
+SKIP='^/persist|^/mnt/vendor|system-connections|wpa_supplicant|iwd/|/var/lib/bluetooth|ssh_host_|/etc/ssh/|/etc/(shadow|gshadow|passwd|group)-?$|pacman\.d/gnupg|private|secret|token|credential|\.key$|\.pem$|id_rsa|id_ed25519|/etc/sudoers|/etc/phone/pin'
+
+timeout 60 "$SSH" 'nice -n 19 pacman -Qqen' | sort > "$M/packages-native.txt"
+timeout 60 "$SSH" 'nice -n 19 pacman -Qm' | sort > "$M/packages-foreign.txt"
+timeout 60 "$SSH" 'systemctl list-unit-files --state=enabled --no-legend --type=service,timer,socket,path | awk "{print \$1}"' | sort > "$M/units-enabled.txt"
+# the owner's user units: enabled ones, and every unit linked into ~/.config/systemd/user (names only)
+timeout 60 "$SSH" 'systemctl --machine=$(id -nu 1000)@.host --user list-unit-files --state=enabled --no-legend 2>/dev/null | awk "{print \$1}"' | sort > "$M/user-units-enabled.txt"
+timeout 60 "$SSH" 'h=$(getent passwd 1000 | cut -d: -f6); ls $h/.config/systemd/user 2>/dev/null; for d in $h/.config/systemd/user/*.wants; do [ -d "$d" ] && for f in "$d"/*; do echo "$(basename "$d")/$(basename "$f")"; done; done' | sort > "$M/user-units-linked.txt"
+
+# Paths only. pacman -Qkk prints "backup file: <pkg>: <path> (Modification time mismatch)" etc. for changed configs.
+timeout 120 "$SSH" "SKIP='$SKIP'; "'sudo -n nice -n 19 pacman -Qkk 2>/dev/null | grep -E "^backup file|^warning" | grep -v -i -E "$SKIP" || true' \
+  | { grep -v -i -E "$SKIP" || true; } > "$R/changed-config.txt" || echo "(pacman -Qkk failed or needs sudo)" > "$R/changed-config.txt"
+timeout 180 "$SSH" "SKIP='$SKIP'; "'for d in /etc /usr/local /opt; do nice -n 19 find $d -xdev -type f 2>/dev/null; done | grep -v -i -E "$SKIP" | sudo -n nice -n 19 pacman -Qqo - 2>&1 >/dev/null | sed -n "s/^error: No package owns //p"' \
+  | { grep -v -i -E "$SKIP" || true; } | sort > "$R/unowned.txt" || true
+( cd "$PORT/rootfs/overlay" && find . -type f | sed 's#^\.##' | sort ) > "$R/overlay.txt"
+comm -23 "$R/unowned.txt" "$R/overlay.txt" > "$R/unowned-not-in-overlay.txt"
+
+missing=0
+while read -r name ver; do
+  [ -n "$name" ] || continue
+  if ! compgen -G "$PORT/rootfs/pkgs/$name/$name-$ver-*.pkg.tar.*" >/dev/null; then
+    echo "foreign package not in rootfs/pkgs: $name $ver"; missing=$((missing + 1))
+  fi
+done < "$M/packages-foreign.txt" > "$R/foreign-missing.txt"
+
+{
+  echo "rootfs drift $TS (phone vs port/rootfs inputs)"
+  echo "native packages: $(wc -l < "$M/packages-native.txt"); foreign: $(wc -l < "$M/packages-foreign.txt"); missing built foreign packages: $missing"
+  echo "changed package config files: $(wc -l < "$R/changed-config.txt")"
+  echo "unowned files not in the overlay: $(wc -l < "$R/unowned-not-in-overlay.txt")"
+  echo "enabled units: $(wc -l < "$M/units-enabled.txt")"
+  echo; echo "== foreign packages missing from rootfs/pkgs (copy the built .pkg.tar.* from the phone)"; cat "$R/foreign-missing.txt"
+  echo; echo "== changed package config files (review; move what is ours into rootfs/overlay)"; cat "$R/changed-config.txt"
+  echo; echo "== unowned files not in rootfs/overlay (review; move what is ours into rootfs/overlay)"; cat "$R/unowned-not-in-overlay.txt"
+} > "$R/report.txt"
+head -6 "$R/report.txt"; echo "report: $R/report.txt"

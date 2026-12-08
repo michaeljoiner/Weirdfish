@@ -1,0 +1,16 @@
+gnome-keyring-daemon.socket
+p11-kit-server.socket
+phone-agentd.service
+phone-gyrod.socket
+phone-idled.service
+phone-keyboard-theme.path
+phone-location-agent.service
+phone-memd.service
+phone-ocserve.service
+phone-thermald.service
+phone-waydroid-idle.timer
+pipewire-pulse.socket
+pipewire.socket
+systemd-tmpfiles-setup.service
+wireplumber.service
+xdg-user-dirs.service

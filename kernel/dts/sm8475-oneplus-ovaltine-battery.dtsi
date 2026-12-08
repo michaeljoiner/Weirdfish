@@ -1,0 +1,604 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * OnePlus 10T (ovaltine, OPLUS project 21842): ADSP, battery gauge and
+ * charger over pmic_glink. DRAFT, never built or booted.
+ *
+ * Needs in the board dts (not in this file):
+ *   #include <dt-bindings/iio/qcom,spmi-adc7-pm8350.h>   (PM8350_ADC7_* macros)
+ *   an `adsp_mem` label (the board dts already has it: 0x85700000 + 0x2800000,
+ *   stock adsp_region)
+ *
+ * Phases (see PLAN.md):
+ *   1. ADSP up + pmic-glink, qcom_battmgr reads the battery. Only the
+ *      &remoteproc_adsp and pmic-glink parts of this file matter. The
+ *      qcom,battery_charger / oplus,* nodes stay status = "disabled".
+ *   2. UCSI role switch (USB-C): see the PHASE 2 USB block at the bottom.
+ *   3. oplus_chg (out of tree) replaces qcom_battmgr; flip the three oplus
+ *      nodes to "okay".
+ *
+ * Source of every value: stock A.09 live.dts ("live.dts:N"), else senna
+ * (sm8475-realme-senna-b.dts). Values that differ from senna carry a trailing
+ * comment with the stock line and the senna value.
+ */
+
+/ {
+	/*
+	 * Stock: qcom,pmic_glink (live.dts:11653), channel PMIC_RTR_ADSP_APPS,
+	 * subsys "lpass", protection domains tms/servreg + msm/adsp/charger_pd.
+	 * Mainline pmic_glink hardcodes the channel and PDs; the PD comes from
+	 * qcom_pd_mapper (adsp_charger_pd in the sm8350 table, which sm8475 uses).
+	 * The sm8550 fallback is what qcom_battmgr keys its variant on, but
+	 * sm8450 is not in its table, so battmgr falls back to the SM8350
+	 * property layout (right for SM8450-generation firmware).
+	 * Like senna there is no orientation-gpios: stock has none either, the
+	 * ADSP reports the orientation.
+	 */
+	/*
+	 * oneplus,sm8475-pmic-glink: OnePlus's charger firmware, which leaves the
+	 * input limit, PD voltage and host mode VBUS to the AP (qcom_battmgr and
+	 * ucsi_glink select their OnePlus support by it; battmgr draft series).
+	 * #cooling-cells: the USB connector protection, switched on by the ADC_TM
+	 * trips in sm8475-oneplus-ovaltine-usb-therm.dtsi.
+	 */
+	pmic_glink: pmic-glink {
+		compatible = "oneplus,sm8475-pmic-glink",
+			     "qcom,sm8450-pmic-glink",
+			     "qcom,pmic-glink";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		#cooling-cells = <2>;
+
+		/*
+		 * USB connector thermistors and the VBUS discharge switch for the
+		 * OnePlus overheat protection in qcom_battmgr (patch 0040), which
+		 * shares this node. Stock reads the same channels (live.dts:11883)
+		 * and drives the same pin as qcom,dischg-gpio (11829).
+		 */
+		io-channels = <&pmk8350_vadc PM8350_ADC7_GPIO1_100K_PU(1)>,
+			      <&pmk8350_vadc PM8350_ADC7_GPIO2_100K_PU(1)>;
+		io-channel-names = "usb_temp_adc",
+				   "usb_supplementary_temp_adc";
+		oplus,usb-dischg-gpios = <&pm8350c_gpios 9 GPIO_ACTIVE_HIGH>;
+
+		/*
+		 * PMIC VBUS boost for USB host mode, switched through the firmware
+		 * (OEM USB property 21; stock qcom,otg_boost_src = 0).
+		 */
+		usb_otg_vbus: usb-vbus-regulator {
+			regulator-name = "usb_otg_vbus";
+			regulator-min-microvolt = <5000000>;
+			regulator-max-microvolt = <5000000>;
+		};
+
+		/* stock qcom,ucsi (live.dts:12009) with one connector, USB 2.0 only */
+		connector@0 {
+			compatible = "usb-c-connector";
+			reg = <0>;
+			power-role = "dual";
+			data-role = "dual";
+			vbus-supply = <&usb_otg_vbus>;
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					pmic_glink_hs_in: endpoint {
+						remote-endpoint = <&usb_1_dwc3_hs>;
+					};
+				};
+			};
+		};
+	};
+
+	/*
+	 * OPLUS charger, stock "qcom,battery_charger" (live.dts:11660). Disabled
+	 * until phase 3. Differences from senna (project 22624):
+	 *  - batt_capacity_mah 4800 (live.dts:11696; power_supply.txt
+	 *    CHARGE_FULL_DESIGN 4800000), vbatt_num 2 (11776, same as senna)
+	 *  - cell float/limit voltages are 30 mV higher (4465 vs 4435 etc.)
+	 *  - hot 50.0 C (11740, senna 53.0), max_chg_time 36000 s (11754)
+	 *  - warm fast-charge current 700 mA (11736-11739)
+	 * Same as senna and stock: all input currents (2000 mA charger/PD/QC,
+	 * 500 mA SDP, 1500 mA CDP, 11668-11674), thermal-mitigation (11663),
+	 * temperature break points (cold 20.0 C 11698, little cold 0 C 11707,
+	 * cool 5.0 C, little cool 12.0 C, normal 16.0 C, warm 45.0 C), gpios and
+	 * io-channels (11829-11883, same pins as senna).
+	 * Dropped, stock-only: oplus,pps_* strategy tables (11851-11881 and the
+	 * pps_charge_* child nodes, SC8571 PPS), qcom,smart_chg_bcc_support (11854).
+	 * Dropped, senna-only (not in stock A.09): recharge_after_full,
+	 * nightstandby_support, smooth_switch_v2, smart_chg_soh_support,
+	 * quick_mode_gain_support, support_usbtemp_protect_v2 with its
+	 * usbtemp_* thresholds, reserve_chg/dis_soc, aging_ffc_version. Stock
+	 * runs the older usbtemp scheme (qcom,usbtemp_change_gap 11829 area,
+	 * usbtemp_batttemp_gap 12).
+	 */
+	battery_charger: qcom,battery_charger {
+		compatible = "qcom,battery-charger";
+		status = "disabled";	/* phase 3: set "okay" (see PLAN.md) */
+		qcom,thermal-mitigation = <3000000 1500000 1000000 500000>;
+		qcom,wireless-fw-name = "idt9415.bin";
+		/* OPLUS_CHG_IC_BUCK, first instance */
+		oplus,ic_type = <0>;
+		oplus,ic_index = <0>;
+
+		oplus,chg_ops = "plat-pmic";
+		qcom,smart_charging_screenoff;
+		/*
+		 * Downstream: <1> (VOOC runs on the ADSP). Off until the AP-side
+		 * oplus,adsp-voocphy driver and the sc8571 pumps are ported: with <1>
+		 * the driver enables the ADSP VOOC engine without anything on the AP
+		 * supervising it.
+		 */
+		qcom,voocphy_support = <0>;	/* live.dts:11667 has <1>; kept 0 as on senna */
+		qcom,input_current_charger_ma = <2000>;
+		qcom,pd_input_current_charger_ma = <2000>;
+		qcom,qc_input_current_charger_ma = <2000>;
+		qcom,input_current_usb_ma = <500>;
+		qcom,input_current_cdp_ma = <1500>;
+		qcom,input_current_led_ma = <1200>;
+		qcom,input_current_led_ma_high = <1200>;
+		qcom,input_current_led_ma_warm = <1500>;
+		qcom,input_current_led_ma_normal = <2000>;
+		qcom,led_warm_bat_decidegc = <350>;
+		qcom,led_high_bat_decidegc = <370>;
+		qcom,input_current_camera_ma = <1200>;
+		qcom,input_current_vooc_led_ma_high = <2200>;
+		qcom,input_current_vooc_led_ma_warm = <3200>;
+		qcom,input_current_vooc_led_ma_normal = <3600>;
+		qcom,input_current_vooc_ma_normal = <3600>;
+		qcom,vooc_temp_bat_normal_decidegc = <350>;
+		qcom,input_current_vooc_ma_warm = <3200>;
+		qcom,vooc_temp_bat_warm_decidegc = <370>;
+		qcom,input_current_vooc_ma_high = <2200>;
+		qcom,vooc_temp_bat_hot_decidegc = <440>;
+		qcom,charger_current_vooc_ma_normal = <1800>;
+		qcom,chg_ctrl_by_calling;
+		qcom,input_current_calling_ma = <1500>;
+		qcom,overtemp_bat_decidegc = <350>;
+		qcom,iterm_disabled = <0>;
+		qcom,iterm_ma = <132>;
+		qcom,recharge-mv = <100>;
+		qcom,batt_capacity_mah = <4800>;	/* live.dts:11696, senna 5000 */
+		qcom,removed_bat_decidegc = <390>;
+		qcom,cold_bat_decidegc = <200>;
+		qcom,temp_cold_vfloat_mv = <4465>;	/* live.dts:11699, senna 4435 */
+		qcom,temp_cold_fastchg_current_ma_high = <350>;
+		qcom,temp_cold_fastchg_current_ma_low = <100>;	/* live.dts:11701, senna 200 */
+		qcom,temp_cold_fastchg_current_ma = <100>;	/* live.dts:11702, senna 200 */
+		qcom,freeze_bat_decidegc = <100>;
+		qcom,temp_freeze_fastchg_current_ma_high = <900>;	/* live.dts:11704, senna 950 */
+		qcom,temp_freeze_fastchg_current_ma_low = <350>;
+		qcom,temp_freeze_fastchg_current_ma = <350>;
+		qcom,little_cold_bat_decidegc = <0>;
+		qcom,temp_little_cold_vfloat_mv = <4465>;	/* live.dts:11708, senna 4435 */
+		qcom,temp_little_cold_fastchg_current_ma_high = <1100>;
+		qcom,temp_little_cold_fastchg_current_ma_low = <1100>;
+		qcom,temp_little_cold_fastchg_current_ma = <1100>;
+		qcom,pd_temp_little_cold_fastchg_current_ma_high = <2000>;
+		qcom,pd_temp_little_cold_fastchg_current_ma_low = <1600>;	/* live.dts:11713, senna 1500 */
+		qcom,qc_temp_little_cold_fastchg_current_ma_high = <2000>;
+		qcom,qc_temp_little_cold_fastchg_current_ma_low = <1600>;	/* live.dts:11715, senna 1500 */
+		qcom,cool_bat_decidegc = <50>;
+		qcom,temp_cool_vfloat_mv = <4465>;	/* live.dts:11717, senna 4435 */
+		qcom,temp_cool_fastchg_current_ma_high = <1100>;
+		qcom,temp_cool_fastchg_current_ma_low = <1100>;
+		qcom,pd_temp_cool_fastchg_current_ma_high = <2000>;
+		qcom,pd_temp_cool_fastchg_current_ma_low = <2000>;
+		qcom,qc_temp_cool_fastchg_current_ma_high = <2000>;
+		qcom,qc_temp_cool_fastchg_current_ma_low = <2000>;
+		qcom,little_cool_bat_decidegc = <120>;
+		qcom,temp_little_cool_vfloat_mv = <4465>;	/* live.dts:11725, senna 4435 */
+		qcom,temp_little_cool_fastchg_current_ma = <1100>;
+		qcom,pd_temp_little_cool_fastchg_current_ma = <2000>;
+		qcom,qc_temp_little_cool_fastchg_current_ma = <2000>;
+		qcom,normal_bat_decidegc = <160>;
+		qcom,temp_normal_fastchg_current_ma = <1100>;
+		qcom,temp_normal_vfloat_mv = <4465>;	/* live.dts:11731, senna 4435 */
+		qcom,pd_temp_normal_fastchg_current_ma = <2000>;
+		qcom,qc_temp_normal_fastchg_current_ma = <2000>;
+		qcom,warm_bat_decidegc = <450>;
+		qcom,temp_warm_vfloat_mv = <4130>;
+		qcom,temp_warm_fastchg_current_ma = <700>;	/* live.dts:11736, senna 1100 */
+		qcom,pd_temp_warm_fastchg_current_ma = <700>;	/* live.dts:11737, senna 1100 */
+		qcom,qc_temp_warm_fastchg_current_ma = <700>;	/* live.dts:11738, senna 1100 */
+		qcom,temp_warm_fastchg_current_ma_led_on = <300>;	/* live.dts:11739, senna 500 */
+		qcom,hot_bat_decidegc = <500>;	/* live.dts:11740, senna 530 */
+		qcom,non_standard_vfloat_mv = <3980>;
+		qcom,non_standard_fastchg_current_ma = <512>;
+		qcom,short_c_bat_cv_mv = <4330>;
+		qcom,short_c_bat_vfloat_mv = <3800>;
+		qcom,short_c_bat_fastchg_current_ma = <512>;
+		qcom,cold_vfloat_sw_limit = <4415>;	/* live.dts:11746, senna 4385 */
+		qcom,little_cold_vfloat_sw_limit = <4415>;	/* live.dts:11747, senna 4385 */
+		qcom,cool_vfloat_sw_limit = <4415>;	/* live.dts:11748, senna 4385 */
+		qcom,little_cool_vfloat_sw_limit = <4415>;	/* live.dts:11749, senna 4385 */
+		qcom,normal_vfloat_sw_limit = <4415>;	/* live.dts:11750, senna 4385 */
+		qcom,warm_vfloat_sw_limit = <4080>;
+		qcom,non_standard_vfloat_sw_limit = <3930>;
+		qcom,short_c_bat_vfloat_sw_limit = <3750>;
+		qcom,max_chg_time_sec = <36000>;	/* live.dts:11754, senna 69840 */
+		qcom,charger_hv_thr = <9900>;
+		qcom,charger_recv_thr = <9500>;
+		qcom,charger_lv_thr = <3400>;
+		qcom,vbatt_full_thr = <4465>;	/* live.dts:11758, senna 4435 */
+		qcom,vbatt_hv_thr = <4600>;
+		qcom,vfloat_step_mv = <8>;
+		qcom,non_standard_vfloat_over_sw_limit = <3990>;
+		qcom,cold_vfloat_over_sw_limit = <4475>;	/* live.dts:11762, senna 4445 */
+		qcom,little_cold_vfloat_over_sw_limit = <4475>;	/* live.dts:11763, senna 4445 */
+		qcom,cool_vfloat_over_sw_limit = <4475>;	/* live.dts:11764, senna 4445 */
+		qcom,little_cool_vfloat_over_sw_limit = <4475>;	/* live.dts:11765, senna 4445 */
+		qcom,normal_vfloat_over_sw_limit = <4475>;	/* live.dts:11766, senna 4445 */
+		qcom,warm_vfloat_over_sw_limit = <4140>;
+		qcom,vooc-high-temp = <520>;
+		qcom,vooc-normal-high-temp = <430>;
+		qcom,vooc-warm-allow-soc = <50>;
+		qcom,vooc_batt_over_high_temp = <510>;
+		qcom,vooc-warm-allow-vol = <4130>;
+		qcom,vbatt_power_off = <3300>;
+		qcom,vbatt_soc_1 = <3310>;
+		qcom,vooc_project = <9>;
+		qcom,vbatt_num = <2>;
+		qcom,ffc_support;
+		qcom,dual_ffc;
+		recharge_after_full;
+		qcom,nightstandby_support;
+		qcom,normal_vterm_hw_inc = <18>;
+		qcom,non_normal_vterm_hw_inc = <18>;
+		qcom,ff1_normal_fastchg_ma = <550>;
+		qcom,ff1_warm_fastchg_ma = <550>;
+		qcom,ffc2_normal_fastchg_ma = <350>;
+		qcom,ffc2_temp_warm_decidegc = <350>;
+		qcom,ffc2_warm_fastchg_ma = <400>;	/* live.dts:11785, senna 350 */
+		qcom,ffc2_temp_high_decidegc = <400>;
+		qcom,ffc2_temp_low_decidegc = <120>;
+		qcom,ff1_exit_step_ma = <150>;
+		qcom,ff1_warm_exit_step_ma = <150>;
+		qcom,ffc2_exit_step_ma = <150>;
+		qcom,ffc2_warm_exit_step_ma = <150>;
+		qcom,ffc_normal_vfloat_sw_limit = <4480>;	/* live.dts:11792, senna 4445 */
+		qcom,ffc_temp_normal_vfloat_mv = <4500>;
+		qcom,ffc1_temp_normal_vfloat_mv = <4500>;
+		qcom,ffc1_normal_vfloat_over_sw_limit = <4500>;
+		qcom,ffc_normal_vfloat_over_sw_limit = <4500>;
+		qcom,ffc_warm_vfloat_sw_limit = <4480>;	/* live.dts:11797, senna 4445 */
+		qcom,ffc_temp_warm_vfloat_mv = <4500>;
+		qcom,ffc_warm_vfloat_over_sw_limit = <4500>;
+		qcom,ffc2_normal_vfloat_sw_limit = <4465>;	/* live.dts:11800, senna 4440 */
+		qcom,ffc2_temp_normal_vfloat_mv = <4500>;
+		qcom,ffc2_normal_vfloat_over_sw_limit = <4500>;
+		qcom,ffc2_warm_vfloat_sw_limit = <4465>;	/* live.dts:11803, senna 4435 */
+		qcom,ffc2_temp_warm_vfloat_mv = <4500>;
+		qcom,ffc2_warm_vfloat_over_sw_limit = <4500>;
+		qcom,default_iterm_ma = <132>;
+		qcom,default_temp_normal_fastchg_current_ma = <1100>;
+		qcom,default_normal_vfloat_sw_limit = <4415>;	/* live.dts:11808, senna 4385 */
+		qcom,default_temp_normal_vfloat_mv = <4465>;	/* live.dts:11809, senna 4435 */
+		qcom,default_normal_vfloat_over_sw_limit = <4475>;	/* live.dts:11810, senna 4445 */
+		qcom,default_temp_little_cool_fastchg_current_ma = <1100>;
+		qcom,default_little_cool_vfloat_sw_limit = <4415>;	/* live.dts:11812, senna 4385 */
+		qcom,default_temp_little_cool_vfloat_mv = <4465>;	/* live.dts:11813, senna 4435 */
+		qcom,default_little_cool_vfloat_over_sw_limit = <4475>;	/* live.dts:11814, senna 4445 */
+		qcom,fg_info_package_read_support;
+		qcom,check_batt_full_by_sw;
+		qcom,external_gauge;
+		qcom,chg_ctrl_by_lcd;
+		qcom,chg_ctrl_by_vooc;
+		qcom,chg_ctrl_by_camera;
+		qcom,sw_vfloat_over_protect_enable;
+		qcom,usbtemp_batttemp_gap = <12>;
+		qcom,usbtemp_change_gap;
+		oplus,smooth_switch_v2;
+		qcom,smart_chg_soh_support;
+		oplus,quick_mode_gain_support;
+		qcom,support_usbtemp_protect_v2;
+		qcom,vbatt_pdqc_to_9v_thr = <5000>;
+		qcom,vooc_show_ui_soc_decimal;
+		qcom,ui_soc_decimal_speedmin = <20>;
+		qcom,otg_scheme = <0>;
+		qcom,otg_boost_src = <0>;
+
+		qcom,dischg-gpio = <&pm8350c_gpios 9 GPIO_ACTIVE_HIGH>;
+		qcom,otg-booster-en-gpio = <&tlmm 64 GPIO_ACTIVE_HIGH>;
+		qcom,otg-ovp-en-gpio = <&tlmm 57 GPIO_ACTIVE_HIGH>;
+		qcom,tx_ovp_en-gpio = <&tlmm 126 GPIO_ACTIVE_HIGH>;
+		qcom,tx_boost_en-gpio = <&pm8350c_gpios 4 GPIO_ACTIVE_HIGH>;
+		qcom,wrx_ovp_off-gpio = <&pm8350c_gpios 8 GPIO_ACTIVE_HIGH>;
+
+		io-channels = <&pmk8350_vadc PM8350_ADC7_GPIO1_100K_PU(1)>,
+			      <&pmk8350_vadc PM8350_ADC7_GPIO2_100K_PU(1)>,
+			      <&pmk8350_vadc PM8350_ADC7_GPIO4_100K_PU(1)>;
+		io-channel-names = "usb_temp_adc",
+				   "usb_supplementary_temp_adc",
+				   "subboard_temp_adc";
+
+		/* the driver selects these by name, none of them is "default" */
+		pinctrl-0 = <&dischg_enable>;
+		pinctrl-1 = <&dischg_disable>;
+		pinctrl-2 = <&otg_booster_en_active>;
+		pinctrl-3 = <&otg_booster_en_sleep>;
+		pinctrl-4 = <&otg_ovp_en_active>;
+		pinctrl-5 = <&otg_ovp_en_sleep>;
+		pinctrl-6 = <&usbtemp_l_gpio_default>;
+		pinctrl-7 = <&usbtemp_r_gpio_default>;
+		pinctrl-8 = <&tx_ovp_en_active>;
+		pinctrl-9 = <&tx_ovp_en_sleep>;
+		pinctrl-10 = <&tx_boost_en_active>;
+		pinctrl-11 = <&tx_boost_en_sleep>;
+		pinctrl-12 = <&wrx_ovp_off_active>;
+		pinctrl-13 = <&wrx_ovp_off_sleep>;
+		pinctrl-14 = <&subboard_temp_gpio_default>;
+		pinctrl-names = "dischg_enable", "dischg_disable",
+				"otg_booster_en_active", "otg_booster_en_sleep",
+				"otg_ovp_en_active", "otg_ovp_en_sleep",
+				"usbtemp_l_gpio_default", "usbtemp_r_gpio_default",
+				"tx_ovp_en_active", "tx_ovp_en_sleep",
+				"tx_boost_en_active", "tx_boost_en_sleep",
+				"wrx_ovp_off_active", "wrx_ovp_off_sleep",
+				"subboard_temp_gpio_default";
+	};
+
+	/*
+	 * Stock oplus,common-charge (live.dts:31025) and oplus,track-charge
+	 * (31016): equal to senna except oplus,batt-them-thr, whose last entry is
+	 * 500 (50.0 C, live.dts:31038) against senna 530.
+	 */
+	oplus_chg_comm: oplus,common-charge {
+		compatible = "oplus,common-charge";
+		status = "disabled";
+
+		io-channels = <&pmk8350_vadc PM8350_ADC7_AMUX_THM3_100K_PU(1)>;
+		io-channel-names = "pm8350_hot_pocket_therm";
+		oplus,skin_temp_chan = "pm8350_hot_pocket_therm";
+
+		oplus,check-batt-full-by-sw;
+		oplus,fv-offset-voltage-mv = <50>;
+		oplus,sw-iterm-ma = <115>;
+		oplus,full-count-sw-num = <2>;
+		oplus,batt-uv-mv = <2500>;
+		oplus,batt-ov-mv = <4950>;
+		oplus,batt-oc-ma = <6500>;
+		oplus,batt-ovd-mv = <1000>;
+		oplus,batt-curr-limit-thr-mv = <5000>;
+
+		oplus,batt-them-thr = <(-100) 0 50 120 160 400 440 500>;
+		oplus,vbatmax-mv = <0 4435 4435 4435 4435 4435 4435 4130 0>;
+		oplus,ffc-temp-thr = <120 350 400>;
+		oplus,usb-ffc-step-max = <1>;
+		oplus,usb-ffc-fv-mv = <4500>;
+		oplus,usb-ffc-fv-cutoff-mv = <4445>;
+		oplus,usb-ffc-fcc-ma = <350 400>;
+		oplus,usb-ffc-fcc-cutoff-ma = <300 350>;
+		oplus,wls-ffc-step-max = <2>;
+		oplus,wls-ffc-fv-mv = <4500 4500>;
+		oplus,wls-ffc-fv-cutoff-mv = <4445 4435>;
+		oplus,wls-ffc-icl-ma = <800 800 550 550>;
+		oplus,wls-ffc-fcc-ma = <550 550 350 350>;
+		oplus,wls-ffc-fcc-cutoff-ma = <400 400 200 200>;
+		oplus,wls-vbatdet-mv = <0 4135 4235 4335 4335 4335 4335 4030 0>;
+	};
+
+	oplus,track-charge {
+		compatible = "oplus,track-charge";
+		status = "disabled";
+		track,fast_chg_break_t_thd = <1000>;
+		track,general_chg_break_t_thd = <200>;
+		track,voocphy_type = <1>;
+		track,wired_max_power = <150000>;
+		track,wired_fast_chg_scheme = <0>;
+	};
+};
+
+/*
+ * ADSP. Stock adsp_region = 0x85700000 + 0x2800000 (already adsp_mem in the
+ * board dts, so sm8450.dtsi memory-region = <&adsp_mem> is right). The
+ * interrupts, smp2p, glink-edge "lpass" and power domains are in sm8450.dtsi.
+ * Files: the split image set from the modem partition, 25 pieces
+ * adsp.mdt + adsp.b00..b23,b25 (no b24); PLAN.md lists them.
+ * The senna path scheme is qcom/sm8475/<vendor>/<codename>/.
+ */
+&remoteproc_adsp {
+	firmware-name = "qcom/sm8475/oneplus/ovaltine/adsp.mdt";
+	status = "okay";
+};
+
+/*
+ * Charger NTCs (stock pmk8350 vadc channels, live.dts:10396, 10516-10540,
+ * identical to senna). scale-fn-type 5: the OPLUS driver applies its own NTC
+ * table to the raw voltage.
+ */
+&pmk8350_vadc {
+	/*
+	 * The thermistor pads must be off (high impedance) for the ADC to see
+	 * them, as stock's usbtemp_l/r and subboard states do. Left at their
+	 * boot state (digital input, 10 uA pull-down) the USB connector read
+	 * about 176 C (2026-10-16). The ADC is their only user, so it applies
+	 * them.
+	 */
+	/*
+	 * No qcom,scale-fn-type on the thermistor channels below: this tree reads it,
+	 * and stock's <5> (voltage) made them report stock's voltage units instead of
+	 * millidegrees (2026-10-16). Without it they use the channel table's 100k
+	 * PM7 thermistor scaling like the other thermistors here.
+	 */
+	pinctrl-names = "default";
+	pinctrl-0 = <&usbtemp_l_gpio_default>, <&usbtemp_r_gpio_default>,
+		    <&subboard_temp_gpio_default>;
+
+	channel@146 {
+		reg = <PM8350_ADC7_AMUX_THM3_100K_PU(1)>;
+		label = "pm8350_hot_pocket_therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+	};
+
+	channel@14a {
+		reg = <PM8350_ADC7_GPIO1_100K_PU(1)>;
+		label = "usb_temp_adc";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+	};
+
+	channel@14b {
+		reg = <PM8350_ADC7_GPIO2_100K_PU(1)>;
+		label = "usb_supplementary_temp_adc";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+	};
+
+	channel@14d {
+		reg = <PM8350_ADC7_GPIO4_100K_PU(1)>;
+		label = "subboard_temp_adc";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+	};
+};
+
+/*
+ * Pin states the oplus driver selects by name (none is "default", so nothing
+ * is applied before phase 3). Stock live.dts: usbtemp/subboard 10797-10815,
+ * dischg/tx_boost/wrx_ovp 10902-10960, tlmm 5295-5383. Equal to senna.
+ */
+&pm8350_gpios {
+	usbtemp_l_gpio_default: usbtemp-l-default-state {
+		pins = "gpio2";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		bias-high-impedance;
+	};
+
+	usbtemp_r_gpio_default: usbtemp-r-default-state {
+		pins = "gpio3";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		bias-high-impedance;
+	};
+
+	subboard_temp_gpio_default: subboard-temp-default-state {
+		pins = "gpio5";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		bias-high-impedance;
+	};
+};
+
+&pm8350c_gpios {
+	tx_boost_en_active: tx-boost-en-active-state {
+		pins = "gpio4";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		output-high;
+		bias-disable;
+		power-source = <1>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
+	};
+
+	tx_boost_en_sleep: tx-boost-en-sleep-state {
+		pins = "gpio4";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		output-low;
+		bias-disable;
+		power-source = <1>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
+	};
+
+	wrx_ovp_off_active: wrx-ovp-off-active-state {
+		pins = "gpio8";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		output-high;
+		bias-disable;
+		power-source = <0>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
+	};
+
+	wrx_ovp_off_sleep: wrx-ovp-off-sleep-state {
+		pins = "gpio8";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		output-low;
+		bias-disable;
+		power-source = <0>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
+	};
+
+	dischg_enable: dischg-enable-state {
+		pins = "gpio9";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		output-high;
+		bias-disable;
+		power-source = <0>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+	};
+
+	dischg_disable: dischg-disable-state {
+		pins = "gpio9";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		output-low;
+		bias-disable;
+		power-source = <0>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+	};
+};
+
+&tlmm {
+	otg_ovp_en_active: otg-ovp-en-active-state {
+		pins = "gpio57";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		output-high;
+	};
+
+	otg_ovp_en_sleep: otg-ovp-en-sleep-state {
+		pins = "gpio57";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		output-low;
+	};
+
+	otg_booster_en_active: otg-booster-en-active-state {
+		pins = "gpio64";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		output-high;
+	};
+
+	otg_booster_en_sleep: otg-booster-en-sleep-state {
+		pins = "gpio64";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		output-low;
+	};
+
+	tx_ovp_en_active: tx-ovp-en-active-state {
+		pins = "gpio126";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-high;
+	};
+
+	tx_ovp_en_sleep: tx-ovp-en-sleep-state {
+		pins = "gpio126";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
+};
+
+/*
+ * USB role switch (UCSI over pmic-glink), enabled 2026-10-16 (kernel #81,
+ * issue #183): the connector's port@0 is linked to usb_1_dwc3_hs (both
+ * directions, dtc needs the full graph) and &usb_1 in the board dts is
+ * dr_mode "otg" with role-switch-default-mode "peripheral". UCSI's role
+ * changes reach dwc3-qcom's pre_set_role, which clears the VBUS override on
+ * an unplug and sets it again on a plug, so the gadget sees the disconnect
+ * and enumerates again (before, with dr_mode peripheral, the override stayed
+ * on and the gadget stuck in "default" after an unplug).
+ */

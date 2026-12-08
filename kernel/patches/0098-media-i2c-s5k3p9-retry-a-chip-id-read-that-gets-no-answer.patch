@@ -1,0 +1,102 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 19:10:00 -0700
+Subject: [PATCH] media: i2c: s5k3p9: power cycle and retry a chip ID read that gets no answer
+
+When udev loads the camera drivers at boot (about 8 s in), the S5K3P9's
+first chip ID read sometimes times out on CCI1 master 1 (kernel #71 on
+2026-10-16 and #130 on 2026-10-18, 1 of 2 test boots), the probe fails
+and CAMSS never registers any camera. A bind of the same device later
+works, and ovaltine-cameras.service loading the drivers 10 s after boot
+avoided it on 59 boots out of 59 in the journal.
+
+Power cycle the sensor and read again, up to three times
+(s5k3p9_power_on() keeps it off 500 ms in between), then return
+-EPROBE_DEFER, at most five times, so the driver core probes it again
+later. A sensor that answers with another chip ID still fails at once.
+---
+--- a/drivers/media/i2c/s5k3p9.c
++++ b/drivers/media/i2c/s5k3p9.c
+@@ -8,6 +8,7 @@
+  * full readout and a 2304x1728 2x2 binned readout, both 4-lane D-PHY.
+  */
+ 
++#include <linux/atomic.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+@@ -1213,7 +1214,57 @@
+ 
+ 	return 0;
+ }
++
++/*
++ * At boot (udev loading the camera drivers about 8 s in, kernel #130 and
++ * #71) the first chip ID read sometimes gets no answer at all: "ac16000.cci:
++ * master 1 queue 0 timeout", -ETIMEDOUT, while a bind of the same device
++ * later works (no ACK and no NACK interrupt within 100 ms). Power cycle the
++ * sensor (s5k3p9_power_on() keeps it off for S5K3P9_MIN_OFF_US) and read
++ * again, then let the driver core retry the probe later.
++ */
++#define S5K3P9_PROBE_TRIES	3
++#define S5K3P9_PROBE_DEFERS	5
+ 
++static int s5k3p9_power_on_identify(struct s5k3p9 *s5k3p9)
++{
++	static atomic_t defers = ATOMIC_INIT(0);
++	unsigned int i;
++	int ret = 0;
++
++	for (i = 0; i < S5K3P9_PROBE_TRIES; i++) {
++		if (i) {
++			dev_warn(s5k3p9->dev, "no chip id (%d), power cycling\n",
++				 ret);
++			s5k3p9_power_off(s5k3p9->dev);
++		}
++
++		ret = s5k3p9_power_on(s5k3p9->dev);
++		if (ret)
++			return ret;
++
++		ret = s5k3p9_identify_sensor(s5k3p9);
++		if (!ret)
++			return 0;
++		/* An answer with another ID is not worth a retry */
++		if (ret == -ENODEV)
++			break;
++	}
++
++	s5k3p9_power_off(s5k3p9->dev);
++
++	if (ret != -ENODEV &&
++	    atomic_inc_return(&defers) <= S5K3P9_PROBE_DEFERS) {
++		dev_warn(s5k3p9->dev, "no chip id after %u tries (%d), probing again later\n",
++			 i, ret);
++		/* The next probe has a new off_time: wait the off time here */
++		fsleep(S5K3P9_MIN_OFF_US);
++		return -EPROBE_DEFER;
++	}
++
++	return dev_err_probe(s5k3p9->dev, ret, "failed to find sensor\n");
++}
++
+ static int s5k3p9_probe(struct i2c_client *client)
+ {
+ 	struct s5k3p9 *s5k3p9;
+@@ -1265,16 +1316,10 @@
+ 				     "failed to get supply regulators\n");
+ 
+ 	/* The sensor must be powered on to read the CHIP_ID register */
+-	ret = s5k3p9_power_on(s5k3p9->dev);
++	ret = s5k3p9_power_on_identify(s5k3p9);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = s5k3p9_identify_sensor(s5k3p9);
+-	if (ret) {
+-		dev_err_probe(s5k3p9->dev, ret, "failed to find sensor\n");
+-		goto power_off;
+-	}
+-
+ 	s5k3p9->mode = &s5k3p9_supported_modes[0];
+ 	ret = s5k3p9_init_controls(s5k3p9);
+ 	if (ret) {

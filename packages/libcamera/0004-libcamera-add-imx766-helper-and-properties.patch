@@ -1,0 +1,75 @@
+From 2b4d1ff0c59663883f641678e70d674b41d6d92c Mon Sep 17 00:00:00 2001
+From: camera <camera@localhost>
+Date: Fri, 16 Oct 2026 05:49:11 -0700
+Subject: [PATCH] ipa: libipa: camera_sensor_helper: Add IMX766 helper and
+ sensor properties
+
+Add the Sony IMX766 (OnePlus 10T main camera) to the camera sensor
+helpers and the sensor properties database: Sony analogue gain code
+(gain = 16384 / (16384 - code), up to 64x) as exposed by our imx766
+kernel driver, black level 64 at 10 bits, 1.0 um unit cells, the CCS
+test pattern modes and 2-frame control delays (the stock module file
+lists 2 frames for line count, gain and frame length).
+---
+ src/ipa/libipa/camera_sensor_helper.cpp         | 17 +++++++++++++++++
+ .../sensor/camera_sensor_properties.cpp         | 16 ++++++++++++++++
+ 2 files changed, 33 insertions(+)
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 5500953..e476279 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -665,6 +665,23 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("imx708", CameraSensorHelperImx708)
+ 
++class CameraSensorHelperImx766 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx766()
++	{
++		/*
++		 * The imx766 driver exposes V4L2_CID_ANALOGUE_GAIN as the raw
++		 * 0x0204 code, 0..16128, gain = 16384 / (16384 - code), 1x to
++		 * 64x. Black level 64 at 10 bits (Sony default, to confirm with
++		 * a dark frame).
++		 */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 0, 16384, -1, 16384 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("imx766", CameraSensorHelperImx766)
++
+ class CameraSensorHelperOv01a10 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index f1858a8..059ff56 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -335,6 +335,22 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 				.hblankDelay = 3
+ 			},
+ 		} },
++		{ "imx766", {
++			.unitCellSize = { 1000, 1000 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++				{ controls::draft::TestPatternModeSolidColor, 1 },
++				{ controls::draft::TestPatternModeColorBars, 2 },
++				{ controls::draft::TestPatternModeColorBarsFadeToGray, 3 },
++				{ controls::draft::TestPatternModePn9, 4 },
++			},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "ov2685", {
+ 			.unitCellSize = { 1750, 1750 },
+ 			.testPatternModes = {
+-- 
+2.50.1 (Apple Git-155)
+

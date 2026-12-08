@@ -1,0 +1,120 @@
+From: isp lane <isp@ovaltine.local>
+Date: Sun, 18 Oct 2026 23:23:16 -0700
+Subject: [PATCH] pipeline: simple: Gamma on the Qualcomm CAMSS IFE
+
+In the hardware ISP 3A mode, send the software ISP's tone curve to the
+IFE's gamma LUT (QCOM_IFE_PARAM_GAMMA, kernel camss 0124): the IPA's
+gamma LUT when it supplies one, else its gamma and contrast exponent,
+sampled as 256 entries of 12 bit output, one per four 10 bit inputs, the
+same curve for R, G and B. The hardware path then has the same look as
+the CPU and GPU debayer.
+
+Sync linux/media/qcom/camss-ife-config.h with the kernel (gamma block).
+
+Also log the parameters sent (SimplePipeline debug, every 30th buffer).
+
+---
+ include/linux/media/qcom/camss-ife-config.h | 17 ++++++++++++-
+ src/libcamera/pipeline/simple/simple.cpp    | 39 +++++++++++++++++++++++++++++
+ 2 files changed, 55 insertions(+), 1 deletion(-)
+
+diff --git a/include/linux/media/qcom/camss-ife-config.h b/include/linux/media/qcom/camss-ife-config.h
+index 3746416..e9efd7b 100644
+--- a/include/linux/media/qcom/camss-ife-config.h
++++ b/include/linux/media/qcom/camss-ife-config.h
+@@ -20,6 +20,7 @@ enum qcom_ife_param_block_type {
+ 	QCOM_IFE_PARAM_CCM,
+ 	QCOM_IFE_PARAM_BG_CONFIG,
+ 	QCOM_IFE_PARAM_BHIST_CONFIG,
++	QCOM_IFE_PARAM_GAMMA,
+ };
+ 
+ /**
+@@ -100,8 +101,22 @@ struct qcom_ife_params_bhist_config {
+ 	__u8 reserved[7];
+ } __attribute__((aligned(8)));
+ 
++#define QCOM_IFE_GAMMA_LUT_SIZE		256
++
++/**
++ * struct qcom_ife_params_gamma - gamma curves, after the colour correction
++ * @header: type QCOM_IFE_PARAM_GAMMA
++ * @lut: R, G, B curves; entry i is the 12 bit output (0 to 4095) for the 10 bit
++ *	 inputs 4 * i to 4 * i + 3
++ */
++struct qcom_ife_params_gamma {
++	struct v4l2_isp_block_header header;
++	__u16 lut[3][QCOM_IFE_GAMMA_LUT_SIZE];
++} __attribute__((aligned(8)));
++
+ #define QCOM_IFE_PARAMS_MAX_SIZE					\
+-	(sizeof(struct qcom_ife_params_wb_gain) +			\
++	(sizeof(struct qcom_ife_params_gamma) +				\
++	 sizeof(struct qcom_ife_params_wb_gain) +			\
+ 	 sizeof(struct qcom_ife_params_black_level) +			\
+ 	 sizeof(struct qcom_ife_params_ccm) +				\
+ 	 sizeof(struct qcom_ife_params_bg_config) +			\
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 935f962..0cb8ed9 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -379,6 +379,7 @@ public:
+ 	std::vector<std::unique_ptr<FrameBuffer>> hwParamsBuffers_;
+ 	std::vector<std::unique_ptr<FrameBuffer>> hwStatsBuffers_;
+ 	std::queue<FrameBuffer *> hwParamsFree_;
++	unsigned int hwParamsCount_ = 0;
+ 	bool hwIsp_ = false;
+ 
+ 	void hwStatsReady(FrameBuffer *buffer);
+@@ -1195,6 +1196,36 @@ void SimpleCameraData::hwQueueParams()
+ 	}
+ 	off += sizeof(*ccm);
+ 
++	/*
++	 * Gamma and contrast, the same curve as the CPU debayer's table (or the
++	 * IPA's LUT when it supplies one), as 12 bit outputs for every four
++	 * 10 bit inputs.
++	 */
++	auto *gamma = reinterpret_cast<struct qcom_ife_params_gamma *>(buf->data + off);
++	*gamma = {};
++	gamma->header.type = QCOM_IFE_PARAM_GAMMA;
++	gamma->header.size = sizeof(*gamma);
++	for (unsigned int i = 0; i < QCOM_IFE_GAMMA_LUT_SIZE; i++) {
++		float x = (i * 4 + 2) / 1023.0f;
++		float y;
++
++		if (p.gammaLutEnabled) {
++			float pos = x * (DebayerParams::kGammaLutSize - 1);
++			unsigned int k = std::min<unsigned int>(pos, DebayerParams::kGammaLutSize - 2);
++			float f = pos - k;
++			y = p.gammaLut[k] * (1 - f) + p.gammaLut[k + 1] * f;
++		} else {
++			if (x < 0.5f)
++				x = 0.5f * std::pow(x / 0.5f, p.contrastExp);
++			else
++				x = 1.0f - 0.5f * std::pow((1.0f - x) / 0.5f, p.contrastExp);
++			y = std::pow(x, p.gamma);
++		}
++		uint16_t v = std::clamp<int>(std::lround(y * 4095), 0, 4095);
++		gamma->lut[0][i] = gamma->lut[1][i] = gamma->lut[2][i] = v;
++	}
++	off += sizeof(*gamma);
++
+ 	auto *bg = reinterpret_cast<struct qcom_ife_params_bg_config *>(buf->data + off);
+ 	*bg = {};
+ 	bg->header.type = QCOM_IFE_PARAM_BG_CONFIG;
+@@ -1207,6 +1238,14 @@ void SimpleCameraData::hwQueueParams()
+ 	buffer->_d()->metadata().planes()[0].bytesused =
+ 		offsetof(struct v4l2_isp_buffer, data) + off;
+ 
++	if (hwParamsCount_++ % 30 == 0)
++		LOG(SimplePipeline, Debug)
++			<< "IFE params: WB " << wb->gain[0] << " " << wb->gain[1] << " " << wb->gain[2]
++			<< " black " << bls->level << " scale " << bls->scale
++			<< " gamma " << gamma->lut[1][0] << " " << gamma->lut[1][4] << " "
++			<< gamma->lut[1][16] << " " << gamma->lut[1][64] << " " << gamma->lut[1][255]
++			<< " matrix " << p.combinedMatrix;
++
+ 	if (hwParams_->queueBuffer(buffer) == 0)
+ 		hwParamsFree_.pop();
+ }

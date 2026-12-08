@@ -1,0 +1,31 @@
+# mmsd-tng: the MMS daemon (WAP push in, download from the carrier's MMSC, send). The Messages server talks to it over
+# D-Bus (org.ofono.mms on the session bus) through phone-seed/bin/phone-mms and shell/mms.mjs (board #225).
+# Upstream: https://gitlab.com/kop316/mmsd (GPL-2.0-or-later), tag 2.6.4, pinned to the commit below.
+# It ships no systemd unit; ours is a user unit that is installed but not enabled: the Messages server starts it once
+# a SIM is ready (shell/messages.mjs mmsCheck), so nothing runs on a phone with no SIM.
+# Build: tools/pkgbuild/build-pkg mmsd (the folder is "mmsd": build-pkg makes a shell variable from the name, so no hyphen)
+# Or on the phone: makepkg -f && sudo pacman -U mmsd-tng-*.pkg.tar.*
+pkgname=mmsd-tng
+pkgver=2.6.4
+pkgrel=1
+pkgdesc="MMS daemon for ModemManager (the engine behind picture and group messages)"
+arch=(aarch64)
+license=(GPL-2.0-or-later)
+url=https://gitlab.com/kop316/mmsd
+depends=(glib2 libmm-glib modemmanager libsoup3 c-ares libphonenumber mobile-broadband-provider-info)
+makedepends=(meson git)
+source=("mmsd::git+https://gitlab.com/kop316/mmsd.git#commit=f860df588bcf0e4c0ed06f5bca848bf5624ec292"
+        mmsd-tng.service
+        mmsd-tng-seed)
+sha256sums=(SKIP SKIP SKIP)
+
+build() {
+    arch-meson mmsd build
+    meson compile -C build
+}
+
+package() {
+    DESTDIR="$pkgdir" meson install --no-rebuild -C build
+    install -Dm644 mmsd-tng.service "$pkgdir/usr/lib/systemd/user/mmsd-tng.service"
+    install -Dm755 mmsd-tng-seed "$pkgdir/usr/lib/mmsd-tng/seed-settings"
+}

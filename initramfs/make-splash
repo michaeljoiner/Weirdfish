@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# make-splash [IN.png OUT.pam]
+# With no arguments: render the boot screen (full screen 1080x2412: the mark, the product name, the
+# "Arch Linux ARM" footer) and the dimmed shutdown screen, as PAM files for `splash` (initramfs, fbdev),
+# `ovaltine-splash` (rootfs, fbdev) and `ovaltine-splash-wl` (Wayland, until the lock screen), plus PNG
+# previews in initramfs/splash/. The PAM header carries "# bar X Y W H", where the animators draw the
+# progress bar (screen pixels); the image itself leaves that spot empty.
+# With IN.png OUT.pam: convert any PNG (pixel 0,0 is the background for the rest of the screen).
+# With "firstboot": only the first-boot screen (the boot screen plus FIRSTBOOT text under the bar), shown by
+# ovaltine-firmware.service while a firmware-free image copies the phone's firmware (board task #44, from #7: up to
+# 12 minutes on the bare splash with no word of what was going on).
+# With "gpufw": only the screen ovaltine-gpu-check shows when the GPU's firmware is missing (board task #29).
+# Fonts (Geist, OFL), the Weirdfish mark (weirdfish.png, the owner's art with its black background cut away)
+# and the Arch Linux logo (archlinux-logo-512.png, from the Arch `filesystem` package) live in initramfs/splash/assets.
+import sys, os
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+NAME = "Weirdfish"              # the product name on the boot screen (docs/BOOT.md "Name")
+FOOTER = "Arch Linux ARM"
+W, H = 1080, 2412
+BG = (0x0b, 0x0b, 0x10)        # same as hyprland.lua misc.background_color
+INK = (0xec, 0xec, 0xe8)
+MUTED = (0x8e, 0x8e, 0x96)
+ARCH_BLUE = (0x17, 0x93, 0xd1)
+BAR = (W // 2 - 120, 1460, 240, 6)   # x y w h of the progress track, drawn by the animators
+# The first-boot screen's lines under the bar: (text, weight, size, color). Plain words; the reboot is the surprise.
+FIRSTBOOT = [("Setting up this phone", 500, 46, "ink"),
+             ("Copying firmware from the phone's own storage.", 300, 34, "muted"),
+             ("It takes a few minutes, then restarts once.", 300, 34, "muted")]
+FIRSTBOOT_Y = 1560                    # first line's top; well below the bar, above the footer
+# The screen ovaltine-gpu-check puts up when the GPU's firmware is missing and the session can't start (board #29).
+# No bar: nothing is in progress. The next step points to a page the owner can read on another device.
+GPUFW = [("The screen can't start", 500, 46, "ink"),
+         ("This phone's GPU firmware is missing, so", 300, 34, "muted"),
+         ("its screens can't run.", 300, 34, "muted"),
+         ("", 300, 34, "muted"),
+         ("Next: on another device, open the project's", 300, 34, "muted"),
+         ("GitHub page, docs/FIRMWARE.md, section", 300, 34, "muted"),
+         ("“When the first-boot install fails”.", 300, 34, "ink"),
+         ("", 300, 34, "muted"),
+         ("Which files, from the USB serial console:", 300, 34, "muted"),
+         ("journalctl -t ovaltine-gpu-check", 300, 34, "ink")]
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+ASSETS = ROOT + "/initramfs/splash/assets"
+
+
+def write_pam(img, path, bar=None):
+    img = img.convert("RGBA")
+    w, h = img.size
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    extra = b"# bar %d %d %d %d\n" % bar if bar else b""
+    with open(path, "wb") as f:
+        f.write(b"P7\nWIDTH %d\nHEIGHT %d\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\n%sENDHDR\n" % (w, h, extra))
+        f.write(img.tobytes())
+
+
+def font(weight, size):
+    return ImageFont.truetype("%s/Geist-%d.ttf" % (ASSETS, weight), size)
+
+
+def scale(c, k):
+    """Color c dimmed toward the background by factor k (1 = as is)."""
+    return tuple(int(BG[i] + (c[i] - BG[i]) * k) for i in range(3))
+
+
+def text_w(draw, s, f, tracking):
+    return sum(draw.textlength(ch, font=f) for ch in s) + tracking * (len(s) - 1)
+
+
+def draw_text(draw, cx, y, s, f, fill, tracking=0):
+    x = cx - text_w(draw, s, f, tracking) / 2
+    for ch in s:
+        draw.text((x, y), ch, font=f, fill=fill)
+        x += draw.textlength(ch, font=f) + tracking
+
+
+def mark(S, k):
+    """The orbit: a tilted ring with one small body on it. S = supersampled square size."""
+    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    # soft, quiet halo (no neon): a wide blurred ring at low alpha
+    halo = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(halo).ellipse((S*0.30, S*0.12, S*0.70, S*0.88), outline=255, width=int(S*0.06))
+    halo = halo.rotate(-28, resample=Image.BICUBIC).filter(ImageFilter.GaussianBlur(S*0.035))
+    img.paste(Image.new("RGBA", (S, S), scale((0x5a, 0x7a, 0xc8), k) + (255,)),
+              (0, 0), halo.point(lambda v: int(v * 0.45)))
+    ring = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(ring).ellipse((S*0.30, S*0.12, S*0.70, S*0.88), outline=255, width=int(S*0.026))
+    ring = ring.rotate(-28, resample=Image.BICUBIC)
+    img.paste(Image.new("RGBA", (S, S), scale(INK, k) + (255,)), (0, 0), ring)
+    # the body: on the ring's upper right, in Arch blue, with a thin gap of background around it
+    import math
+    a = math.radians(28)   # PIL rotate(-28) turns clockwise on screen (y down)
+    t = math.radians(-20)            # position along the ellipse (before the tilt)
+    rx, ry = S*0.20, S*0.38
+    px, py = rx * math.cos(t), ry * math.sin(t)
+    bx = S/2 + px*math.cos(a) - py*math.sin(a)
+    by = S/2 + px*math.sin(a) + py*math.cos(a)
+    d = ImageDraw.Draw(img)
+    r = S*0.048
+    d.ellipse((bx-r*1.55, by-r*1.55, bx+r*1.55, by+r*1.55), fill=BG + (255,))
+    d.ellipse((bx-r, by-r, bx+r, by+r), fill=scale(ARCH_BLUE, k) + (255,))
+    return img
+
+
+def screen(k=1.0, name=True):
+    ss = 2
+    img = Image.new("RGBA", (W*ss, H*ss), BG + (255,))
+    fish = Image.open(ASSETS + "/weirdfish.png").convert("RGBA")
+    fw = 560*ss
+    fish = fish.resize((fw, round(fish.height * fw / fish.width)), Image.LANCZOS)
+    if k < 1:
+        r, g, b, a = fish.split()
+        fish = Image.merge("RGBA", (r, g, b, a.point(lambda v: int(v * k))))
+    img.alpha_composite(fish, (W*ss//2 - fish.width//2, 990*ss - fish.height//2))
+    d = ImageDraw.Draw(img)
+    if name:
+        draw_text(d, W*ss/2, 1290*ss, NAME, font(500, 92*ss), scale(INK, k) + (255,), tracking=3*ss)
+    # footer: the Arch logo and "Arch Linux ARM"
+    f = font(500, 34*ss)
+    logo_h = 46*ss
+    logo = Image.open(ASSETS + "/archlinux-logo-512.png").convert("RGBA").resize((logo_h, logo_h), Image.LANCZOS)
+    if k < 1:
+        r, g, b, a = logo.split()
+        logo = Image.merge("RGBA", (r, g, b, a.point(lambda v: int(v * k))))
+    gap = 18*ss
+    tw = text_w(d, FOOTER, f, 0.5*ss)
+    x0 = W*ss/2 - (logo_h + gap + tw) / 2
+    fy = (H - 196)*ss
+    img.alpha_composite(logo, (int(x0), int(fy)))
+    bbox = d.textbbox((0, 0), "A", font=f)
+    ty = fy + logo_h/2 - (bbox[1] + bbox[3]) / 2
+    x = x0 + logo_h + gap
+    for ch in FOOTER:
+        d.text((x, ty), ch, font=f, fill=scale(MUTED, k) + (255,))
+        x += d.textlength(ch, font=f) + 0.5*ss
+    return img.resize((W, H), Image.LANCZOS).convert("RGB")
+
+
+def read_pam(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    i = data.index(b"ENDHDR\n") + 7
+    return Image.frombytes("RGBA", (W, H), data[i:])
+
+
+def text_screen(lines):
+    """The shipped boot screen (boot.pam, so nothing above the bar moves at the hand-over) with LINES drawn under
+    the bar on a supersampled transparent layer. The bar spot itself stays empty for the animator."""
+    ss = 2
+    base = read_pam(ROOT + "/rootfs/overlay/usr/local/share/ovaltine/boot.pam")
+    layer = Image.new("RGBA", (W*ss, H*ss), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    y = FIRSTBOOT_Y*ss
+    for i, (s, weight, size, col) in enumerate(lines):
+        f = font(weight, size*ss)
+        draw_text(d, W*ss/2, y, s, f, (INK if col == "ink" else MUTED) + (255,))
+        y += (size + (34 if i == 0 else 14))*ss
+    base.alpha_composite(layer.resize((W, H), Image.LANCZOS))
+    return base.convert("RGB")
+
+
+if len(sys.argv) == 2 and sys.argv[1] == "gpufw":
+    g = text_screen(GPUFW)
+    write_pam(g, ROOT + "/rootfs/overlay/usr/local/share/ovaltine/gpufw-missing.pam")
+    g.save(ROOT + "/initramfs/splash/gpufw-missing.png")
+elif len(sys.argv) == 2 and sys.argv[1] == "firstboot":
+    fb = text_screen(FIRSTBOOT)
+    write_pam(fb, ROOT + "/rootfs/overlay/usr/local/share/ovaltine/firstboot.pam", BAR)
+    fb.save(ROOT + "/initramfs/splash/firstboot.png")
+elif len(sys.argv) == 3:
+    write_pam(Image.open(sys.argv[1]), sys.argv[2])
+elif len(sys.argv) == 1:
+    boot, off = screen(1.0), screen(0.55)
+    write_pam(boot, ROOT + "/initramfs/overlay/etc/splash/boot.pam", BAR)
+    write_pam(boot, ROOT + "/rootfs/overlay/usr/local/share/ovaltine/boot.pam", BAR)
+    write_pam(off, ROOT + "/rootfs/overlay/usr/local/share/ovaltine/off.pam")
+    boot.save(ROOT + "/initramfs/splash/boot.png")
+    off.save(ROOT + "/initramfs/splash/off.png")
+else:
+    sys.exit(__doc__)

@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch the panel TE (vblank) while the screen is on (issue #197)
+
+[Path]
+PathChanged=/run/user/1000/phone-screen
+Unit=phone-te-watch.service
+
+[Install]
+WantedBy=multi-user.target

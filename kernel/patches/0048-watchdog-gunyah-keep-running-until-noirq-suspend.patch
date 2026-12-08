@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sat, 17 Oct 2026 10:20:00 -0700
+Subject: [PATCH] watchdog: gunyah: keep running until the noirq phase of a system suspend
+
+The Gunyah watchdog was stopped in the regular suspend phase and armed
+again in the regular resume phase, so a driver that hangs in its own
+suspend or resume callback did so with no watchdog running: on
+2026-10-17 the OnePlus 10T never came back from a suspend and had to be
+forced off with the power key, and nothing survived to say why.
+
+Give the watchdog a fresh period in the regular suspend callback
+(systemd, which pets it every 10 s, is frozen by then), stop it only in
+the noirq phase and start it again in the noirq phase of the resume.
+Every regular and late callback then runs under the watchdog, and a hang
+there resets the board instead of leaving a dead phone.
+---
+diff --git a/drivers/watchdog/gunyah_wdt.c b/drivers/watchdog/gunyah_wdt.c
+--- a/drivers/watchdog/gunyah_wdt.c
++++ b/drivers/watchdog/gunyah_wdt.c
+@@ -220,17 +220,34 @@
+ 	gunyah_wdt_stop(wdd);
+ }
+ 
++/*
++ * A system suspend keeps the watchdog running for as long as it can: the regular suspend callback
++ * gives it a fresh period (userspace, which normally pets it, is frozen by now), it stops only in
++ * the noirq phase and starts again in the noirq phase of the resume. A driver that hangs in its
++ * own suspend or resume callback is then caught (seen on the OnePlus 10T: the phone never came back
++ * from a suspend and had to be forced off), and the hypervisor resets the board.
++ */
+ static int gunyah_wdt_suspend(struct device *dev)
+ {
+ 	struct watchdog_device *wdd = dev_get_drvdata(dev);
+ 
+ 	if (watchdog_active(wdd))
++		gunyah_wdt_ping(wdd);
++
++	return 0;
++}
++
++static int gunyah_wdt_suspend_noirq(struct device *dev)
++{
++	struct watchdog_device *wdd = dev_get_drvdata(dev);
++
++	if (watchdog_active(wdd))
+ 		gunyah_wdt_stop(wdd);
+ 
+ 	return 0;
+ }
+ 
+-static int gunyah_wdt_resume(struct device *dev)
++static int gunyah_wdt_resume_noirq(struct device *dev)
+ {
+ 	struct watchdog_device *wdd = dev_get_drvdata(dev);
+ 
+@@ -240,7 +257,10 @@
+ 	return 0;
+ }
+ 
+-static DEFINE_SIMPLE_DEV_PM_OPS(gunyah_wdt_pm_ops, gunyah_wdt_suspend, gunyah_wdt_resume);
++static const struct dev_pm_ops gunyah_wdt_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(gunyah_wdt_suspend, NULL)
++	NOIRQ_SYSTEM_SLEEP_PM_OPS(gunyah_wdt_suspend_noirq, gunyah_wdt_resume_noirq)
++};
+ 
+ /*
+  * Gunyah watchdog is a vendor-specific hypervisor interface provided by the

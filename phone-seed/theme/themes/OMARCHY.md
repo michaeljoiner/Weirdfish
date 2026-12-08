@@ -1,0 +1,3 @@
+# Omarchy palettes
+
+These themes use color palettes from Omarchy (MIT license, https://github.com/basecamp/omarchy), read from commit 51bfd1dbaa1b5f790e19623faf2745945d40c796. Terminal colors come straight from each theme's `colors.toml`, mapped the way Omarchy's foot template does it. The surface, border and dim text colors are derived from the palette and nudged where needed to meet contrast targets. No wallpaper images were copied. Ids: tokyo-night, catppuccin, catppuccin-latte, gruvbox, nord, everforest, kanagawa, rose-pine, matte-black, osaka-jade, ristretto, flexoki-light, ethereal, hackerman, last-horizon, lumon, lupine, miasma, retro-82, solitude, starship, vantablack, white.

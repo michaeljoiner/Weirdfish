@@ -1,0 +1,34 @@
+/* Touch text selection (textsel.js): the floating Cut / Copy / Paste / Select all menu and the two drag handles.
+   Static when shown: no animation runs while it sits on screen. */
+.ts-menu {
+  position: fixed; z-index: 2147483000; display: flex; align-items: stretch; max-width: calc(100vw - 16px);
+  background: var(--surface-2, #1e1e21); color: var(--text, #ededea); border: 1px solid var(--border-2, rgba(255,255,255,0.12));
+  border-radius: calc(12px * var(--u, 1)); box-shadow: 0 6px 22px rgba(0, 0, 0, 0.45); overflow: hidden;
+  font-family: var(--font, system-ui, sans-serif); font-size: calc(14px * var(--t, 1)); font-weight: 500;
+  user-select: none; -webkit-user-select: none; touch-action: manipulation;
+}
+.ts-menu[hidden], .ts-h[hidden] { display: none; }
+.ts-menu button {
+  appearance: none; border: 0; background: transparent; color: inherit; font: inherit; white-space: nowrap;
+  min-height: calc(44px * var(--u, 1)); padding: 0 calc(13px * var(--u, 1)); margin: 0;   /* 44 px targets (#147); the menu clips, so no ::before box */
+}
+.ts-menu button + button { border-left: 1px solid var(--border-2, rgba(255,255,255,0.12)); }
+.ts-menu button:active { background: var(--surface-3, rgba(255,255,255,0.08)); }
+
+/* A handle is a 44 px touch box hanging under the caret point (left, top = the caret's x and line bottom).
+   The drop's pointed corner touches that point: the start drop leans left, the end drop right (Android). */
+.ts-h {
+  position: fixed; z-index: 2147482999; width: calc(44px * var(--u, 1)); height: calc(44px * var(--u, 1));
+  margin-left: calc(-22px * var(--u, 1)); touch-action: none; user-select: none; -webkit-user-select: none;
+}
+.ts-h::after {
+  content: ""; position: absolute; top: 0; width: calc(20px * var(--u, 1)); height: calc(20px * var(--u, 1));
+  background: var(--sel-handle, var(--accent, #4c8dff)); border-radius: 50%;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+}
+.ts-s::after { right: 50%; border-top-right-radius: 0; }
+.ts-e::after { left: 50%; border-top-left-radius: 0; }
+
+/* Selected text: the accent at about a third, so a selection reads at a glance on any theme (WebKit's default
+   grey was hard to see on the glass composer). */
+::selection { background: color-mix(in srgb, var(--sel-handle, var(--accent, #4c8dff)) 38%, transparent); }

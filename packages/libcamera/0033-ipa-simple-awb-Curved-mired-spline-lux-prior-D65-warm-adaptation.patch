@@ -1,0 +1,420 @@
+--- a/src/ipa/simple/algorithms/awb.h
++++ b/src/ipa/simple/algorithms/awb.h
+@@ -38,18 +38,24 @@
+ 		     ControlList &metadata) override;
+ 
+ private:
+-	/* A candidate illuminant: log2 of its R/G and B/G, and a prior weight */
++	/* A candidate illuminant: log2 of its R/G and B/G, locus tangent, and prior */
+ 	struct Candidate {
+-		float u, v, weight, kelvin;
++		float u, v, tu, tv, weight, kelvin;
++		bool fluo;
+ 	};
+ 
+-	bool estimate(const SwIspStats *stats, float &u, float &v);
++	bool estimate(const SwIspStats *stats, float luxIndex, bool luxValid,
++		      float &u, float &v);
+ 
+ 	std::vector<Candidate> candidates_;
+ 	float strength_ = 0.92f;
+-	float sigma_ = 0.2f;
++	float sigma_ = 0.16f;
+ 	float minConfidence_ = 0.04f;
+ 
++	/* Neutral reference on the locus (5500 K) for green-free warm partial adaptation */
++	float uRef_ = 0.0f, vRef_ = 0.0f;
++	bool haveRef_ = false;
++
+ 	/* Smoothed estimate (log2 R/G and B/G of the illuminant) */
+ 	bool valid_ = false;
+ 	float u_ = 0.0f, v_ = 0.0f;
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -25,6 +25,124 @@
+ 
+ namespace ipa::soft::algorithms {
+ 
++namespace {
++
++/* Continuous scene-brightness prior in mireds (1e6 / K) keyed by lux index. */
++float luxPrior(float kelvin, float luxIndex, bool luxValid)
++{
++	if (!luxValid)
++		return 1.0f;
++
++	const float m = 1e6f / std::clamp(kelvin, 1500.0f, 15000.0f);
++
++	/* Piecewise-linear anchors: sun (<=150), window/shade (220), indoor (290), dim (>=380) */
++	struct Anchor { float lux, targetM, sigmaM, floor; };
++	static constexpr Anchor kAnchors[] = {
++		{ 150.0f, 172.0f,  85.0f, 0.35f },
++		{ 220.0f, 195.0f, 120.0f, 0.60f },
++		{ 290.0f, 245.0f, 135.0f, 0.55f },
++		{ 380.0f, 285.0f, 140.0f, 0.50f },
++	};
++
++	float targetM = kAnchors[3].targetM;
++	float sigmaM = kAnchors[3].sigmaM;
++	float floorW = kAnchors[3].floor;
++
++	if (luxIndex <= kAnchors[0].lux) {
++		targetM = kAnchors[0].targetM;
++		sigmaM = kAnchors[0].sigmaM;
++		floorW = kAnchors[0].floor;
++	} else {
++		for (unsigned int i = 0; i < 3; i++) {
++			if (luxIndex <= kAnchors[i + 1].lux) {
++				const float t = (luxIndex - kAnchors[i].lux) /
++						(kAnchors[i + 1].lux - kAnchors[i].lux);
++				targetM = kAnchors[i].targetM + t * (kAnchors[i + 1].targetM - kAnchors[i].targetM);
++				sigmaM = kAnchors[i].sigmaM + t * (kAnchors[i + 1].sigmaM - kAnchors[i].sigmaM);
++				floorW = kAnchors[i].floor + t * (kAnchors[i + 1].floor - kAnchors[i].floor);
++				break;
++			}
++		}
++	}
++
++	const float dm = (m - targetM) / sigmaM;
++	return floorW + (1.0f - floorW) * std::exp(-0.5f * dm * dm);
++}
++
++/* Compute Fritsch-Carlson monotone cubic Hermite slopes for (x[i], y[i]). */
++void computeSlopes(const std::vector<float> &x, const std::vector<float> &y,
++		   std::vector<float> &m)
++{
++	const size_t n = x.size();
++	m.assign(n, 0.0f);
++	if (n < 2)
++		return;
++
++	std::vector<float> d(n - 1);
++	for (size_t i = 0; i + 1 < n; i++) {
++		const float dx = x[i + 1] - x[i];
++		d[i] = dx > 1e-6f ? (y[i + 1] - y[i]) / dx : 0.0f;
++	}
++
++	if (n == 2) {
++		m[0] = m[1] = d[0];
++		return;
++	}
++
++	m[0] = d[0];
++	m[n - 1] = d[n - 2];
++	for (size_t i = 1; i + 1 < n; i++) {
++		if (d[i - 1] * d[i] <= 0.0f) {
++			m[i] = 0.0f;
++		} else {
++			const float h0 = x[i] - x[i - 1];
++			const float h1 = x[i + 1] - x[i];
++			const float w0 = 2.0f * h1 + h0;
++			const float w1 = h1 + 2.0f * h0;
++			m[i] = (w0 + w1) / (w0 / d[i - 1] + w1 / d[i]);
++		}
++	}
++}
++
++void evalSpline(const std::vector<float> &x, const std::vector<float> &y,
++		const std::vector<float> &m, float xq, float &yq, float &dyq)
++{
++	const size_t n = x.size();
++	if (xq <= x.front()) {
++		yq = y.front();
++		dyq = m.front();
++		return;
++	}
++	if (xq >= x.back()) {
++		yq = y.back();
++		dyq = m.back();
++		return;
++	}
++
++	size_t i = 0;
++	while (i + 2 < n && x[i + 1] < xq)
++		i++;
++
++	const float h = x[i + 1] - x[i];
++	const float t = (xq - x[i]) / h;
++	const float t2 = t * t;
++	const float t3 = t2 * t;
++
++	const float h00 = 2.0f * t3 - 3.0f * t2 + 1.0f;
++	const float h10 = t3 - 2.0f * t2 + t;
++	const float h01 = -2.0f * t3 + 3.0f * t2;
++	const float h11 = t3 - t2;
++	yq = h00 * y[i] + h10 * h * m[i] + h01 * y[i + 1] + h11 * h * m[i + 1];
++
++	const float dh00 = 6.0f * t2 - 6.0f * t;
++	const float dh10 = 3.0f * t2 - 4.0f * t + 1.0f;
++	const float dh01 = -6.0f * t2 + 6.0f * t;
++	const float dh11 = 3.0f * t2 - 2.0f * t;
++	dyq = (dh00 * y[i] + dh01 * y[i + 1]) / h + dh10 * m[i] + dh11 * m[i + 1];
++}
++
++} /* namespace */
++
+ /*
+  * Tuning data (all optional; without "locus" the old grey world is used):
+  *
+@@ -34,15 +152,15 @@
+  *       cct: [ K0, K1, ... ]                  # colour temperature of each locus point (optional)
+  *       strength: 0.92                        # 1 = remove the illuminant colour completely; used at 2800 K
+  *                                             # and below, eased up to 1 at 5000 K
+- *       sigma: 0.2                            # neutral tolerance, log2 units
++ *       sigma: 0.16                           # neutral tolerance, log2 units
+  *
+  * Method: the statistics hold a histogram of the chromaticity (R/G, B/G) of
+- * the sampled pixels. Each candidate illuminant (the locus, densified between
+- * its points, plus the fluorescent points) gets a vote from every pixel
+- * that would be near-grey under it; the best candidate wins, nudged to the
+- * centroid of its voters. A scene full of one colour (grass, a coloured wall,
+- * a screen) cannot pull the white point off the locus the way grey world
+- * does. The estimate is then smoothed over time.
++ * the sampled pixels. Candidate illuminants are sampled uniformly in mireds
++ * along a monotone cubic Hermite spline through the calibrated locus (plus
++ * fluorescent points). Each candidate gets a Gaussian vote weighted by its
++ * prior and the scene lux index; the winner is nudged to its voters' centroid
++ * with a tight perpendicular (Duv) clamp. Warm partial adaptation interpolates
++ * along the locus toward 5500 K so it preserves golden warmth without green cast.
+  */
+ int Awb::init(IPAContext &context, const ValueNode &tuningData)
+ {
+@@ -57,40 +175,83 @@
+ 		tuningData["locus"].get<std::vector<float>>().value_or(std::vector<float>{});
+ 	std::vector<float> fluo =
+ 		tuningData["fluorescent"].get<std::vector<float>>().value_or(std::vector<float>{});
+-
+ 	std::vector<float> cct =
+ 		tuningData["cct"].get<std::vector<float>>().value_or(std::vector<float>{});
+ 
+ 	candidates_.clear();
++	haveRef_ = false;
+ 	if (locus.size() >= 4 && locus.size() % 2 == 0) {
+ 		const unsigned int n = locus.size() / 2;
+ 		const bool haveK = cct.size() == n;
+-		/* temperature at position p along the locus, linear in mired */
+-		auto kelvinAt = [&](float p) {
+-			if (!haveK)
+-				return 4000.0f;
+-			unsigned int i = std::min(static_cast<unsigned int>(p), n - 2);
+-			const float f = p - i;
+-			return 1e6f / (1e6f / cct[i] + f * (1e6f / cct[i + 1] - 1e6f / cct[i]));
+-		};
+-		constexpr unsigned int kSub = 6;
+-		for (unsigned int i = 0; i + 1 < n; i++) {
+-			const float u0 = std::log2(locus[2 * i]), v0 = std::log2(locus[2 * i + 1]);
+-			const float u1 = std::log2(locus[2 * i + 2]), v1 = std::log2(locus[2 * i + 3]);
+-			for (unsigned int k = 0; k < kSub; k++) {
+-				const float t = static_cast<float>(k) / kSub;
+-				/* the ends of the locus (shade, candle light) are less common */
+-				const float pos = (static_cast<float>(i) + t) / (n - 1);
+-				const float weight = 0.6f + 0.4f * std::sin(M_PI * pos);
+-				candidates_.push_back({ u0 + t * (u1 - u0), v0 + t * (v1 - v0), weight,
+-						kelvinAt(static_cast<float>(i) + t) });
++
++		struct Knot { float p, u, v; };
++		std::vector<Knot> knots(n);
++		for (unsigned int i = 0; i < n; i++) {
++			const float p = haveK ? (1e6f / std::clamp(cct[i], 1500.0f, 20000.0f))
++					      : static_cast<float>(i);
++			knots[i] = { p, std::log2(locus[2 * i]), std::log2(locus[2 * i + 1]) };
++		}
++		if (haveK) {
++			std::sort(knots.begin(), knots.end(),
++				  [](const Knot &a, const Knot &b) { return a.p < b.p; });
++		}
++
++		std::vector<float> xs, us, vs;
++		xs.reserve(n);
++		us.reserve(n);
++		vs.reserve(n);
++		for (const Knot &k : knots) {
++			if (!xs.empty() && k.p - xs.back() < 1e-3f)
++				continue;
++			xs.push_back(k.p);
++			us.push_back(k.u);
++			vs.push_back(k.v);
++		}
++
++		if (xs.size() >= 2) {
++			std::vector<float> mu, mv;
++			computeSlopes(xs, us, mu);
++			computeSlopes(xs, vs, mv);
++
++			const float pMin = xs.front();
++			const float pMax = xs.back();
++			const unsigned int steps = haveK
++				? std::clamp<unsigned int>(static_cast<unsigned int>(std::round((pMax - pMin) / 10.0f)), 16, 64)
++				: static_cast<unsigned int>((xs.size() - 1) * 6);
++
++			for (unsigned int s = 0; s <= steps; s++) {
++				const float p = pMin + (pMax - pMin) * static_cast<float>(s) / steps;
++				float u = 0.0f, v = 0.0f, du = 0.0f, dv = 0.0f;
++				evalSpline(xs, us, mu, p, u, du);
++				evalSpline(xs, vs, mv, p, v, dv);
++				const float len = std::hypot(du, dv);
++				const float tu = len > 1e-6f ? du / len : 1.0f;
++				const float tv = len > 1e-6f ? dv / len : 0.0f;
++				const float kelvin = haveK ? (1e6f / p) : 4000.0f;
++
++				/* Flat neutral prior across 2500..7500 K, gentle taper at extreme ends */
++				float weight = 1.0f;
++				if (haveK) {
++					if (p < 133.3f)
++						weight = std::max(0.70f, 1.0f - 0.30f * (133.3f - p) / 50.0f);
++					else if (p > 400.0f)
++						weight = std::max(0.70f, 1.0f - 0.30f * (p - 400.0f) / 160.0f);
++				}
++				candidates_.push_back({ u, v, tu, tv, weight, kelvin, false });
++			}
++
++			if (haveK) {
++				float dummy = 0.0f;
++				const float pRef = std::clamp(1e6f / 5500.0f, pMin, pMax);
++				evalSpline(xs, us, mu, pRef, uRef_, dummy);
++				evalSpline(xs, vs, mv, pRef, vRef_, dummy);
++				haveRef_ = true;
+ 			}
+ 		}
+-		candidates_.push_back({ std::log2(locus[locus.size() - 2]),
+-					std::log2(locus[locus.size() - 1]), 0.6f,
+-					kelvinAt(static_cast<float>(n - 1)) });
++
+ 		for (unsigned int i = 0; i + 1 < fluo.size(); i += 2)
+-			candidates_.push_back({ std::log2(fluo[i]), std::log2(fluo[i + 1]), 0.5f, 4000.0f });
++			candidates_.push_back({ std::log2(fluo[i]), std::log2(fluo[i + 1]),
++						0.0f, 0.0f, 0.50f, 4000.0f, true });
+ 
+ 		LOG(IPASoftAwb, Debug) << candidates_.size() << " illuminant candidates";
+ 	}
+@@ -102,7 +263,8 @@
+  * Find the illuminant (log2 R/G, log2 B/G) from the chromaticity histogram.
+  * Returns false when too few pixels look neutral under any candidate.
+  */
+-bool Awb::estimate(const SwIspStats *stats, float &u, float &v)
++bool Awb::estimate(const SwIspStats *stats, float luxIndex, bool luxValid,
++		   float &u, float &v)
+ {
+ 	constexpr unsigned int n = SwIspStats::kChromaBins;
+ 	const auto &h = stats->chroma;
+@@ -110,8 +272,8 @@
+ 	uint64_t total = 0;
+ 	for (uint32_t c : h)
+ 		total += c;
+-	/* the bins hold brightness sums (8 bit G, 12 to 234 per pixel) */
+-	if (total < 400 * 32)
++	/* bins hold sublinear brightness-weighted sums (~14..39 per pixel) */
++	if (total < 400 * 16)
+ 		return false;
+ 
+ 	const float inv2s2 = 1.0f / (2.0f * sigma_ * sigma_);
+@@ -138,7 +300,7 @@
+ 			if (d2 < cutoff)
+ 				score += b.count * std::exp(-d2 * inv2s2);
+ 		}
+-		score *= c.weight;
++		score *= c.weight * luxPrior(c.kelvin, luxIndex, luxValid);
+ 		if (score > bestScore) {
+ 			bestScore = score;
+ 			best = &c;
+@@ -167,9 +329,18 @@
+ 	cu /= wsum;
+ 	cv /= wsum;
+ 
+-	/* Halfway to the centroid, at most a quarter stop off the locus point */
+-	u = best->u + std::clamp(0.5f * (cu - best->u), -0.25f, 0.25f);
+-	v = best->v + std::clamp(0.5f * (cv - best->v), -0.25f, 0.25f);
++	const float du = cu - best->u;
++	const float dv = cv - best->v;
++	if (!best->fluo) {
++		/* Decompose into along-locus and perpendicular (Duv) offsets */
++		const float da = std::clamp(0.5f * (du * best->tu + dv * best->tv), -0.18f, 0.18f);
++		const float dp = std::clamp(0.5f * (-du * best->tv + dv * best->tu), -0.06f, 0.06f);
++		u = best->u + da * best->tu - dp * best->tv;
++		v = best->v + da * best->tv + dp * best->tu;
++	} else {
++		u = best->u + std::clamp(0.5f * du, -0.08f, 0.08f);
++		v = best->v + std::clamp(0.5f * dv, -0.08f, 0.08f);
++	}
+ 	return true;
+ }
+ 
+@@ -189,8 +360,8 @@
+ 	const Candidate *start = nullptr;
+ 	float bestD = 1e9f;
+ 	for (const Candidate &c : candidates_) {
+-		if (c.weight < 0.55f)
+-			continue;	/* fluorescent points */
++		if (c.fluo)
++			continue;
+ 		const float d = std::abs(1e6f / c.kelvin - 1e6f / 4500.0f);
+ 		if (d < bestD) {
+ 			bestD = d;
+@@ -268,7 +439,8 @@
+ 
+ 	if (!candidates_.empty()) {
+ 		float u, v;
+-		if (estimate(stats, u, v)) {
++		if (estimate(stats, context.activeState.lux.index,
++			     context.activeState.lux.valid, u, v)) {
+ 			if (!valid_) {
+ 				u_ = u;
+ 				v_ = v;
+@@ -296,11 +468,19 @@
+ 			const float strength = 1.0f - (1.0f - strength_) *
+ 					       std::clamp((5000.0f - kelvin) / 2200.0f, 0.0f, 1.0f);
+ 
++			/*
++			 * Interpolate warm partial adaptation toward the 5500 K locus
++			 * point rather than raw sensor (0, 0) so we preserve warm golden
++			 * atmosphere without introducing a raw-green cast.
++			 */
++			const float effU = haveRef_ ? (uRef_ + strength * (u_ - uRef_)) : (strength * u_);
++			const float effV = haveRef_ ? (vRef_ + strength * (v_ - vRef_)) : (strength * v_);
++
+ 			auto &gains = context.activeState.awb.gains;
+ 			gains = { {
+-				std::clamp(std::exp2(-strength * u_), 0.4f, 6.0f),
++				std::clamp(std::exp2(-effU), 0.4f, 6.0f),
+ 				1.0,
+-				std::clamp(std::exp2(-strength * v_), 0.4f, 6.0f),
++				std::clamp(std::exp2(-effV), 0.4f, 6.0f),
+ 			} };
+ 
+ 			/* The colour temperature (and with it the CCM) follows the full illuminant */
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -225,7 +225,20 @@
+ 	 * a wooden floor) out-voted the white and grey things in the room, which
+ 	 * are usually the brightest (board #92, 2026-11-07: 3965 K for a 5200 K room).
+ 	 */
+-	stats.chroma[y * n + x] += g;
++	/*
++	 * Bounded sublinear brightness weight (~14..39) so bright self-luminous
++	 * displays or bulbs cannot hijack indoor AWB while dim surfaces still
++	 * yield to well-lit neutrals.
++	 */
++	static const struct WeightLut {
++		uint8_t w[256];
++		WeightLut()
++		{
++			for (int i = 0; i < 256; i++)
++				w[i] = static_cast<uint8_t>(std::lround(std::sqrt(std::clamp(i, 12, 96)) * 4.0));
++		}
++	} kWeightLut;
++	stats.chroma[y * n + x] += kWeightLut.w[std::clamp(g, 0, 255)];
+ }
+ 
+ #define SWSTATS_ACCUMULATE_CHROMA(div) \
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1438,7 +1438,8 @@
+ 					int yy = std::clamp<int>((std::log2(bb / gg) - SwIspStats::kChromaMin) /
+ 								 SwIspStats::kChromaStep, 0, nb - 1);
+ 					/* weighted by brightness, as in swstats_cpu */
+-					stats.chroma[yy * nb + x] += std::lround(cnt * gg);
++					const double gw = std::sqrt(std::clamp(gg, 12.0, 96.0)) * 4.0;
++					stats.chroma[yy * nb + x] += std::lround(cnt * gw);
+ 				}
+ 				stats.valid = true;
+ 			}

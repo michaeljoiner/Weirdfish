@@ -1,0 +1,54 @@
+#!/bin/bash
+# phone-hyprland: start-hyprland runs this in place of Hyprland (greetd: start-hyprland --path
+# /usr/local/bin/phone-hyprland, see /etc/greetd/config.toml). 2026-10-21.
+#
+# Why: after any crash start-hyprland restarts Hyprland with --safe-mode, and it keeps doing so for
+# every later restart. Safe mode skips hypr/hyprland.lua, so the phone came back with Hyprland's
+# safe-mode dialog over a bare desktop: no home screen, no keyboard, no phone services (issue
+# #454, #483; three GPU-hang aborts on 2026-10-18). Here a crash restarts Hyprland with the normal
+# config instead, whose hyprland.start hook brings the whole phone session back.
+#
+# A config that crashes Hyprland every time would loop, so after MAX crashes inside WINDOW seconds
+# the --safe-mode flag goes through after all and Hyprland's own safe mode takes over.
+#
+# Everything else (--watchdog-fd, --locked, arguments after --) is passed on untouched, and exec
+# keeps the pid, so start-hyprland's watchdog still sees Hyprland itself.
+
+MAX=3
+WINDOW=600
+HYPRLAND=/usr/bin/Hyprland
+
+args=()
+safe=0
+for a in "$@"; do
+    if [ "$a" = "--safe-mode" ]; then
+        safe=1
+    else
+        args+=("$a")
+    fi
+done
+
+if [ "$safe" = 1 ]; then
+    dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+    [ -d "$dir" ] && [ -w "$dir" ] || dir=/tmp
+    state="$dir/phone-hyprland-crashes"
+    now=$(date +%s)
+    recent=()
+    if [ -r "$state" ]; then
+        while read -r t; do
+            case "$t" in ''|*[!0-9]*) continue ;; esac
+            [ $((now - t)) -lt "$WINDOW" ] && recent+=("$t")
+        done < "$state"
+    fi
+    recent+=("$now")
+    printf '%s\n' "${recent[@]}" > "$state" 2>/dev/null
+    n=${#recent[@]}
+    if [ "$n" -le "$MAX" ]; then
+        logger -t phone-hyprland "Hyprland crashed, restarting it with the normal config ($n of $MAX in ${WINDOW}s)"
+    else
+        logger -t phone-hyprland "Hyprland crashed $n times in ${WINDOW}s, letting start-hyprland use safe mode"
+        args=(--safe-mode "${args[@]}")
+    fi
+fi
+
+exec -a Hyprland "$HYPRLAND" "${args[@]}"

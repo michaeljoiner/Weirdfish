@@ -1,0 +1,49 @@
+From 3a4fe8e37b40df0576f78f1a95236e9950e92f4b Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 17:58:49 -0700
+Subject: [PATCH 9/9] soc: qcom: pmic_glink: look only at connector children
+ for ports
+
+ucsi_glink and pmic_glink_altmode take every child of the pmic-glink node
+for a USB-C connector and fail to probe on one without a reg property. A
+board whose charger firmware leaves the host mode VBUS boost to the host
+(OnePlus SM8475) describes that boost as a usb-vbus-regulator child of the
+same node. Skip children that are not connector nodes in both drivers.
+---
+ drivers/soc/qcom/pmic_glink_altmode.c | 4 ++++
+ drivers/usb/typec/ucsi/ucsi_glink.c   | 4 ++++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/drivers/soc/qcom/pmic_glink_altmode.c b/drivers/soc/qcom/pmic_glink_altmode.c
+index 13c434f..96ec5c6 100644
+--- a/drivers/soc/qcom/pmic_glink_altmode.c
++++ b/drivers/soc/qcom/pmic_glink_altmode.c
+@@ -594,6 +594,10 @@ static int pmic_glink_altmode_probe(struct auxiliary_device *adev,
+ 	mutex_init(&altmode->lock);
+ 
+ 	device_for_each_child_node(dev, fwnode) {
++		/* only the connectors; the node may also hold a VBUS regulator */
++		if (!fwnode_name_eq(fwnode, "connector"))
++			continue;
++
+ 		ret = fwnode_property_read_u32(fwnode, "reg", &port);
+ 		if (ret < 0) {
+ 			dev_err(dev, "missing reg property of %pOFn\n", fwnode);
+diff --git a/drivers/usb/typec/ucsi/ucsi_glink.c b/drivers/usb/typec/ucsi/ucsi_glink.c
+index 6eddd81..e992e9d 100644
+--- a/drivers/usb/typec/ucsi/ucsi_glink.c
++++ b/drivers/usb/typec/ucsi/ucsi_glink.c
+@@ -456,6 +456,10 @@ static int pmic_glink_ucsi_probe(struct auxiliary_device *adev,
+ 		struct gpio_desc *desc;
+ 		u32 port;
+ 
++		/* only the connectors; the node may also hold a VBUS regulator */
++		if (!fwnode_name_eq(fwnode, "connector"))
++			continue;
++
+ 		ret = fwnode_property_read_u32(fwnode, "reg", &port);
+ 		if (ret < 0) {
+ 			dev_err(dev, "missing reg property of %pOFn\n", fwnode);
+-- 
+2.50.1 (Apple Git-155)
+

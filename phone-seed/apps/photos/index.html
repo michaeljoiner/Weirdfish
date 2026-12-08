@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en" class="pk"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Photos</title>
+<link rel="stylesheet" href="/theme/fonts.css">
+<link rel="stylesheet" href="/theme/theme.css">
+<link rel="stylesheet" href="/theme/app-kit.css">
+<link rel="stylesheet" href="style.css">
+</head><body>
+
+<!-- tabs: Library, Albums, Search (kit layout, docs/APP-DESIGN.md) -->
+<section id="tab-lib" class="pk-app pk-has-tabs">
+  <header class="pk-header" id="lib-head">
+    <div class="pk-nav">
+      <div class="pk-nav-title" id="lib-navt">Library</div>
+      <button class="pk-ib" id="lib-cols" aria-label="Columns"></button>
+      <button class="pk-tb" id="lib-select">Select</button>
+    </div>
+    <h1 class="pk-title" id="lib-title">Library</h1>
+    <div class="pk-subtitle" id="lib-sub"></div>
+    <div class="pk-seg" id="lib-seg"><button data-z="years">Years</button><button data-z="months">Months</button><button data-z="days">Days</button></div>
+  </header>
+  <div class="pk-scroll pk-flush" id="lib-scroll"></div>
+  <div id="scrub"><i id="scrub-knob"></i><b id="scrub-tip" hidden></b></div>
+</section>
+
+<section id="tab-albums" class="pk-app pk-has-tabs" hidden>
+  <header class="pk-header"><div class="pk-nav"><div class="pk-nav-title"></div><button class="pk-ib" id="alb-new" aria-label="New album"></button></div><h1 class="pk-title">Albums</h1></header>
+  <div class="pk-scroll" id="alb-scroll"></div>
+</section>
+
+<section id="tab-search" class="pk-app pk-has-tabs" hidden>
+  <header class="pk-header">
+    <div class="pk-nav"><div class="pk-nav-title"></div></div>
+    <h1 class="pk-title">Search</h1>
+    <div class="pk-search"><input id="s-in" type="search" placeholder="Date, place, album, name, text" autocomplete="off" autocapitalize="off" spellcheck="false"><button id="s-clear" class="x" hidden aria-label="Clear"></button></div>
+  </header>
+  <div class="pk-scroll pk-flush" id="srch-scroll"></div>
+</section>
+
+<nav id="tabs" class="pk-tabbar">
+  <button data-tab="lib"><span>Library</span></button>
+  <button data-tab="albums"><span>Albums</span></button>
+  <button data-tab="search"><span>Search</span></button>
+</nav>
+
+<!-- one album (smart or user) or Recently Deleted: a pushed screen over the tabs -->
+<section id="album" hidden>
+  <header class="pk-header" id="al-head">
+    <div class="pk-nav">
+      <button class="pk-back" id="al-back">Albums</button>
+      <div class="pk-nav-title" id="al-navt"></div>
+      <button class="pk-ib" id="al-more" aria-label="More" hidden></button>
+      <button class="pk-tb" id="al-select">Select</button>
+    </div>
+    <h1 class="pk-title" id="al-title"></h1>
+    <div class="pk-subtitle" id="al-sub"></div>
+  </header>
+  <div class="pk-scroll pk-flush" id="al-scroll"></div>
+</section>
+
+<!-- choose photos to add to an album (modal: Cancel, title, Add) -->
+<section id="picker" hidden>
+  <header class="pk-header pk-collapsed">
+    <div class="pk-nav"><button class="pk-tb" id="pk-cancel">Cancel</button><div class="pk-nav-title" id="pk-title"></div><button class="pk-tb pk-on" id="pk-done">Add</button></div>
+  </header>
+  <div class="pk-scroll pk-flush" id="pk-scroll"></div>
+</section>
+
+<!-- selection bar (any grid) -->
+<div id="selbar" class="bar" hidden></div>
+
+<!-- viewer -->
+<section id="viewer" class="media-ui" hidden>
+  <div id="vstage"></div>
+  <div id="vlt" hidden></div>
+  <div id="vbusy" hidden><i class="spin"></i><span>Finding text</span></div>
+  <div id="vacts"></div>
+  <div id="vtop" class="chrome top">
+    <button class="vb" id="v-back" aria-label="Back"></button>
+    <div class="vt"><b id="v-title"></b><span id="v-sub"></span></div>
+    <button class="vb" id="v-more" aria-label="More"></button>
+  </div>
+  <div id="vbar" class="chrome bottom"></div>
+</section>
+
+<!-- editor -->
+<section id="editor" class="media-ui" hidden>
+  <div class="etop">
+    <button class="tb" id="e-cancel">Cancel</button>
+    <div class="grow"></div>
+    <button class="vb" id="e-auto" aria-label="Auto enhance"></button>
+    <button class="vb" id="e-reset" aria-label="Reset"></button>
+    <button class="vb" id="e-share" aria-label="Share" hidden></button>
+    <button class="tb pri" id="e-done">Done</button>
+  </div>
+  <div id="e-stage"><canvas id="e-cv"></canvas><canvas id="e-draw" hidden></canvas><div id="e-crop" hidden></div></div>
+  <div id="e-panel"></div>
+  <div class="etabs"><button data-et="adjust" class="on">Adjust</button><button data-et="filter">Filters</button><button data-et="crop">Crop</button><button data-et="markup">Markup</button></div>
+</section>
+
+<!-- video trim -->
+<section id="trim" class="media-ui" hidden>
+  <div class="etop"><button class="tb" id="tr-cancel">Cancel</button><div class="grow"></div><button class="tb pri" id="tr-done">Save</button></div>
+  <div id="tr-stage"><video id="tr-v" playsinline preload="auto"></video></div>
+  <div id="tr-panel">
+    <div id="tr-track"><div id="tr-sel"></div><i id="tr-h0" class="h" data-h="0"></i><i id="tr-h1" class="h" data-h="1"></i><b id="tr-head"></b></div>
+    <div id="tr-times"><span id="tr-a"></span><button id="tr-play" class="vb" aria-label="Play"></button><span id="tr-b"></span></div>
+  </div>
+</section>
+
+<script src="/theme/app-kit.js"></script>
+<script src="app.js"></script>
+<script src="livetext.js"></script>
+<script src="edit.js"></script>
+<script src="extras.js"></script>
+</body></html>

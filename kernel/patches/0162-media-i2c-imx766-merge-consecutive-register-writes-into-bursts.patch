@@ -1,0 +1,111 @@
+From: kernel lane <draft>
+Subject: [PATCH] media: i2c: imx766: merge consecutive register writes into burst messages
+
+DRAFT, NOT COMPILED (Mac memory hold, 2026-11-01). issue #450 (camera start latency). git apply --check OK on the
+#170 tree (after kernel/patches 0037, 0096, 0141).
+
+Traced on #170 (tmp/kernel/camtrace.sh main): the main camera's stream start is 560 CCI messages (about 0.35 ms each),
+rails at 465 ms, first buffer at 736 ms. The init list (460 registers) and the mode lists are mostly runs of consecutive
+8-bit registers, which the sensor accepts in one write with auto-increment. Write each run as one message, up to the
+adapter's max_write_len (CCI v2: address + 9 bytes): init 460 -> 256 messages, 4096x3072 79 -> 52 (computed from the
+tables), about 85 ms less per main camera start. Order and values are unchanged; little-endian or flagged registers go
+alone through cci_write as before.
+Test: camtrace.sh main before/after (messages, first buffer), 20 starts of the main camera, preview and a still look
+the same, the 2048x1536 and 4096x2304 modes too.
+---
+--- a/drivers/media/i2c/imx766.c
++++ b/drivers/media/i2c/imx766.c
+@@ -18,6 +18,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/units.h>
++#include <linux/unaligned.h>
+ #include <media/v4l2-cci.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+@@ -1283,6 +1284,67 @@
+ 	v4l2_ctrl_handler_free(ctrl_hdlr);
+ 
+ 	return ret;
++}
++
++/* Most data bytes in one burst message (the stack buffer below) */
++#define IMX766_BURST_BYTES		32
++
++/*
++ * cci_multi_reg_write() with consecutive registers merged into burst messages: the register
++ * address once, then the bytes of every following register whose address continues the run
++ * (the sensor auto-increments), up to the adapter's max_write_len (11 bytes on the Qualcomm
++ * CCI v2: the address and 9 data bytes). The init list goes from 460 messages to 256 and the
++ * 4096x3072 mode from 79 to 52; at about 0.35 ms per CCI message that is about 85 ms of every
++ * main camera start. Little-endian or flagged registers are written alone, as before.
++ */
++static void imx766_write_regs(struct imx766 *imx766, const struct cci_reg_sequence *regs,
++			      unsigned int num_regs, int *err)
++{
++	struct i2c_client *client = to_i2c_client(imx766->dev);
++	const struct i2c_adapter_quirks *q = client->adapter->quirks;
++	u8 buf[2 + IMX766_BURST_BYTES];
++	struct i2c_msg msg = { .addr = client->addr, .buf = buf };
++	unsigned int max = IMX766_BURST_BYTES, len = 0, i, b, w = 0;
++	u32 addr = 0, next = 0;
++	int ret;
++
++	if (*err)
++		return;
++	if (q && q->max_write_len > 2)
++		max = min_t(unsigned int, q->max_write_len - 2, IMX766_BURST_BYTES);
++
++	for (i = 0; i <= num_regs; i++) {
++		bool alone = false;
++
++		if (i < num_regs) {
++			w = CCI_REG_WIDTH_BYTES(regs[i].reg);
++			addr = CCI_REG_ADDR(regs[i].reg);
++			alone = (regs[i].reg & (CCI_REG_LE | CCI_REG_PRIVATE_MASK)) || w > max;
++		}
++		/* send what is collected at the end, before a lone register, or when the run breaks */
++		if (len && (i == num_regs || alone || addr != next || len + w > max)) {
++			msg.len = 2 + len;
++			ret = i2c_transfer(client->adapter, &msg, 1);
++			if (ret != 1) {
++				*err = ret < 0 ? ret : -EIO;
++				return;
++			}
++			len = 0;
++		}
++		if (i == num_regs)
++			break;
++		if (alone) {
++			if (cci_write(imx766->regmap, regs[i].reg, regs[i].val, err))
++				return;
++			continue;
++		}
++		if (!len)
++			put_unaligned_be16(addr, buf);
++		for (b = 0; b < w; b++)
++			buf[2 + len + b] = regs[i].val >> (8 * (w - 1 - b));
++		len += w;
++		next = addr + w;
++	}
+ }
+ 
+ static int imx766_enable_streams(struct v4l2_subdev *sd,
+@@ -1297,13 +1359,11 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = cci_multi_reg_write(imx766->regmap, imx766_init_regs,
+-				  ARRAY_SIZE(imx766_init_regs), NULL);
+-	cci_multi_reg_write(imx766->regmap, mode->reg_list.regs,
+-			    mode->reg_list.num_regs, &ret);
++	ret = 0;
++	imx766_write_regs(imx766, imx766_init_regs, ARRAY_SIZE(imx766_init_regs), &ret);
++	imx766_write_regs(imx766, mode->reg_list.regs, mode->reg_list.num_regs, &ret);
+ 	if (mode->fixup.num_regs)
+-		cci_multi_reg_write(imx766->regmap, mode->fixup.regs,
+-				    mode->fixup.num_regs, &ret);
++		imx766_write_regs(imx766, mode->fixup.regs, mode->fixup.num_regs, &ret);
+ 	if (ret)
+ 		goto error;
+ 

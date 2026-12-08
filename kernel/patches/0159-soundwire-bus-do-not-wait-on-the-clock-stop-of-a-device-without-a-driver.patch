@@ -1,0 +1,85 @@
+From: media lane <draft>
+Subject: [PATCH] soundwire: bus: do not wait on the clock stop of a device without a driver
+
+issue #399 (the "TX" in its title is wrong: sdw-master-2-0 is the RX bus, swr1 at 3210000, the one that
+carries sdw:2:0:0217:010d:00:4) and part of #703. On every runtime resume of the RX master while the PM8350B
+haptics SoundWire device (sdw:2:0:0217:f001:00:0, stock DT swr_haptics@f0170220, "qcom,pm8350b-swr-haptics",
+no mainline driver) is attached, the bus logs
+
+  soundwire sdw-master-2-0: clock stop deprepare wait failed:-110
+
+and the resume spends 300 to 450 ms (clk_stop_timeout 300 x usleep 1-1.5 ms) polling. Debug capture from a
+#15x boot with soundwire_bus.dyndbg (tmp/audio-lane/run-1030a.log):
+
+  [   38.495008] soundwire sdw:2:0:0217:f001:00:0: signaling enumeration completion for Slave 2
+  [  712.467378] soundwire sdw-master-2-0: clock stop prepare done slave:15
+  [  713.253148] soundwire sdw-master-2-0: clock stop deprepare did not complete for slave:15
+  [  713.253192] soundwire sdw-master-2-0: clock stop deprepare wait failed:-110
+
+Cause: the bus fills slave->prop in the driver probe (read_prop). f001 has no driver, so its prop is all
+zeros and simple_clk_stop_capable reads false. Both WCD938x devices set simple_clk_stop_capable, so f001
+is the only reason sdw_bus_prep_clk_stop() and sdw_bus_exit_clk_stop() run the broadcast SCP_STAT
+CLK_STP_NF wait, and f001 never clears NF after the de-prepare. On #169 (2026-11-01, read-only journal):
+boot 0 one -110, boot -2 four, boot -4 one; on boot -2 each -110 came 0.6 s after an RX bus clash,
+i.e. in the same runtime resume.
+
+Keep preparing and de-preparing such a device (the SCP_SYSTEMCTRL writes are unchanged), but only let a
+device with a bound driver, whose properties are known, decide that the bus waits. The same rule applies to
+the prepare side, where a timeout would fail the master's runtime suspend outright.
+
+Not covered: the RX bus clashes themselves (they precede this, see logs/day/media-1101.md for the analysis
+and the test that would settle them).
+
+Apply-checked on the #169 tree (ovaltine-kbuild, 568f67832). Not compiled, not flashed.
+---
+--- a/drivers/soundwire/bus.c	2026-11-01 09:06:37
++++ b/drivers/soundwire/bus.c	2026-11-01 09:06:37
+@@ -1014,6 +1014,28 @@
+ 		dev_err(&slave->dev, "SDW_SCP_SYSTEMCTRL write failed:%d\n", ret);
+ 
+ 	return ret;
++}
++
++/*
++ * The properties of a Slave are read when its driver probes. A Slave that was
++ * enumerated but has no driver has all-zero properties, which reads as "not
++ * simple clock stop capable", although nothing is known about it. Its clock
++ * stop state machine is still prepared and de-prepared, but the bus does not
++ * wait on it: a device nobody drives must not hold up or fail the clock stop
++ * of the devices that are in use.
++ */
++static bool sdw_slave_clk_stop_known(struct sdw_slave *slave)
++{
++	bool probed;
++
++	mutex_lock(&slave->sdw_dev_lock);
++	probed = slave->probed;
++	mutex_unlock(&slave->sdw_dev_lock);
++
++	if (!probed)
++		dev_dbg(&slave->dev, "no driver, not waiting for its clock stop state\n");
++
++	return probed;
+ }
+ 
+ static int sdw_bus_wait_for_clk_prep_deprep(struct sdw_bus *bus, u16 dev_num, bool prepare)
+@@ -1090,7 +1112,8 @@
+ 
+ 		/* Only prepare a Slave device if needed */
+ 		if (!slave->prop.simple_clk_stop_capable) {
+-			simple_clk_stop = false;
++			if (sdw_slave_clk_stop_known(slave))
++				simple_clk_stop = false;
+ 
+ 			ret = sdw_slave_clk_stop_prepare(slave,
+ 							 SDW_CLK_STOP_MODE0,
+@@ -1213,7 +1236,8 @@
+ 
+ 		/* Only de-prepare a Slave device if needed */
+ 		if (!slave->prop.simple_clk_stop_capable) {
+-			simple_clk_stop = false;
++			if (sdw_slave_clk_stop_known(slave))
++				simple_clk_stop = false;
+ 
+ 			ret = sdw_slave_clk_stop_prepare(slave, SDW_CLK_STOP_MODE0,
+ 							 false);

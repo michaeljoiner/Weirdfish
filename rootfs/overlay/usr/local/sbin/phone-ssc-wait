@@ -1,0 +1,26 @@
+#!/bin/sh
+# phone-ssc-wait [SECONDS]: hold iio-sensor-proxy's start until the sensor DSP (SLPI) has registered the
+# sensors the phone uses, so the proxy's one probe finds all of them. iio-sensor-proxy probes once at
+# start and never rescans. A fixed 20 s sleep lost the race on faster boots (kernel #115, 2026-10-18:
+# only the accelerometer, so no auto-brightness, pocket check or compass until a restart).
+# Each check asks libssc to open the sensor for 1 s (ssccli exits 0 once it is registered). Boot only:
+# gives up after SECONDS (default 60) and lets the proxy start with whatever is there.
+limit=${1:-60}
+start=$(cut -d. -f1 /proc/uptime)
+missing=""
+while :; do
+	missing=""
+	for s in proximity magnetometer light; do
+		SSC_LIGHT_DATA_TYPE=wise_light timeout 5 ssccli --sensor "$s" --timeout 1 >/dev/null 2>&1 || missing="$missing $s"
+	done
+	now=$(cut -d. -f1 /proc/uptime)
+	if [ -z "$missing" ]; then
+		echo "phone-ssc-wait: sensors registered after $((now - start)) s"
+		exit 0
+	fi
+	if [ $((now - start)) -ge "$limit" ]; then
+		echo "phone-ssc-wait: still missing:$missing after $limit s, starting the proxy anyway"
+		exit 0
+	fi
+	sleep 2
+done

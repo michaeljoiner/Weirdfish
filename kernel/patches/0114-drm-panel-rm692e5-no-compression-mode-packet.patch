@@ -1,0 +1,74 @@
+From: display lane (2026-10-18)
+Subject: [PATCH] drm/panel: rm692e5 (OnePlus 10T): do not send the Compression Mode packet
+
+DRAFT (display lane, issue #382). Applies on the #129/#130 tree (after 0004, 0014, 0020, 0071, 0074, 0076).
+
+Every power-on ends with one dsi_err_worker line at the first bus
+turnaround (the first DCS read, e.g. actual_brightness):
+
+  status=4 fifo=11111210 ack=01000800 ...
+
+ACK_ERR_STATUS 0x01000800 is an error report from the panel with bit 11,
+"DSI data type not recognized". The panel keeps errors until the next
+turnaround, and later reads in the same power-on report nothing, so the
+packet it does not know is sent between power-on and the first read.
+The stock on-command holds only types 0x15 and 0x05, the panel decoder
+is programmed with its own PPS copy through page 0xd2, and stock never
+sends a Compression Mode packet (type 0x07). Stop sending it.
+
+dsc_packets (bit 0 PPS, bit 1 Compression Mode, default 1) keeps the
+old behaviour one write away for a same-boot A/B and is read at every
+power-on. Drop the parameter once the result is in.
+
+Fixes the panel half of #382. The host half (DSI_ERR_STATE_ACK is 0 and
+FIFO bit 4 counts as an error) is separate.
+---
+--- a/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
++++ b/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
+@@ -64,6 +64,22 @@
+ 	unsigned int aod_wait_ms;
+ };
+ 
++/*
++ * DSC packets sent at power-on, after the init registers. The stock on-command
++ * holds only DCS short writes (types 0x15 and 0x05): the panel decoder takes its
++ * PPS from its own register page 0xd2, and stock never sends a Compression Mode
++ * packet (type 0x07). With 0x07 sent, the panel's first error report after each
++ * power-on (read at the first bus turnaround, e.g. a brightness read) carries
++ * "DSI data type not recognized" (ACK_ERR_STATUS 0x01000800), which the host logs
++ * as a dsi_err_worker line. Bit 0: PPS (type 0x0a), bit 1: Compression Mode.
++ * Read at every power-on, so a change applies at the next screen on.
++ */
++#define DSC_PACKET_PPS			BIT(0)
++#define DSC_PACKET_COMPRESSION_MODE	BIT(1)
++static unsigned int dsc_packets = DSC_PACKET_PPS;
++module_param(dsc_packets, uint, 0644);
++MODULE_PARM_DESC(dsc_packets, "DSC packets at power-on: bit 0 PPS, bit 1 Compression Mode (default 1)");
++
+ /* Downstream qcom,panel-supply-entries: vddio 1.8 V (pm8350c L12), vci 3.1 V (pm8350c L13) */
+ static const struct regulator_bulk_data oneplus_boe_rm692e5_supplies[] = {
+ 	{ .supply = "vddio" },
+@@ -284,14 +300,16 @@
+ 	oneplus_boe_rm692e5_init_regs(&dsi_ctx, refresh_bd);
+ 
+ 	/*
+-	 * Downstream sends the PPS and enables compression from the DSI host
+-	 * code, not as part of the on-command. Doing it before sleep out is
+-	 * a guess, see NOTES.md.
++	 * The PPS goes out before sleep out (a guess, see NOTES.md); the
++	 * Compression Mode packet only when asked for, see dsc_packets.
+ 	 */
+-	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
+-	mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
+-	mipi_dsi_compression_mode_ext_multi(&dsi_ctx, true,
+-					    MIPI_DSI_COMPRESSION_DSC, 0);
++	if (dsc_packets & DSC_PACKET_PPS) {
++		drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
++		mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
++	}
++	if (dsc_packets & DSC_PACKET_COMPRESSION_MODE)
++		mipi_dsi_compression_mode_ext_multi(&dsi_ctx, true,
++						    MIPI_DSI_COMPRESSION_DSC, 0);
+ 
+ 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
+ 	mipi_dsi_msleep(&dsi_ctx, 100);

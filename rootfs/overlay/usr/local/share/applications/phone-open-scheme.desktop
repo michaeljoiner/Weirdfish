@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Phone links
+Comment=Opens map, mail, phone and Android app links in the phone's own apps (board #357)
+Exec=/usr/local/bin/phone-open-scheme %u
+NoDisplay=true
+Terminal=false
+MimeType=x-scheme-handler/intent;x-scheme-handler/geo;x-scheme-handler/maps;x-scheme-handler/comgooglemaps;x-scheme-handler/mailto;x-scheme-handler/tel;x-scheme-handler/sms;x-scheme-handler/smsto;x-scheme-handler/callto;x-scheme-handler/market;x-scheme-handler/itms-apps;x-scheme-handler/itms-appss;

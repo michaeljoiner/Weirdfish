@@ -1,0 +1,94 @@
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Thu, 30 Oct 2026 14:10:00 -0700
+Subject: [PATCH] watchdog: gunyah: deliver the bark as a pseudo-NMI when the GIC allows it
+
+Applies on top of 0130 (bark before bite).
+
+Two #155 resets show the warm-then-hard shape (2026-10-19 11:23:53 and
+2026-10-29 13:11:46, issue #784): Gunyah bit with no bark text, and
+the gap from the last journal line to the next kernel (38-43 s) leaves no
+room for a Linux panic restart. So the bark interrupt was taken by no CPU:
+either every CPU spun with interrupts masked, or the bus stalled. A normal
+IRQ cannot tell the two apart. As a pseudo-NMI the bark still lands on a
+CPU that spins with IRQs masked, so we get the backtraces; if it still
+stays silent, the hang is a bus stall.
+
+Needs CONFIG_ARM64_PSEUDO_NMI=y and irqchip.gicv3_pseudo_nmi=1 on the
+command line. Without them request_nmi() fails and the driver keeps the
+normal IRQ of 0130. dmesg says "(as NMI)" when the NMI path is live.
+
+---
+ drivers/watchdog/gunyah_wdt.c | 40 ++++++++++++++++++++++++++++++++--------
+diff --git a/drivers/watchdog/gunyah_wdt.c b/drivers/watchdog/gunyah_wdt.c
+index 6680788..da79b08 100644
+--- a/drivers/watchdog/gunyah_wdt.c
++++ b/drivers/watchdog/gunyah_wdt.c
+@@ -13,6 +13,7 @@
+ #include <linux/nmi.h>
+ #include <linux/platform_device.h>
+ #include <linux/watchdog.h>
++#include <asm/irq_regs.h>
+ 
+ #define GUNYAH_WDT_SMCCC_CALL_VAL(func_id) \
+ 	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_32,\
+@@ -49,6 +50,7 @@ enum gunyah_error {
+  * systemd pets every timeout/2, so a bark at 3/4 means two pings were missed.
+  */
+ static bool gunyah_wdt_bark;
++static bool gunyah_wdt_bark_nmi;
+ 
+ /**
+  * gunyah_error_remap() - Remap Gunyah hypervisor errors into a Linux error code
+@@ -168,7 +170,10 @@ static irqreturn_t gunyah_wdt_bark_irq(int irq, void *data)
+ 	pr_emerg("gunyah-wdt: bark: no ping for %u of %u s, backtraces follow\n",
+ 		 wdd->timeout / 4 * 3, wdd->timeout);
+ 	trigger_all_cpu_backtrace();
+-	panic("Gunyah watchdog bark");
++	if (in_nmi())
++		nmi_panic(get_irq_regs(), "Gunyah watchdog bark (NMI)");
++	else
++		panic("Gunyah watchdog bark");
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -237,16 +242,33 @@ static int gunyah_wdt_probe(struct platform_device *pdev)
+ 
+ 	irq = platform_get_irq_optional(pdev, 0);
+ 	if (irq > 0) {
+-		ret = devm_request_irq(dev, irq, gunyah_wdt_bark_irq, 0,
+-				       "gunyah-wdt-bark", wdd);
+-		if (ret)
+-			dev_warn(dev, "no bark interrupt (%d), bark = bite\n", ret);
+-		else
++		/*
++		 * Prefer a pseudo-NMI (CONFIG_ARM64_PSEUDO_NMI plus
++		 * irqchip.gicv3_pseudo_nmi=1): the bark then also lands on a
++		 * CPU spinning with interrupts masked, the case a normal IRQ
++		 * cannot report (warm-then-hard resets, issue #784). Falls
++		 * back to a normal IRQ when the GIC has no NMI support.
++		 */
++		ret = request_nmi(irq, gunyah_wdt_bark_irq, IRQF_NO_THREAD,
++				  "gunyah-wdt-bark", wdd);
++		if (!ret) {
++			enable_irq(irq);
+ 			gunyah_wdt_bark = true;
++			gunyah_wdt_bark_nmi = true;
++		} else {
++			dev_dbg(dev, "bark as NMI refused (%d)\n", ret);
++			ret = devm_request_irq(dev, irq, gunyah_wdt_bark_irq, 0,
++					       "gunyah-wdt-bark", wdd);
++			if (ret)
++				dev_warn(dev, "no bark interrupt (%d), bark = bite\n",
++					 ret);
++			else
++				gunyah_wdt_bark = true;
++		}
+ 	}
+-	dev_info(dev, "bark %s\n", gunyah_wdt_bark ?
++	dev_info(dev, "bark %s%s\n", gunyah_wdt_bark ?
+ 		 "at 3/4 of the timeout (irq), panics with backtraces" :
+-		 "= bite (no irq)");
++		 "= bite (no irq)", gunyah_wdt_bark_nmi ? " (as NMI)" : "");
+ 
+ 	/*
+ 	 * OnePlus 10T bring-up: start the watchdog at probe and let the core

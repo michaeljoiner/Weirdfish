@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Share
+Comment=Send to nearby phones (Quick Share, LocalSend) or a browser link
+Exec=/home/phoneuser/phone/bin/phone-share %F
+Icon=/home/phoneuser/phone/apps/share/icon.png
+MimeType=application/octet-stream;image/jpeg;image/png;image/webp;image/heic;image/gif;video/mp4;video/quicktime;video/webm;audio/mpeg;audio/mp4;audio/ogg;audio/flac;application/pdf;text/plain;application/zip;
+NoDisplay=false
+Terminal=false

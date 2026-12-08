@@ -1,0 +1,13 @@
+[Unit]
+Description=Phone lock screen PIN socket (starts phone-pin per request)
+
+[Socket]
+ListenStream=/run/phone-pin.sock
+SocketMode=0660
+SocketUser=root
+SocketGroup=phoneuser
+Accept=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target

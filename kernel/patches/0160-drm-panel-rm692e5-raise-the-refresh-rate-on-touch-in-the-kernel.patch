@@ -1,0 +1,208 @@
+From: kernel lane <draft>
+Subject: [PATCH] drm/panel: rm692e5 (OnePlus 10T): raise the refresh rate on a finger-down in the kernel
+
+DRAFT, NOT COMPILED (Mac memory hold, 2026-11-01). issue #585. git apply --check OK on the #170 tree
+(ovaltine-kbuild, after kernel/patches 0004/0014/0020/0071/0072/0076). Default off: nothing changes until
+userspace writes 1 to /sys/bus/mipi-dsi/devices/ae94000.dsi.0/touch_raise.
+
+Measured on #170 (tmp/kernel/refprobe.py, drmWaitVBlank timestamps around the sysfs write, screen on, still):
+the "refresh" write itself takes 0.5 to 4 ms (three LP DCS commands, no modeset, no DPU resource change in
+the dpu trace events); the panel then keeps the old rate for one more full frame when the command lands in
+the first ~7 ms after a TE, two more when it lands later: 60 -> 120 Hz reaches 8.3 ms frames 27 to 41 ms
+after the write (median 35), 120 -> 60 Hz 19 to 25 ms. The DPU, the DSI link and the mode stay as they are,
+so there is no modeset to remove: the remaining time is the panel's double-buffered timing register.
+
+What the host can still take out is the time before the command: phone-idled writes "refresh" 3.5 to 8.5 ms
+after the finger-down. Here a touchscreen input handler queues the switch to the DRM mode's rate on the
+first finger-down (BTN_TOUCH, or a new MT tracking id), in a high priority work item (the event handler runs
+under the input lock). idled keeps its policy: it still lowers the rate after the touch hold, and its own
+raise finds the panel already at the mode's rate (no command). A sysfs_notify on "refresh" tells a poller.
+Expected gain: about 4 to 8 ms of the 30 to 45 ms, plus a slightly better chance to land in the first half
+of a frame (one frame less). Test: refprobe-style timestamps from a synthetic touch with touch_raise 0 and 1.
+---
+--- a/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
++++ b/drivers/gpu/drm/panel/panel-boe-rm692e5-oneplus.c
+@@ -17,11 +17,13 @@
+ #include <linux/backlight.h>
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
++#include <linux/input.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/sysfs.h>
++#include <linux/workqueue.h>
+ #include <video/mipi_display.h>
+ 
+ #include <drm/display/drm_dsc.h>
+@@ -62,6 +64,13 @@
+ 	u8 bd;
+ 	u8 bd_mode;
+ 	unsigned int aod_wait_ms;
++	/*
++	 * Touch raise (sysfs "touch_raise", default off): a finger-down on the touchscreen puts the
++	 * panel back at the mode's rate from the kernel, without waiting for userspace (issue #585).
++	 */
++	bool touch_raise;
++	struct input_handler touch_handler;
++	struct work_struct raise_work;
+ };
+ 
+ /*
+@@ -515,11 +524,143 @@
+ 	return sysfs_emit(buf, "%u\n", oneplus_boe_rm692e5_bd_to_hz(READ_ONCE(ctx->bd_mode)));
+ }
+ static DEVICE_ATTR_RO(refresh_max);
++
++/*
++ * Touch raise. The panel applies a new "bd" only at the second or third TE after the command
++ * (measured on #170: 27 to 41 ms for 60 to 120 Hz, the write itself under 1 ms; 2 to 3 frames
++ * the other way), so the only part of a touch's 60 to 120 Hz switch the host can shorten is the
++ * time before the command is sent: phone-idled writes "refresh" 3.5 to 8.5 ms after the
++ * finger-down. With touch_raise set, the first finger-down queues the switch to the mode's rate
++ * here; idled still lowers the rate after the touch hold, and its own raise then finds the panel
++ * already there (no command sent). The input event handler runs under the input lock, so the DSI
++ * transfer happens in a work item.
++ */
++static void oneplus_boe_rm692e5_raise_work(struct work_struct *work)
++{
++	struct oneplus_boe_rm692e5 *ctx = container_of(work, struct oneplus_boe_rm692e5, raise_work);
++
++	mutex_lock(&ctx->aod_lock);
++	if (ctx->prepared && !ctx->aod && ctx->bd != ctx->bd_mode &&
++	    !oneplus_boe_rm692e5_set_refresh(ctx, ctx->bd_mode)) {
++		WRITE_ONCE(ctx->bd, ctx->bd_mode);
++		ctx->aod_wait_ms = oneplus_boe_rm692e5_bd_to_hz(ctx->bd_mode) == 120 ? 17 :
++				   oneplus_boe_rm692e5_bd_to_hz(ctx->bd_mode) == 90 ? 23 : 34;
++		mutex_unlock(&ctx->aod_lock);
++		sysfs_notify(&ctx->dsi->dev.kobj, NULL, "refresh");
++		return;
++	}
++	mutex_unlock(&ctx->aod_lock);
++}
++
++static void oneplus_boe_rm692e5_touch_event(struct input_handle *handle, unsigned int type,
++					    unsigned int code, int value)
++{
++	struct oneplus_boe_rm692e5 *ctx = handle->private;
++	bool down = (type == EV_KEY && code == BTN_TOUCH && value == 1) ||
++		    (type == EV_ABS && code == ABS_MT_TRACKING_ID && value >= 0);
++
++	if (down && READ_ONCE(ctx->touch_raise) && READ_ONCE(ctx->bd) != READ_ONCE(ctx->bd_mode))
++		queue_work(system_highpri_wq, &ctx->raise_work);
++}
++
++static int oneplus_boe_rm692e5_touch_connect(struct input_handler *handler, struct input_dev *dev,
++					     const struct input_device_id *id)
++{
++	struct input_handle *handle;
++	int ret;
++
++	if (!test_bit(INPUT_PROP_DIRECT, dev->propbit))
++		return -ENODEV;		/* touchpads and the like */
++	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
++	if (!handle)
++		return -ENOMEM;
++	handle->dev = dev;
++	handle->handler = handler;
++	handle->name = "rm692e5-touch-raise";
++	handle->private = container_of(handler, struct oneplus_boe_rm692e5, touch_handler);
++	ret = input_register_handle(handle);
++	if (ret)
++		goto err_free;
++	ret = input_open_device(handle);
++	if (ret)
++		goto err_unregister;
++	return 0;
++
++err_unregister:
++	input_unregister_handle(handle);
++err_free:
++	kfree(handle);
++	return ret;
++}
++
++static void oneplus_boe_rm692e5_touch_disconnect(struct input_handle *handle)
++{
++	input_close_device(handle);
++	input_unregister_handle(handle);
++	kfree(handle);
++}
++
++/* multitouch position axes; connect() keeps direct touch devices only (the panel's Synaptics S3910) */
++static const struct input_device_id oneplus_boe_rm692e5_touch_ids[] = {
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_ABSBIT,
++		.evbit = { BIT_MASK(EV_ABS) },
++		.absbit = { [BIT_WORD(ABS_MT_POSITION_X)] = BIT_MASK(ABS_MT_POSITION_X) },
++	},
++	{ },
++};
++
++static void oneplus_boe_rm692e5_touch_unregister(void *data)
++{
++	struct oneplus_boe_rm692e5 *ctx = data;
++
++	input_unregister_handler(&ctx->touch_handler);
++	cancel_work_sync(&ctx->raise_work);
++}
++
++static int oneplus_boe_rm692e5_touch_register(struct oneplus_boe_rm692e5 *ctx)
++{
++	int ret;
++
++	INIT_WORK(&ctx->raise_work, oneplus_boe_rm692e5_raise_work);
++	ctx->touch_handler.event = oneplus_boe_rm692e5_touch_event;
++	ctx->touch_handler.connect = oneplus_boe_rm692e5_touch_connect;
++	ctx->touch_handler.disconnect = oneplus_boe_rm692e5_touch_disconnect;
++	ctx->touch_handler.name = "rm692e5-touch-raise";
++	ctx->touch_handler.id_table = oneplus_boe_rm692e5_touch_ids;
++	ret = input_register_handler(&ctx->touch_handler);
++	if (ret)
++		return ret;
++	return devm_add_action_or_reset(&ctx->dsi->dev, oneplus_boe_rm692e5_touch_unregister, ctx);
++}
+ 
++static ssize_t touch_raise_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct oneplus_boe_rm692e5 *ctx = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(ctx->touch_raise));
++}
++
++static ssize_t touch_raise_store(struct device *dev, struct device_attribute *attr,
++				 const char *buf, size_t len)
++{
++	struct oneplus_boe_rm692e5 *ctx = dev_get_drvdata(dev);
++	bool on;
++	int ret;
++
++	ret = kstrtobool(buf, &on);
++	if (ret)
++		return ret;
++	WRITE_ONCE(ctx->touch_raise, on);
++	return len;
++}
++static DEVICE_ATTR_RW(touch_raise);
++
+ static struct attribute *oneplus_boe_rm692e5_attrs[] = {
+ 	&dev_attr_aod.attr,
+ 	&dev_attr_refresh.attr,
+ 	&dev_attr_refresh_max.attr,
++	&dev_attr_touch_raise.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(oneplus_boe_rm692e5);
+@@ -884,6 +1025,11 @@
+ 		drm_panel_remove(&ctx->panel);
+ 		return dev_err_probe(dev, ret, "Failed to attach to DSI host\n");
+ 	}
++
++	/* not fatal: without it the rate only follows userspace */
++	ret = oneplus_boe_rm692e5_touch_register(ctx);
++	if (ret)
++		dev_warn(dev, "touch raise unavailable: %d\n", ret);
+ 
+ 	return 0;
+ }

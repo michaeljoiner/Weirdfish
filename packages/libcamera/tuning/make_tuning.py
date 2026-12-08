@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Write libcamera simple-IPA tuning files from the decoded stock tuning.
+
+    python3 -I make_tuning.py ODM_DIR OUT_DIR [--lsc] [--lux EXPORT_ROOT]
+
+--lux EXPORT_ROOT (port/tmp/tuning, made by decode_tuning.py --export) adds the lux-keyed
+tables for libcamera 0.7.2-4.8 (patch 0012) and phone-hdrplus --lux: black level per gain,
+CCMs per lux band, lens shading per lux and CCT, the output gamma per lux, the noise model.
+
+ODM_DIR holds com.qti.tuned.*.bin (port/tmp/odm-camera). OUT_DIR gets one
+<sensor>.yaml per camera, named as libcamera looks them up (sensor model + .yaml, see
+src/libcamera/software_isp/software_isp.cpp:151 in 0.7.2). Without --lsc the files only
+use algorithms libcamera 0.7.2 has (BlackLevel, Awb, Ccm, Adjust, Agc). With --lsc they
+also carry a LensShading block, which needs our patch 0006 (an unknown algorithm name
+makes the 0.7.2 IPA fail to load the file).
+
+Colour temperature keys: the 0.7.2 simple AWB is grey world, and it estimates the colour
+temperature from its own gains with a fixed generic matrix (libipa estimateCCT). That
+estimate is not the true temperature for our sensors, so the CCM keys are written in the
+estimator's scale: each stock CCT boundary is mapped through the sensor's AWB reference
+grey points (refPtV1) as estimateCCT(R/G, 1, B/G). See README.md.
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import decode_tuned as D  # noqa: E402
+import lux_tables as L  # noqa: E402
+
+SENSORS = {
+    # libcamera model: (odm module, note)
+    "ov08d10": ("qtech_ov08d", "ultrawide, OmniVision OV08D10"),
+    "s5k3p9": ("sunny_s5k3p9", "front, Samsung S5K3P9"),
+    "imx766": ("qtech_imx766_main", "main, Sony IMX766"),
+    "ov02b10": ("shine_ov02b", "macro, OmniVision OV02B10"),
+}
+
+# refPtV1 index -> illuminant CCT (K). Order inferred from the grey points (sorted from
+# cold to warm; the fit is best with D65 at 1, D50 at 3, A at 8, horizon at 9). Medium
+# confidence, see README.md.
+REF_LABELS = {1: 6504, 3: 5003, 8: 2856, 9: 2300}
+
+M_RGB2XYZ = [[-0.14282, 1.54924, -0.95641],
+             [-0.32466, 1.57837, -0.73191],
+             [-0.68202, 0.77073, 0.56332]]  # libcamera src/ipa/libipa/colours.cpp:65
+
+
+def est_cct(r, g, b):
+    v = [sum(M_RGB2XYZ[i][j] * x for j, x in enumerate((r, g, b))) for i in range(3)]
+    s = sum(v)
+    x, y = v[0] / s, v[1] / s
+    n = (x - 0.3320) / (0.1858 - y)
+    return 449 * n ** 3 + 3525 * n ** 2 + 6823.3 * n + 5520.33
+
+
+def ct_mapper(refs):
+    """True CCT -> libcamera's estimate, piecewise linear in mired through the labelled
+    reference points, extended linearly at both ends."""
+    pts = sorted((1e6 / T, 1e6 / est_cct(refs[i][0], 1, refs[i][1]))
+                 for i, T in REF_LABELS.items())
+
+    def f(T):
+        m = 1e6 / T
+        seg = len(pts) - 2
+        for k in range(len(pts) - 1):
+            if m <= pts[k + 1][0]:
+                seg = k
+                break
+        (x0, y0), (x1, y1) = pts[seg], pts[seg + 1]
+        return 1e6 / (y0 + (y1 - y0) * (m - x0) / (x1 - x0))
+    return f
+
+
+def ccm_points(ccms, mapct):
+    """Each stock region [start, end] holds one matrix; write it at both ends so
+    libcamera's linear interpolation reproduces the stock blend between regions."""
+    pts = {}
+    for c in ccms:
+        st, en = c["cct"]
+        for T in (st, en):
+            if T <= 1 or T >= 10000:
+                continue
+            pts[int(round(mapct(T)))] = c["m"]
+    if not pts:  # one matrix for all temperatures
+        pts[int(round(mapct(5000)))] = ccms[0]["m"]
+    return sorted(pts.items())
+
+
+def fmt_list(vals, per_line, indent):
+    lines = []
+    for i in range(0, len(vals), per_line):
+        lines.append(indent + ", ".join("%.4g" % v for v in vals[i:i + per_line]))
+    return "[\n" + ",\n".join(lines) + " ]"
+
+
+# Black level per gain measured on this phone (camapp, 2026-10-18 on kernel #131, raw 10-bit frames at
+# 100 us, dark room; tmp/camapp/blk.sh, blkan.py): imx766 64.0 to 64.3 at gain 1, 16 and 64; ov08d10
+# 64.0 to 64.9 at gain 1 and 16, every Bayer plane. Stock's demuxblklevel14 rises to 73-80 at high gain,
+# which does not hold for our register setup: subtracting it (69-70 at gain 64) crushed 5-6 codes of shadow. So
+# the per-gain table (libcamera 0.7.2-4.8 patch 0012, phone-hdrplus --gain) is written only for sensors
+# with their own measured levels here: model -> [(gain, [R, Gr, Gb, B])], 10-bit codes.
+MEASURED_BLACK = {}
+
+
+def write_yaml(model, info, d, path, lsc, luxd=None):
+    mapct = ct_mapper(d["awb_ref_points"])
+    ctk = lambda T: 100000 if T >= 10000 else (1000 if T <= 1 else int(round(mapct(T))))
+    bl = d["black_level_10bit"][0]["level"]
+    black16 = int(round(sum(bl) / 4)) << 6
+    out = []
+    out.append("# SPDX-License-Identifier: CC0-1.0")
+    out.append("%YAML 1.1")
+    out.append("---")
+    out.append("# %s. Generated by port/packages/libcamera/tuning/make_tuning.py" % info)
+    out.append("# from the phone's own stock tuning (%s, section %s)." % (d["module"], d["ccm_section"]))
+    out.append("# CCM keys (ct) are true kelvin, the scale of Awb: cct and of the colour temperature the IPA reports")
+    out.append("# (libcamera 0.7.2-19, camera-isp/AWB-DESIGN.md).")
+    out.append("version: 1")
+    out.append("algorithms:")
+    out.append("  - BlackLevel:")
+    hi = d["black_level_10bit"][-1]
+    out.append("      # %s at 10 bits (stock, gain 1x; %s at gain %s)" % (bl, hi["level"], hi["gain"][0]))
+    out.append("      blackLevel: %d" % black16)
+    stock = L.black_levels(luxd) if luxd else []
+    if stock and max(max(v) for _, v in stock) > min(min(v) for _, v in stock):
+        g, v = stock[-1]
+        out.append("      # stock demuxblklevel14 rises to %s at gain %g; measured here: flat, not used" % (v, g))
+    bls = MEASURED_BLACK.get(model, [])
+    if bls:
+        # libcamera 0.7.2-4.8 (patch 0012): black level by analogue gain, linear between points
+        out.append("      # measured black level per sensor gain: R Gr Gb B, 10-bit codes")
+        out.append("      gains: [ %s ]" % ", ".join("%g" % g for g, _ in bls))
+        out.append("      levels: [ %s ]" % ", ".join("%g" % x for _, v in bls for x in v))
+    out.append("  - Awb:")
+    # grey points of the stock illuminants (R/G, B/G), cold to warm; indices 4 to 6 sit off the
+    # daylight locus (low B/G for their R/G: fluorescent). Used by libcamera 0.7.2-4.7 and later
+    # (patch 0010, chromaticity vote); older builds ignore the keys.
+    refs = d["awb_ref_points"]
+    chain = [refs[i] for i in (0, 1, 2, 3, 7, 8, 9)]
+    out.append("      # stock grey points (R/G, B/G), cold to warm: shade, D65, D50, ... , A, horizon")
+    out.append("      locus: [ %s ]" % ", ".join("%.4f, %.4f" % p for p in chain))
+    out.append("      fluorescent: [ %s ]" % ", ".join("%.4f, %.4f" % refs[i] for i in (4, 5, 6)))
+    # true colour temperature of each locus point (used by phone-hdrplus to pick a CCM): mired-linear
+    # in the locus position through the labelled points (REF_LABELS), extrapolated at the ends
+    lab = {1: 6504, 3: 5003, 8: 2856, 9: 2300}
+    pos = {i: k for k, i in enumerate((0, 1, 2, 3, 7, 8, 9))}
+    pm = sorted((pos[i], 1e6 / T) for i, T in lab.items())
+    def kelvin(k):
+        for a in range(len(pm) - 1):
+            if k <= pm[a + 1][0] or a == len(pm) - 2:
+                (x0, y0), (x1, y1) = pm[a], pm[a + 1]
+                return 1e6 / (y0 + (y1 - y0) * (k - x0) / (x1 - x0))
+    out.append("      cct: [ %s ]" % ", ".join("%d" % round(kelvin(k)) for k in range(7)))
+    out.append("      strength: 0.92")
+    out.append("  - Ccm:")
+    out.append("      ccms:")
+    inv = {}
+    for c in d["ccm"]:
+        for T in c["cct"]:
+            inv[int(round(mapct(T)))] = T
+    for ct, m in ccm_points(d["ccm"], mapct):
+        out.append("        - ct: %d  # stock %s K, lux index %s" % (ct, int(inv.get(ct, 5000)), d["ccm"][0]["lux"]))
+        out.append("          k: %d" % int(inv.get(ct, 5000)))
+        out.append("          ccm: [ %s," % ", ".join("%.4f" % x for x in m[0:3]))
+        out.append("                 %s," % ", ".join("%.4f" % x for x in m[3:6]))
+        out.append("                 %s ]" % ", ".join("%.4f" % x for x in m[6:9]))
+    ccl, ccsec = (L.ccm_tables(luxd) if luxd else ([], None))
+    if ccl:
+        # libcamera 0.7.2-4.8 (patch 0012): one CCM set per stock lux band; within a band the
+        # matrices sit at both ends of their CCT range (estimator scale, true K in k), between
+        # bands the IPA blends linearly in lux index. Not "- ct:" entries: phone-hdrplus's scanner
+        # reads those as the plain list above.
+        out.append("      # stock %s by lux index band and colour temperature" % ccsec)
+        out.append("      luxccms:")
+        bands = sorted({c["lux"] for c in ccl})
+        for lb in bands:
+            pts = {}
+            for c in ccl:
+                if c["lux"] != lb:
+                    continue
+                for T in c["cct"]:
+                    if 1 < T < 10000:
+                        pts[ctk(T)] = (T, c["m"])
+            if not pts:
+                c0 = [c for c in ccl if c["lux"] == lb][0]
+                pts[ctk(5000)] = (5000, c0["m"])
+            items = sorted(pts.items())
+            out.append("        - lux: [ %g, %g ]" % lb)
+            out.append("          ct: [ %s ]" % ", ".join("%d" % k for k, _ in items))
+            out.append("          k: [ %s ]" % ", ".join("%d" % v[0] for _, v in items))
+            out.append("          m: [ %s ]" % ",\n               ".join(
+                ", ".join("%.4f" % x for x in v[1]) for _, v in items))
+    if lsc and d["lsc"]:
+        t = d["lsc"][0]
+        g = [(a + b) / 2 for a, b in zip(t["gr"], t["gb"])]
+        out.append("  - LensShading:")
+        out.append("      # stock lsc41 table, lux index %s, %d x %d nodes over the full frame," % (t["lux"], 17, 13))
+        out.append("      # row-major from the top left; G is the mean of Gr and Gb.")
+        out.append("      grid: [ 17, 13 ]")
+        out.append("      strength: 1.0")
+        for ch, vals in (("r", t["r"]), ("g", g), ("b", t["b"])):
+            out.append("      %s: %s" % (ch, fmt_list(vals, 17, "          ")))
+        lt = L.lsc_tables(luxd) if luxd else []
+        if lt:
+            # libcamera 0.7.2-4.8 (patch 0012) and phone-hdrplus --lux: the tables by lux index and
+            # colour temperature (ct in the estimator scale, k true kelvin). Stock flattens the
+            # correction in the dark instead of amplifying corner noise.
+            out.append("      # stock lsc41_ife_v2 by lux index and colour temperature")
+            out.append("      tables:")
+            for e in lt:
+                out.append("        - lux: [ %g, %g ]" % e["lux"])
+                out.append("          ct: [ %d, %d ]" % (ctk(e["cct"][0]), ctk(e["cct"][1])))
+                out.append("          k: [ %g, %g ]" % e["cct"])
+                for ch in ("r", "g", "b"):
+                    out.append("          %s: %s" % (ch, fmt_list(e[ch], 17, "              ")))
+    gl = L.gamma_tables(luxd) if luxd else []
+    out.append("  - Adjust:")
+    if gl:
+        # libcamera 0.7.2-4.8 (patch 0012): the stock output curve (gamma15_ipe_v2, 257 points over
+        # the linear input, 0..1) by lux index, in place of a 1/2.2 power
+        out.append("      # stock gamma15_ipe_v2 by lux index, 257 points, output 0..1")
+        out.append("      luts:")
+        for e in gl:
+            out.append("        - lux: [ %g, %g ]" % e["lux"])
+            out.append("          lut: %s" % fmt_list([round(x, 5) for x in e["lut"]], 16, "              "))
+    out.append("  - Agc:")
+    if luxd:
+        # lux index as the stock trigger trees use it: 1.03x exposure steps (exposure time in us
+        # times analogue gain) above luxIndexBase, plus the stops auto exposure is still short of
+        # when it has run out of range. The base (one line of the full mode at 1x) is our choice:
+        # it puts office light near 245, a living room near 320, 5 lux near 385.
+        out.append("      luxIndexBase: 20.0")
+    nz = L.noise_tables(luxd) if luxd else []
+    if nz:
+        out.append("# stock bpcabf41_ife_v2 noise model: standard deviation (12-bit units) against luma")
+        out.append("# (12-bit / 64) per sensor gain. Read by phone-hdrplus; libcamera ignores this key.")
+        out.append("noise:")
+        out.append("  gains: [ %s ]" % ", ".join("%g" % g for g, _ in nz))
+        out.append("  sigma: %s" % fmt_list([x for _, v in nz for x in v], 16, "      "))
+    out.append("...")
+    with open(path, "w") as f:
+        f.write("\n".join(out) + "\n")
+
+
+def main(argv):
+    if len(argv) < 3:
+        print(__doc__)
+        return 2
+    odm, outdir = argv[1], argv[2]
+    lsc = "--lsc" in argv
+    lux_root = argv[argv.index("--lux") + 1] if "--lux" in argv else None
+    os.makedirs(outdir, exist_ok=True)
+    for model, (mod, info) in SENSORS.items():
+        src = os.path.join(odm, "com.qti.tuned.%s.bin" % mod)
+        if not os.path.exists(src):
+            print("skip", model, "(no", src + ")")
+            continue
+        d = D.decode(src)
+        dst = os.path.join(outdir, model + ".yaml")
+        luxd = os.path.join(lux_root, mod) if lux_root else None
+        if luxd and not os.path.isdir(luxd):
+            print("no exports for", model, "in", luxd)
+            luxd = None
+        write_yaml(model, info, d, dst, lsc, luxd)
+        print("wrote", dst)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

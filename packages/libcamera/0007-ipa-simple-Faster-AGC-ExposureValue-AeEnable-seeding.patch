@@ -1,0 +1,235 @@
+From 0f4ac092e9fc961c30b035bde2abf12e944a57b0 Mon Sep 17 00:00:00 2001
+From: 10t port <port@localhost>
+Date: Sat, 17 Oct 2026 09:24:55 -0700
+Subject: [PATCH] ipa: simple: Faster AGC, ExposureValue, AeEnable and exposure
+ seeding
+
+Statistics arrive every fourth frame and the sensor applies new values two
+frames later, so each statistics run can correct by up to one stop instead
+of 10%. ExposureValue shifts the target, AeEnable false keeps the exposure,
+ExposureTime and AnalogueGain set it once (a starting point while auto
+exposure runs). The total exposure is split exposure time first, then gain.
+---
+ src/ipa/simple/algorithms/agc.cpp | 143 ++++++++++++++++++------------
+ src/ipa/simple/algorithms/agc.h   |   5 ++
+ src/ipa/simple/ipa_context.h      |   6 ++
+ 3 files changed, 95 insertions(+), 59 deletions(-)
+
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index a13a755..80ca309 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -40,86 +40,104 @@ static constexpr float kExposureOptimal = kExposureBinsCount / 2.0;
+ static constexpr float kExposureSatisfactory = 0.2;
+ 
+ /*
+- * Proportional gain for exposure/gain adjustment. Maps the MSV error to a
+- * multiplicative correction factor:
+- *
+- *   factor = 1.0 + kExpProportionalGain * error
+- *
+- * With kExpProportionalGain = 0.04:
+- *   - max error ~2.5 -> factor 1.10 (~10% step, same as before)
+- *   - error 1.0      -> factor 1.04 (~4% step)
+- *   - error 0.3      -> factor 1.012 (~1.2% step)
+- *
+- * This replaces the fixed 10% bang-bang step with a proportional correction
+- * that converges smoothly and avoids overshooting near the target.
++ * Correction per statistics run. Statistics arrive every fourth frame and the
++ * sensor applies new values two frames later, so each run sees the result of
++ * the previous one and the step can be large: a factor of 2^(kExpStopsPerBin *
++ * error), at most one stop either way. A daylight scene opened after a dark
++ * room settles in about five runs (20 frames) instead of several seconds.
+  */
+-static constexpr float kExpProportionalGain = 0.04;
++static constexpr float kExpStopsPerBin = 0.7;
++static constexpr float kExpMaxStop = 1.0;
++
++Agc::Agc()
++{
++}
++
++int Agc::init(IPAContext &context,
++	      [[maybe_unused]] const ValueNode &tuningData)
++{
++	context.ctrlMap[&controls::AeEnable] = ControlInfo(false, true, true);
++	context.ctrlMap[&controls::ExposureValue] = ControlInfo(-4.0f, 4.0f, 0.0f);
++	context.ctrlMap[&controls::ExposureTime] = ControlInfo(1, 2000000, 33333);
++	context.ctrlMap[&controls::AnalogueGain] = ControlInfo(1.0f, 64.0f, 1.0f);
++	return 0;
++}
+ 
+ /*
+- * Maximum multiplicative step per frame, to bound the correction when the
+- * scene changes dramatically.
++ * ExposureTime and AnalogueGain set the exposure once (the next statistics
++ * run sends them to the sensor). With AeEnable false they stay; with auto
++ * exposure on they are a starting point, which lets a new pipeline begin at
++ * the exposure of the previous one instead of searching for it again.
+  */
+-static constexpr float kExpMaxStep = 0.15;
+-
+-Agc::Agc()
++void Agc::queueRequest(IPAContext &context,
++		       [[maybe_unused]] const uint32_t frame,
++		       [[maybe_unused]] IPAFrameContext &frameContext,
++		       const ControlList &controls)
+ {
++	auto &agc = context.activeState.agc;
++	const auto &cfg = context.configuration.agc;
++
++	const auto &ae = controls.get(controls::AeEnable);
++	if (ae)
++		agc.manual = !*ae;
++
++	const auto &ev = controls.get(controls::ExposureValue);
++	if (ev)
++		agc.ev = std::clamp(*ev, -4.0f, 4.0f);
++
++	const auto &time = controls.get(controls::ExposureTime);
++	const auto &gain = controls.get(controls::AnalogueGain);
++	if ((time || gain) && cfg.lineDuration.get<std::micro>() > 0) {
++		if (!agc.valid) {
++			agc.exposure = cfg.exposureMax / 2;
++			agc.again = cfg.againMin;
++		}
++		if (time)
++			agc.exposure = std::clamp(
++				static_cast<int32_t>(*time / cfg.lineDuration.get<std::micro>()),
++				cfg.exposureMin, cfg.exposureMax);
++		if (gain)
++			agc.again = std::clamp(static_cast<double>(*gain),
++					       cfg.againMin, cfg.againMax);
++		agc.valid = true;
++		agc.pending = true;
++	}
+ }
+ 
+ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV)
+ {
+ 	int32_t &exposure = frameContext.sensor.exposure;
+ 	double &again = frameContext.sensor.gain;
++	const auto &cfg = context.configuration.agc;
+ 
+-	double error = kExposureOptimal - exposureMSV;
++	double target = std::clamp(kExposureOptimal *
++					   std::pow(2.0, 0.6 * context.activeState.agc.ev),
++				   1.2, 4.6);
++	double error = target - exposureMSV;
+ 
+ 	if (std::abs(error) <= kExposureSatisfactory)
+ 		return;
+ 
+-	/*
+-	 * Compute a proportional correction factor. The sign of the error
+-	 * determines the direction: positive error means too dark (increase),
+-	 * negative means too bright (decrease).
+-	 */
+-	float step = std::clamp(static_cast<float>(error) * kExpProportionalGain,
+-				-kExpMaxStep, kExpMaxStep);
+-	float factor = 1.0f + step;
+-
+-	if (factor > 1.0f) {
+-		/* Scene too dark: increase exposure first, then gain. */
+-		if (exposure < context.configuration.agc.exposureMax) {
+-			int32_t next = static_cast<int32_t>(exposure * factor);
+-			exposure = std::max(next, exposure + 1);
+-		} else {
+-			double next = again * factor;
+-			if (next - again < context.configuration.agc.againMinStep)
+-				again += context.configuration.agc.againMinStep;
+-			else
+-				again = next;
+-		}
+-	} else {
+-		/* Scene too bright: decrease gain first, then exposure. */
+-		if (again > context.configuration.agc.again10) {
+-			double next = again * factor;
+-			if (again - next < context.configuration.agc.againMinStep)
+-				again -= context.configuration.agc.againMinStep;
+-			else
+-				again = next;
+-		} else {
+-			int32_t next = static_cast<int32_t>(exposure * factor);
+-			exposure = std::min(next, exposure - 1);
+-		}
+-	}
+-
+-	exposure = std::clamp(exposure, context.configuration.agc.exposureMin,
+-			      context.configuration.agc.exposureMax);
+-	again = std::clamp(again, context.configuration.agc.againMin,
+-			   context.configuration.agc.againMax);
++	double factor = std::pow(2.0, std::clamp(static_cast<double>(kExpStopsPerBin) * error,
++						 -static_cast<double>(kExpMaxStop),
++						 static_cast<double>(kExpMaxStop)));
++
++	/* Split the new total: exposure time first, then analogue gain. */
++	double total = static_cast<double>(exposure) * std::max(again, cfg.againMin) * factor;
++	int32_t next = static_cast<int32_t>(std::lround(total / cfg.again10));
++	if (next == exposure && factor > 1.0)
++		next++;
++	exposure = std::clamp(next, cfg.exposureMin, cfg.exposureMax);
++	double nextGain = total / exposure;
++	if (exposure < cfg.exposureMax && nextGain > cfg.again10)
++		nextGain = cfg.again10;
++	again = std::clamp(nextGain, cfg.againMin, cfg.againMax);
+ 
+ 	context.activeState.agc.exposure = exposure;
+ 	context.activeState.agc.again = again;
+ 
+ 	LOG(IPASoftExposure, Debug)
+-		<< "exposureMSV " << exposureMSV
++		<< "exposureMSV " << exposureMSV << " target " << target
+ 		<< " error " << error << " factor " << factor
+ 		<< " exp " << exposure << " again " << again;
+ }
+@@ -145,6 +163,13 @@ void Agc::process(IPAContext &context,
+ 		context.activeState.agc.valid = true;
+ 	}
+ 
++	if (context.activeState.agc.pending || context.activeState.agc.manual) {
++		frameContext.sensor.exposure = context.activeState.agc.exposure;
++		frameContext.sensor.gain = context.activeState.agc.again;
++		context.activeState.agc.pending = false;
++		return;
++	}
++
+ 	if (!stats->valid) {
+ 		/*
+ 		 * Use the new exposure and gain values calculated the last time
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+index 112d9f5..3b54804 100644
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -19,6 +19,11 @@ public:
+ 	Agc();
+ 	~Agc() = default;
+ 
++	int init(IPAContext &context, const ValueNode &tuningData) override;
++	void queueRequest(IPAContext &context, const uint32_t frame,
++			  IPAFrameContext &frameContext,
++			  const ControlList &controls) override;
++
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats,
+diff --git a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
+index 8ccfacb..3e593d4 100644
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -40,6 +40,12 @@ struct IPAActiveState {
+ 		int32_t exposure;
+ 		double again;
+ 		bool valid;
++		/* AeEnable false: keep exposure and gain as set */
++		bool manual;
++		/* ExposureValue, in stops */
++		float ev;
++		/* ExposureTime or AnalogueGain arrived: send them once */
++		bool pending;
+ 	} agc;
+ 
+ 	struct {
+-- 
+2.50.1 (Apple Git-155)
+

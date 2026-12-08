@@ -1,0 +1,13 @@
+/* Fonts. Kept apart from theme.css because theme.css is replaced when the theme changes. */
+@font-face {
+  font-family: "Geist";
+  src: url("/theme/fonts/Geist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("/theme/fonts/GeistMono-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}

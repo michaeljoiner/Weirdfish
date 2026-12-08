@@ -1,0 +1,78 @@
+From 392d3a5c3851470499f58af52915e9a6431a4649 Mon Sep 17 00:00:00 2001
+From: OnePlus 10T port <noreply@example.invalid>
+Date: Sun, 18 Oct 2026 17:56:59 -0700
+Subject: [PATCH 8/9] usb: typec: ucsi: glink: OnePlus SM8475 firmware: imply
+ the partner USB flag
+
+The OnePlus SM8475 ADSP firmware never sets the partner's USB flag in
+GET_CONNECTOR_STATUS. ucsi_register_port() only hands a role to the USB
+controller when that flag is set, so with the connector linked to dwc3 a
+host plugged in at boot got USB_ROLE_NONE and the gadget stayed detached
+until a replug. On this board every DFP or UFP partner is USB 2.0 data:
+set the flag for those, keyed on the firmware's compatible.
+
+Replaces port patch 0042 (same logic; of_machine_is_compatible() gone).
+---
+ drivers/usb/typec/ucsi/ucsi_glink.c | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/drivers/usb/typec/ucsi/ucsi_glink.c b/drivers/usb/typec/ucsi/ucsi_glink.c
+index 1db0c88..6eddd81 100644
+--- a/drivers/usb/typec/ucsi/ucsi_glink.c
++++ b/drivers/usb/typec/ucsi/ucsi_glink.c
+@@ -77,6 +77,7 @@ struct pmic_glink_ucsi {
+ 	spinlock_t state_lock;
+ 	bool ucsi_registered;
+ 	bool pd_running;
++	bool partner_usb_implied;	/* firmware leaves the partner USB flag clear */
+ 
+ 	u8 read_buf[UCSI_BUF_V2_SIZE];
+ };
+@@ -214,6 +215,26 @@ static void pmic_glink_ucsi_connector_status(struct ucsi_connector *con)
+ 		return;
+ 	}
+ 
++	/*
++	 * The OnePlus SM8475 ADSP firmware never sets the partner's USB flag.
++	 * ucsi_register_port() then sets USB_ROLE_NONE for a host that is
++	 * already plugged in at boot, dwc3-qcom keeps the VBUS override off
++	 * and the gadget never enumerates (a later replug works, because
++	 * ucsi_partner_change() only looks at the partner type). The port is
++	 * USB 2.0 data on every DFP or UFP partner, so report USB for those.
++	 */
++	if (ucsi->partner_usb_implied) {
++		u8 type = UCSI_CONSTAT(con, PARTNER_TYPE);
++
++		if (type == UCSI_CONSTAT_PARTNER_TYPE_DFP ||
++		    type == UCSI_CONSTAT_PARTNER_TYPE_UFP ||
++		    type == UCSI_CONSTAT_PARTNER_TYPE_CABLE_AND_UFP) {
++			struct ucsi_bitfield f = UCSI_CONSTAT_PARTNER_FLAG_USB;
++
++			__set_bit(f.offset, con->status);
++		}
++	}
++
+ 	if (con->num > PMIC_GLINK_MAX_PORTS ||
+ 	    !ucsi->port_orientation[con->num - 1])
+ 		return;
+@@ -378,6 +399,7 @@ static unsigned long quirk_sm8450 = UCSI_DELAY_DEVICE_PDOS;
+ static unsigned long quirk_x1e80100 = UCSI_DELAY_DEVICE_PDOS | UCSI_USB4_IMPLIES_USB;
+ 
+ static const struct of_device_id pmic_glink_ucsi_of_quirks[] = {
++	{ .compatible = "oneplus,sm8475-pmic-glink", .data = &quirk_sm8450, },
+ 	{ .compatible = "qcom,glymur-pmic-glink", .data = &quirk_sm8450, },
+ 	{ .compatible = "qcom,kaanapali-pmic-glink", .data = &quirk_sm8450, },
+ 	{ .compatible = "qcom,qcm6490-pmic-glink", .data = &quirk_sc8280xp, },
+@@ -425,6 +447,9 @@ static int pmic_glink_ucsi_probe(struct auxiliary_device *adev,
+ 	if (match)
+ 		ucsi->ucsi->quirks = *(unsigned long *)match->data;
+ 
++	ucsi->partner_usb_implied = device_is_compatible(dev->parent,
++							 "oneplus,sm8475-pmic-glink");
++
+ 	ucsi_set_drvdata(ucsi->ucsi, ucsi);
+ 
+ 	device_for_each_child_node_scoped(dev, fwnode) {
+-- 
+2.50.1 (Apple Git-155)
+

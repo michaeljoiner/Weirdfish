@@ -1,0 +1,52 @@
+From b1af093371f5c776296e9e735128769fd4d6b755 Mon Sep 17 00:00:00 2001
+From: camera <camera@localhost>
+Date: Fri, 16 Oct 2026 23:01:47 -0700
+Subject: [PATCH] media: i2c: ov08d10: expose fwnode orientation and rotation
+
+libcamera finds no location or rotation for the ultrawide (it lists it
+as 'ov08d10' instead of 'Internal back camera' and warns that the driver
+needs fixing). Parse the fwnode device properties and add the
+V4L2_CID_CAMERA_ORIENTATION and V4L2_CID_CAMERA_SENSOR_ROTATION controls,
+as most sensor drivers do. The DT already carries orientation = <1> and
+rotation = <90>.
+---
+ drivers/media/i2c/ov08d10.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/i2c/ov08d10.c b/drivers/media/i2c/ov08d10.c
+index 2dab8fe..b00f07f 100644
+--- a/drivers/media/i2c/ov08d10.c
++++ b/drivers/media/i2c/ov08d10.c
+@@ -976,6 +976,7 @@ static const struct v4l2_ctrl_ops ov08d10_ctrl_ops = {
+ 
+ static int ov08d10_init_controls(struct ov08d10 *ov08d10)
+ {
++	struct v4l2_fwnode_device_properties props;
+ 	struct v4l2_ctrl_handler *ctrl_hdlr;
+ 	u8 link_freq_size;
+ 	s64 exposure_max;
+@@ -987,7 +988,7 @@ static int ov08d10_init_controls(struct ov08d10 *ov08d10)
+ 	int ret;
+ 
+ 	ctrl_hdlr = &ov08d10->ctrl_handler;
+-	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 8);
++	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 10);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1058,6 +1059,12 @@ static int ov08d10_init_controls(struct ov08d10 *ov08d10)
+ 	if (ov08d10->vflip)
+ 		ov08d10->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
+ 
++	ret = v4l2_fwnode_device_parse(ov08d10->dev, &props);
++	if (ret)
++		return ret;
++
++	v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &ov08d10_ctrl_ops, &props);
++
+ 	if (ctrl_hdlr->error)
+ 		return ctrl_hdlr->error;
+ 
+-- 
+2.50.1 (Apple Git-155)
+

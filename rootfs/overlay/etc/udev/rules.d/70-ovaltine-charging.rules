@@ -1,0 +1,3 @@
+# qcom_battmgr (kernel patch 0041): phone-idled (the phone's user, uid and gid 1000) tells the charger when the
+# screen is on, so the 35/37 C input caps apply only then, as on stock.
+ACTION=="add", SUBSYSTEM=="module", KERNEL=="qcom_battmgr", RUN+="/usr/bin/chgrp 1000 /sys/module/qcom_battmgr/parameters/oplus_screen_on", RUN+="/usr/bin/chmod 0664 /sys/module/qcom_battmgr/parameters/oplus_screen_on"
