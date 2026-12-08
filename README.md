@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/media/weirdfish-logo.png" alt="Weirdfish logo: a cartoon fish with blue, purple, pink, orange and green stripes" width="200"></p>
+
 # Weirdfish
 
 **Linux for the OnePlus 10T (codename `ovaltine`)**: a mainline Linux 7.3-rc7 kernel with project patches, Arch Linux ARM userland, and a touch-oriented phone shell on Hyprland with optional AI agents.
@@ -61,16 +63,10 @@ row are in this repository and scheduled for the next release; all other feature
 | Camera: four lenses, 4K30 video | Settings | Agents app |
 | <img src="docs/media/agent-browser.jpg" alt="Chromium displaying the OnePlus 10T Wikipedia page with the agent pointer and bottom status pill reading Thinking" width="240"> | <img src="docs/media/agent-done.jpg" alt="Agent chat showing a request for a Christmas live wallpaper, the agent summary and a green Done row" width="240"> | <img src="docs/media/agent-undo.jpg" alt="Agent session in the Agents app showing a change summary, 9 files changed and an Undo button" width="240"> |
 | Agent operating Chromium via UI automation | Completed agent turn summary and Done row | Changed file count and Undo button |
-| <img src="docs/media/voice.jpg" alt="Voice assistant answer card displayed over the home screen" width="240"> | <img src="docs/media/mod-neon.jpg" alt="Home screen restyled into a neon HUD by an agent mod with glowing icon frames and a cyan status bar" width="240"> | <img src="docs/media/app-built.jpg" alt="Focus Timer app created by an agent on the phone showing 25:00 with Start, Pause and Reset buttons" width="240"> |
-| Voice assistant answer card | Home screen modified via a mod | Focus Timer app built by an agent |
+| <img src="docs/media/voice.jpg" alt="Voice assistant answer card displayed over the home screen" width="240"> | | |
+| Voice assistant answer card | | |
 
 First-boot setup screens are documented in [docs/INSTALL.md](docs/INSTALL.md), section 10.
-
-**Video:** [`weirdfish-showcase.mp4`](https://github.com/michaeljoiner/Weirdfish/releases/download/v8.2/weirdfish-showcase.mp4)
-(1 min 49 s, vertical, 60 fps, silent, 12 MB), attached to the 8.2 release. Screen recording from the development
-phone showing the lock screen and media card, home screen pages and App Library, quick settings, live wallpapers and
-icon styles, the on-screen keyboard, Chromium with picture-in-picture, the app switcher, an agent adding a reminder,
-Ask from search, and Settings.
 
 ## What works
 
