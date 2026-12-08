@@ -24,7 +24,7 @@ from gi.repository import Gio, GLib  # noqa: E402
 try:
     from gi.repository import GLibUnix
     unix_signal_add = GLibUnix.signal_add
-except ImportError:       # older PyGObject
+except (ImportError, AttributeError):       # older PyGObject, or a GLibUnix typelib without signal_add (Ubuntu 24.04)
     unix_signal_add = GLib.unix_signal_add
 
 BUS = "net.reactivated.Fprint"

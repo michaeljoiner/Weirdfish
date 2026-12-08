@@ -13,6 +13,21 @@ const SEED = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 const R = await import(path.join(SEED, "shell/apprender.mjs"));
 const TOKEN = "ab".repeat(32);
 
+// Why a headless render cannot run here, or "" when it can. A Chromium file that exists is not enough: a CI runner can
+// have a launcher stub (snap) or a sandbox the kernel refuses (Ubuntu 24.04 restricts user namespaces), so try it.
+function noRenderReason() {
+  const bin = R.findChromium();
+  if (!bin) return "no Chromium here";
+  const prof = fs.mkdtempSync(path.join(os.tmpdir(), "apprender-probe-"));
+  try {
+    const r = spawnSync(bin, ["--headless=new", "--no-first-run", "--disable-extensions", `--user-data-dir=${prof}`, "--dump-dom", "about:blank"],
+      { encoding: "utf8", timeout: 30000, stdio: ["ignore", "pipe", "ignore"] });
+    return r.status === 0 && /<html/i.test(r.stdout || "") ? "" : `Chromium at ${bin} cannot start headless here (exit ${r.status ?? r.signal ?? r.error?.code})`;
+  } catch (e) { return `Chromium at ${bin} cannot start headless here: ${e.message}`; }
+  finally { fs.rmSync(prof, { recursive: true, force: true }); }
+}
+const NO_RENDER = noRenderReason();
+
 // A stand-in for phone-server: serves /apps/demo/ and answers /api/hello only with the token cookie.
 async function fakeServer(page) {
   const seen = [];
@@ -48,14 +63,13 @@ test("no Chromium: renderApp skips with a reason, app-check --render warns and s
   assert.ok(j.findings.some((f) => f.id === "render" && f.level === "warn"));
 });
 
-test("server not answering: skipped, not an error", async () => {
-  if (!R.findChromium()) return;
+test("server not answering: skipped, not an error", { skip: NO_RENDER }, async () => {
   const r = await R.renderApp("demo", { api: "http://127.0.0.1:9" });
   assert.equal(r.skipped, true);
   assert.match(r.error, /not answering/);
 });
 
-test("live render: token cookie sent, screenshot, text, page errors and failed loads", { skip: !R.findChromium() && "no Chromium here" }, async () => {
+test("live render: token cookie sent, screenshot, text, page errors and failed loads", { skip: NO_RENDER }, async () => {
   const page = `<!doctype html><meta name=viewport content="width=device-width"><body><h1>Tip Calculator</h1><p id=o>...</p>
 <script src="missing.js"></script>
 <script>fetch("/api/hello").then((r) => r.json()).then((j) => { document.getElementById("o").textContent = "Server says " + j.hi; });

@@ -15,8 +15,18 @@ import tempfile
 import threading
 import time
 
-import gi
-from gi.repository import Gio, GLib
+
+def skip(why):
+    """A missing dependency is a skip with a reason, not a failure (CI runners have no sensor, fprintd or phone user)."""
+    print("SKIP fpjvd_test: " + why)
+    sys.exit(0)
+
+
+try:
+    import gi
+    from gi.repository import Gio, GLib
+except (ImportError, ValueError) as e:
+    skip("PyGObject (python3-gi, gir1.2-glib-2.0) is not installed: " + str(e))
 
 here = os.path.dirname(os.path.abspath(__file__))
 FPJVD = os.environ.get("FPJVD", "/usr/local/sbin/fpjvd")
@@ -27,6 +37,11 @@ DEV = "/net/reactivated/Fprint/Device/0"
 DI = "net.reactivated.Fprint.Device"
 OWN = ("/org/phone/Fpjvd", "org.phone.Fpjvd")
 passed = failed = 0
+if not shutil.which("dbus-daemon"):
+    skip("dbus-daemon is not installed (it hosts the test's private bus)")
+for _what, _path in (("fpjvd", FPJVD), ("the fake backend", FAKE)):
+    if not os.path.exists(_path):
+        skip(_what + " is not at " + _path + " (set FPJVD and FAKE to the overlay copies)")
 
 
 def _phone_user():
@@ -40,6 +55,7 @@ def _phone_user():
 
 
 PHONE_USER = os.environ.get("FPJVD_TEST_USER") or _phone_user()
+UID = str(__import__("pwd").getpwnam(PHONE_USER).pw_uid)     # the daemon keys prints by the user's uid (1000 on the phone, 1001 on a runner)
 
 
 def check(name, cond, extra=""):
@@ -294,7 +310,10 @@ def main():
     d, c = start_daemon(addr, tmp)
     other = None
     try:
-        check("daemon owns the name", c is not None)
+        up = d.poll() is None and c is not None and c.err(lambda: c.call("/net/reactivated/Fprint/Manager", "net.reactivated.Fprint.Manager", "GetDevices")) is None
+        check("daemon owns the name", up, open(tmp + "/fpjvd.err").read()[-600:])
+        if not up:
+            sys.exit(1)       # the cleanup below still runs; nothing else can be checked without the daemon
         M = "/net/reactivated/Fprint/Manager"
         MI = "net.reactivated.Fprint.Manager"
         check("GetDefaultDevice", c.call(M, MI, "GetDefaultDevice") == (DEV,))
@@ -326,7 +345,7 @@ def main():
         check("stages learned from the backend", c.getprop("num-enroll-stages") == 5)
         check("print listed", c.dev("ListEnrolledFingers", ("",), "(s)") == (["left-index-finger"],))
         st = json.load(open(tmp + "/state/fingers.json"))
-        check("fingers.json maps the name", st["users"]["1000"].get("left-index-finger") == 1 and st["stages"] == 5, st)
+        check("fingers.json maps the name", st["users"][UID].get("left-index-finger") == 1 and st["stages"] == 5, st)
         check("fingers.json is 0600", oct(os.stat(tmp + "/state/fingers.json").st_mode & 0o777) == "0o600")
         c.dev("EnrollStop")
         check("EnrollStop again is NoActionInProgress", c.err(lambda: c.dev("EnrollStop")) == "NoActionInProgress")
@@ -337,7 +356,7 @@ def main():
         check("Finger queued while opening", c.call(OWN[0], OWN[1], "Finger") == (True,))
         check("first status without waiting for need-finger", wait(lambda: len(c.results("EnrollStatus")) >= 1) and c.results("EnrollStatus")[0][0] == "enroll-stage-passed")
         c.dev("EnrollStop")
-        check("cancelled enroll leaves no name", "right-thumb" not in json.load(open(tmp + "/state/fingers.json"))["users"]["1000"])
+        check("cancelled enroll leaves no name", "right-thumb" not in json.load(open(tmp + "/state/fingers.json"))["users"][UID])
         set_file(tmp, "enroll", "fail\n")
         c.sig.clear()
         c.dev("EnrollStart", ("right-thumb",), "(s)")
@@ -386,11 +405,11 @@ def main():
         # delete
         c.dev("DeleteEnrolledFinger", ("left-index-finger",), "(s)")
         check("per-finger delete", c.dev("ListEnrolledFingers", ("",), "(s)") == (["right-index-finger"],))
-        check("backend template gone", json.load(open(tmp + "/fake/templates.json"))["groups"]["1000"] == [2])
+        check("backend template gone", json.load(open(tmp + "/fake/templates.json"))["groups"][UID] == [2])
         check("delete a missing finger", c.err(lambda: c.dev("DeleteEnrolledFinger", ("left-index-finger",), "(s)")) == "NoEnrolledPrints")
         c.dev("DeleteEnrolledFingers2")
         check("delete all", c.err(lambda: c.dev("ListEnrolledFingers", ("",), "(s)")) == "NoEnrolledPrints")
-        check("backend empty", json.load(open(tmp + "/fake/templates.json"))["groups"]["1000"] == [])
+        check("backend empty", json.load(open(tmp + "/fake/templates.json"))["groups"][UID] == [])
 
         # idle close: the backend stops and the sensor would be off
         c.dev("Release")
