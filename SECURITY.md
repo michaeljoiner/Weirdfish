@@ -75,9 +75,9 @@ The home screen is built around AI agents (coding agents and an assistant) that 
 commands and drive apps on the phone. They run as your user and, once you turn Agents on, can reach root through
 `phone-sudo` without a password (`/etc/sudoers.d/20-phone-agents`). A release image ships without that rule: the
 first-boot setup and Settings > Agents install it after a warning, with your passcode or password, and turning Agents
-off removes it. `phone-sudo` refuses a list of dangerous commands (writing raw disks,
-deleting snapshots, changing passwords, rebooting), but its own documentation says it is a seatbelt against mistakes
-and prompt injection, not a sandbox. In practice:
+off removes it. `phone-sudo` blocks specific destructive commands (writing raw disks, deleting snapshots, changing passwords,
+rebooting), but functions only as a guard against common mistakes and prompt injection, not a security sandbox. In
+practice:
 
 - An agent, or anything that gets an agent to follow its instructions (a web page, an email, a document it reads), can
   do almost anything you can do, root included.
@@ -99,8 +99,8 @@ and prompt injection, not a sandbox. In practice:
   [phone-seed/docs/SECURITY.md](phone-seed/docs/SECURITY.md), "Confirm it's you", decision 8, and
   [docs/AGENTS.md](docs/AGENTS.md).
 
-If you install Weirdfish, don't sign in agents to accounts you can't afford to have misused, and don't keep secrets on
-the phone that an agent could read.
+If you install Weirdfish, do not sign agents into sensitive accounts or store credentials on the phone that an agent
+should not access.
 
 ### App isolation
 

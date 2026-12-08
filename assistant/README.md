@@ -166,7 +166,7 @@ clip are untouched; the previous binary is `bin/phone-pocketd.2026-10-17` (the n
 | Pocket via sherpa-onnx (phone-voxd pocket) | 386 to 1211 ms (whole sentence first; caps on) | 1.0 to 1.2 (2 threads) | 597 MB |
 | Matcha LJSpeech | 72 to 196 ms | 0.26 to 0.39 | 215 MB |
 
-Threads for pocketd: 1 thread is best (2 threads: same first audio, 0.86 CPU-s per spoken s;
-4 threads: 2.0). Whisper small.en transcribed all four Pocket voices word for word except one
-"Tonight" heard as "The night". Streaming recognizer: `test/asr-stream.mjs`; end to end with a
-real voice: `test/mac-voice.sh` (numbers in docs/ASSISTANT.md).
+Threads for pocketd: 1 thread had the lowest CPU cost per spoken second (2 threads: same first audio, 0.86 CPU-s per
+spoken s; 4 threads: 2.0). Whisper small.en transcribed all four Pocket voices word for word except one "Tonight"
+heard as "The night". Streaming recognizer: `test/asr-stream.mjs`; end to end with a real voice: `test/mac-voice.sh`
+(numbers in docs/ASSISTANT.md).

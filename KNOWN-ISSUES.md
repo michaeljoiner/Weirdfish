@@ -6,14 +6,14 @@ the one development phone, a CPH2417. A second phone may show problems nobody ha
 
 ## Safety first
 
-- **No emergency calls.** The phone refuses 911, 112 and other emergency numbers on purpose, on every call path, and
-  says so on the Emergency screen and in the Phone app. Never rely on a Weirdfish phone to call for help.
+- **No emergency calls.** The phone refuses 911, 112 and other emergency numbers by design, on every call path, and
+  displays a notice on the Emergency screen and in the Phone app. Do not rely on this device for emergency calls.
 - **Phone calls are unproven.** Release 8.2 adds call sound: during a mobile call the phone switches the audio DSP's
   voice path on. That path has carried sound in a loopback test on a simulated call, with no SIM in the phone. No real
   call has been made, and VoLTE (which US carriers need) has never been tried.
 - **Mobile data, SMS and MMS are untested.** The modem boots and talks to Linux, the phone picks an APN by itself,
-  and the screens were checked with a simulated modem, but no SIM has ever been in the phone under Linux. If you have
-  one to spare, [docs/SIM-TESTING.md](docs/SIM-TESTING.md) describes a safe ten-minute test.
+  and the screens were checked with a simulated modem, but no SIM has ever been in the phone under Linux.
+  [docs/SIM-TESTING.md](docs/SIM-TESTING.md) documents a ten-minute SIM test procedure.
 - **No speaker protection.** Stock Android runs a protection algorithm on the audio DSP that watches the speaker's
   temperature and excursion. Weirdfish doesn't have it yet, so the speakers are held 6 dB below full volume. Don't
   work around the cap.

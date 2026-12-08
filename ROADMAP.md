@@ -1,7 +1,7 @@
 # Roadmap
 
-Where Weirdfish is going, roughly in order. Nothing here has a date. This is a small project, and priorities move
-when the hardware surprises us. What is broken today is in [KNOWN-ISSUES.md](KNOWN-ISSUES.md).
+Planned work, roughly in priority order without target dates. Scope and order change based on hardware test results.
+Current faults are listed in [KNOWN-ISSUES.md](KNOWN-ISSUES.md).
 
 ## 1. First public release
 
@@ -18,7 +18,7 @@ when the hardware surprises us. What is broken today is in [KNOWN-ISSUES.md](KNO
 ## 2. Over-the-air updates
 
 Today the shell updates through a git repository on the phone, packages through pacman, and the kernel through a
-manual tool. The plan is one update path a stranger can trust, from the phone's Software update screen:
+manual tool. The planned design consolidates these into a signed update flow via Settings > Software update:
 
 1. **Package the system.** The shell, the apps and the system overlay become pacman packages (`ovaltine-shell`,
    `ovaltine-apps`, `ovaltine-system`), with install scripts that carry your settings across versions.
@@ -36,15 +36,15 @@ Every update keeps the snapshot before it, so a bad one can be rolled back as to
 
 ## 3. Calls and cellular
 
-- Mobile data and SMS with a real SIM, then MMS. Reports from other countries and carriers help a lot here
-  ([docs/SIM-TESTING.md](docs/SIM-TESTING.md)).
+- Mobile data and SMS with a real SIM, then MMS. Reports across countries and carriers are documented in
+  [docs/SIM-TESTING.md](docs/SIM-TESTING.md).
 - Voice calls with audio, then VoLTE. Release 8.2 has the call sound path (proven in a loopback on a simulated call);
   next is a real call with a SIM. VoLTE is the hard part: the 10T's modem expects Android's IMS stack.
 - Emergency calling. Until it works, the phone refuses emergency numbers and says why.
 
 ## 4. Hardware parity
 
-The goal is every part of the phone working as well as on stock, cameras first.
+The target is feature parity with stock hardware capabilities, starting with cameras.
 
 - **Cameras**: the hardware image processor instead of the GPU software one, phase-detect autofocus, the 50 MP mode,
   stabilisation (gyro-based for video, then the optical stabiliser), daylight tuning, 4K60 video. Ship the new auto
@@ -71,8 +71,8 @@ The goal is every part of the phone working as well as on stock, cameras first.
 
 Weirdfish is built for one phone, but most of it isn't specific to the 10T. The shell, apps, agents, update system
 and image build are meant to carry over to other phones with a mainline kernel. Phones on the same Snapdragon 8+ Gen 1
-(SM8475) or 8 Gen 1 (SM8450) are the easiest next targets. [docs/PORTING.md](docs/PORTING.md) lists what a port needs.
-This waits for the 10T to be in good shape and for someone with another phone to do the bring-up.
+(SM8475) or 8 Gen 1 (SM8450) are the most direct next targets. [docs/PORTING.md](docs/PORTING.md) lists what a port
+needs. Multi-device work depends on 10T stability and contributors with target hardware.
 
 ## 7. Builds and tools
 

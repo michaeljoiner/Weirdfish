@@ -1,19 +1,20 @@
 # Agents on Weirdfish
 
-Weirdfish can run AI coding agents on the phone itself. You ask one, by typing or by voice, to change the phone,
-build an app, fix a setting, or use an app for you, and it does the work in front of you. Every turn it takes can be
-undone.
+Weirdfish supports running AI coding agents on the device. Agents accept text or voice instructions to modify system
+configuration, build apps, change settings, or operate apps via UI automation. Each agent turn creates snapshots so its
+changes can be undone.
 
-Agents are **optional**. The phone, its apps, the camera, Android apps, updates, offline voice commands, dictation and
-the spoken voices all work without one. Nothing talks to an AI service until you sign in to one yourself.
+Agents are **optional**. The shell, built-in apps, camera, Android apps, system updates, offline voice commands,
+dictation and text-to-speech operate without an agent. No data is sent to an AI provider until you enable agents and
+sign into an account.
 
 <p align="center">
-<img src="media/agents.jpg" alt="The Agents app: an Ask anything box with provider Claude Code, model opus and effort Default; the list of recent chats is blurred" width="260">
-<img src="media/agent-done.jpg" alt="An agent chat: the request for a Christmas live wallpaper, the agent's summary of what it did, and a green Done row" width="260">
+<img src="media/agents.jpg" alt="Agents app showing an Ask anything field with provider Claude Code, model opus and effort Default; recent chats blurred" width="260">
+<img src="media/agent-done.jpg" alt="Agent chat showing a request for a Christmas live wallpaper, summary of changes and a green Done row" width="260">
 </p>
 
-The second picture is from the development phone, which runs the source in this repository. The Done row and
-the "While an agent works" setting below are newer than the 8.2 image; they come with the next release
+The second screenshot is from the development phone running this repository's source. The Done row and the "While an
+agent works" setting below are newer than the 8.2 release image and are scheduled for the next release
 ([CHANGELOG.md](../CHANGELOG.md), "Unreleased").
 
 Contents:
@@ -30,151 +31,147 @@ Contents:
 
 ## 1. Turn agents on
 
-A release image starts with agents **off**: nothing on the phone can act as root without your password. Agents need
-root to do their job (install software, change system settings, edit files outside your home folder), so they work
-only once you turn them on.
+A release image ships with agents **off**: no user-space process can obtain root access without your password. Because
+agents require root privileges to install packages, change system settings and modify files outside your home
+directory, they operate only after you enable them.
 
-- **During first-boot setup**: the "Sign in to an AI" page offers it. You can skip it and come back later.
-- **Later**: Settings > Agents > **Turn on agents**, then enter your lock screen passcode (or the phone's password if
-  you set no passcode).
+- **During first-boot setup**: available on the "Sign in to an AI" page (skippable).
+- **Later**: Settings > Agents > **Turn on agents**, confirmed with your lock screen passcode (or the phone password
+  if no passcode is set).
 
-The phone says what that means before you confirm:
+Enabling agents grants the following behaviour, summarised on the confirmation prompt:
 
-- An agent you sign in to can install software, change settings and edit system files as root, without asking for
-  your password.
-- A guard (`phone-sudo`) refuses the worst commands: writing raw disks and partitions, the bootloader and modem
-  storage, deleting snapshots, changing accounts and passwords, rebooting and powering off.
-- The phone takes a snapshot before and after every turn, so you can put a turn's changes back.
-- You can turn it off again at any time, in the same place.
+- Signed-in agents can install software, change settings and edit system files as root without prompting for your
+  password.
+- A wrapper (`phone-sudo`) blocks specific high-risk operations: writing raw disks and partitions, modifying
+  bootloader and modem storage, deleting snapshots, changing accounts and passwords, rebooting and powering off.
+- The system creates a btrfs snapshot before and after each turn so changes can be reverted.
+- Agents can be disabled again at any time in the same Settings screen.
 
-The guard is a seatbelt against mistakes and prompt injection, not a sandbox. Read "Agents and LLM tools can act on
-the phone" in [SECURITY.md](../SECURITY.md) before you turn agents on.
+`phone-sudo` restricts common destructive commands and reduces mistake and prompt-injection risk; it is not a security
+sandbox. Read "Agents and LLM tools can act on the phone" in [SECURITY.md](../SECURITY.md) before enabling agents.
 
 ## 2. Sign in to a provider
 
-Each agent is a command-line program that runs on the phone and signs in to an account of yours. Sign in from
-Settings > Agents, or from the "Sign in to an AI" page of first-boot setup. Sign-in happens in place: only the
-provider's own sign-in page opens in the browser, and the phone comes back by itself when it is done.
+Each agent is a command-line client running on the phone and authenticating against your own provider account. Sign in
+through Settings > Agents or the "Sign in to an AI" page of first-boot setup. Browser-based sign-in opens only the
+provider's authentication page and returns to the app upon completion.
 
-| Agent | What you need | How you sign in |
+| Agent | Account or key required | Sign-in flow |
 |---|---|---|
-| **OpenCode Go** (the quickest to answer) | Nothing, to start: without a key it offers a few free models. For more, a key from [opencode.ai/auth](https://opencode.ai/auth); making an account there is free | Tap **Get a key**, copy the key on the page that opens, come back and paste it |
-| **OpenRouter** (any model on openrouter.ai, run by the OpenCode engine) | An API key from [openrouter.ai/keys](https://openrouter.ai/keys) | Tap **Get a key**, paste it. Not yet tried with a real key on a phone |
-| **Claude Code** | A Claude account | The browser opens Anthropic's sign-in and returns. If it can't, the card asks you to paste the code the page shows |
-| **Gemini (Antigravity)** | A Google account | The browser opens Google's sign-in and returns |
-| **Codex** | A ChatGPT account | A device code: tap **Open sign-in**, enter the code. **Use another device** shows a QR code to do it on another phone or computer |
+| **OpenCode Go** | Optional key: free models are available without a key; additional models require a key from [opencode.ai/auth](https://opencode.ai/auth) (free account) | Tap **Get a key**, copy the key from the opened page, return and paste it |
+| **OpenRouter** (models on openrouter.ai via the OpenCode engine) | API key from [openrouter.ai/keys](https://openrouter.ai/keys) | Tap **Get a key** and paste it. Not yet tested with a live key on a phone |
+| **Claude Code** | Claude account | Opens Anthropic sign-in in the browser and returns; if automatic return fails, paste the displayed code |
+| **Gemini (Antigravity)** | Google account | Opens Google sign-in in the browser and returns |
+| **Codex** | ChatGPT account | Device code flow: tap **Open sign-in** and enter the code, or select **Use another device** to scan a QR code on another device |
 
-**The cheapest way to try agents is OpenCode Go.** Skip the key at first: the Agents app opens on OpenCode Go with
-its free models (marked **Free**). The free models change over time; the phone lists only the ones it checked. When a
-free model hits its usage limit, the chat says so and offers to switch model or to sign in.
+**Free models without an API key:** OpenCode Go includes free models (labelled **Free**) without requiring a key. The
+available free models change over time; the device displays only those verified at runtime. When a free model reaches
+its usage limit, the chat reports the limit and offers model switching or sign-in.
 
-Typing a long key on a phone is slow. The source tree (not the 8.2 image) has a pairing sheet that takes a key from a
-computer on the same Wi-Fi or USB link ([CHANGELOG.md](../CHANGELOG.md)).
+To avoid entering long API keys on the on-screen keyboard, the source tree (not the 8.2 image) includes a pairing sheet
+that accepts a key from a computer on the same Wi-Fi or USB link ([CHANGELOG.md](../CHANGELOG.md)).
 
-You can sign in to several agents and switch between them per chat. Settings > Agents shows which are signed in.
+Multiple providers can be signed in simultaneously and selected per chat. Settings > Agents displays sign-in status.
 
 ## 3. Ask for something
 
-- **The Agents app**: type in "Ask anything", pick the **Provider**, **Model** and **Effort** under the box, and send.
-  The chat shows each step as it happens. Past chats are under the history button.
-- **Search on the home screen** (swipe up on Home, "Ask"): a question gets an answer; a task (do this, change that)
-  goes to the agent.
-- **Voice**: say "Hey &lt;name&gt;" (the name you gave the agent in setup; "Agent" if you didn't), or long-press the
-  power key, or swipe up from a bottom corner. Timers, alarms, opening apps and settings are understood on the phone,
-  offline. Anything else goes to your signed-in agent.
+- **Agents app**: enter a prompt in "Ask anything", select **Provider**, **Model** and **Effort**, and send. Steps
+  stream live in the chat; past sessions appear under history.
+- **Home screen search** (swipe up on Home, "Ask"): informational queries return an answer; action requests route to
+  the configured agent.
+- **Voice**: say "Hey &lt;name&gt;" (the name set during setup, defaulting to "Agent"), long-press the power key, or
+  swipe up from a bottom corner. Timers, alarms, app launches and basic settings are parsed locally offline; other
+  requests route to the signed-in agent.
 
-Good first requests: "Make the status bar clock orange", "Build me a tip calculator app", "Turn on battery saver at
+Example requests: "Make the status bar clock orange", "Build me a tip calculator app", "Turn on battery saver at
 30 percent", "Add a live wallpaper with falling snow", "Open Wikipedia and find the 10T's release date".
 
-Changes to the look of the phone become **mods**: personal changes kept apart from the stock shell, so updates still
-apply. The Mods app lists them and switches each one off ([phone-seed/docs/MODS.md](../phone-seed/docs/MODS.md)).
+UI appearance changes are stored as **mods** separated from the stock shell so system updates remain applicable. Mods
+can be listed and toggled in the Mods app ([phone-seed/docs/MODS.md](../phone-seed/docs/MODS.md)).
 
 ## 4. While an agent works: the trust setting
 
-Some steps an agent takes on your behalf (a tap in an app, a text it sends) can ask you to "Confirm it's you" with
-your fingerprint or passcode. On the 8.2 image they always ask. In the source tree you choose, in
-Settings > Privacy > "While an agent works" (also on Settings > Agents and in the Agents app):
+Certain agent actions (UI taps in an app, outgoing text messages) can trigger a "Confirm it's you" prompt requiring
+your fingerprint or passcode. On the 8.2 image these actions always prompt. In the source tree, behaviour is
+configurable in Settings > Privacy > "While an agent works" (also accessible from Settings > Agents and the Agents
+app):
 
-| Setting | What happens |
+| Setting | Behaviour |
 |---|---|
-| **Don't ask while an agent is working** (the default) | Covered steps go ahead while the phone is unlocked, a passcode is set, and a task you started is running. The step list says "Allowed without asking" |
-| **Ask once every 15 minutes** | One fingerprint or passcode opens a 15 minute window. Any lock ends it |
-| **Always ask** | Every covered step asks, as on 8.2 |
+| **Don't ask while an agent is working** (default) | Covered actions proceed while the phone is unlocked, a passcode is set, and a user-initiated task is running. The step log records "Allowed without asking" |
+| **Ask once every 15 minutes** | One fingerprint or passcode confirmation unlocks a 15-minute window; locking the device ends it |
+| **Always ask** | Every covered action prompts, matching 8.2 behaviour |
 
-Each kind of step has its own switch: taps and keys in apps (on), texts the agent sends (on), and the voice
-assistant's steps after it read a web page or the screen (off, because that is where injected instructions come
-from).
+Individual toggles control: taps and keystrokes in apps (on), outgoing messages (on), and voice assistant actions
+following web page or screen reads (off by default to reduce prompt-injection risk).
 
-Some things **always ask**, whatever the setting: payments (any button that says pay, buy, subscribe, transfer and the
-like), showing or filling saved passwords, passkeys, app lock, security settings, a mod's OK and automations. Making
-the setting less strict needs your fingerprint or passcode; making it stricter needs nothing. Nothing is trusted while
-the phone is locked or when no passcode is set.
+Some actions **always prompt** regardless of the setting: payments (controls labelled pay, buy, subscribe, transfer,
+and similar), revealing or autofilling saved passwords, passkeys, app lock, security settings, mod approval and
+automations. Relaxing the setting requires fingerprint or passcode authentication; tightening it does not. Trust
+bypass never applies while the phone is locked or when no passcode is configured.
 
 ## 5. What agents can do
 
-- **Change the phone**: themes, wallpapers, icon styles, the home screen, the lock screen, quick settings tiles,
-  status bar items, gestures, compositor rules. Look changes are mods you can switch off.
-- **Build apps and widgets**: web apps that appear on the home screen, checked with the phone's own app checker
-  before the agent says it is done; home screen widgets that follow the phone's widget standard
+- **Modify the system UI**: themes, wallpapers, icon styles, home screen, lock screen, quick settings tiles, status
+  bar items, gestures and compositor rules. Visual changes are isolated as toggleable mods.
+- **Create apps and widgets**: web apps placed on the home screen and verified with the built-in app checker before
+  completion; home screen widgets following the widget specification
   ([phone-seed/docs/APPS.md](../phone-seed/docs/APPS.md), [phone-seed/docs/WIDGETS.md](../phone-seed/docs/WIDGETS.md)).
-- **Run the system**: install packages (pacman, Flatpak), add services, change settings in `/etc`, through
+- **Administer the system**: install packages (`pacman`, Flatpak), add systemd services and edit `/etc` files through
   `phone-sudo`.
-- **Use the phone like a person**: read the screen, tap, type, scroll and go back in any app, the browser and Android
-  apps. You see a pointer where it acts, and a **Stop** button ends the run
+- **UI automation**: read the screen, tap, type, scroll and navigate back in native apps, Chromium and Android apps. A
+  visible pointer marks actions and a **Stop** button halts execution
   ([phone-seed/docs/AGENT-USE.md](../phone-seed/docs/AGENT-USE.md)).
-- **Use the phone's own tools**: device status, Wi-Fi and Bluetooth, brightness, timers and alarms, the weather,
-  notes, files, photos and notifications, through a typed tool server
+- **Call built-in tools**: query device status, toggle Wi-Fi and Bluetooth, adjust brightness, manage timers, alarms,
+  weather, notes, files, photos and notifications through a typed tool server
   ([phone-seed/docs/TOOLS.md](../phone-seed/docs/TOOLS.md)).
-- **Follow the phone's rules**: each agent reads `~/phone/AGENTS.md` (the same file as
-  [phone-seed/AGENTS.md](../phone-seed/AGENTS.md)) and the guides in `~/phone/docs/`. One change per turn, a commit
-  for each working change, a screenshot check before saying a UI change is done.
+- **Read repository instructions**: each agent loads `~/phone/AGENTS.md` ([phone-seed/AGENTS.md](../phone-seed/AGENTS.md))
+  and guides in `~/phone/docs/`, enforcing one change per turn, git commits for working changes, and screenshot
+  verification for UI edits.
 
 ## 6. What agents can't do
 
-- **Start work on a locked phone.** No new turn starts while the phone is locked. A turn already running goes on,
-  but the screen tools wait until you unlock.
-- **Get past the guard.** `phone-sudo` refuses disk and partition tools, the bootloader and modem storage, the guard
-  and snapshot tools, accounts and passwords, reboot and power-off. A refusal is final; the agent tells you rather
-  than looking for a way around it.
-- **Reboot or power off the phone.** They ask you.
-- **Read your saved passwords.** No route hands a password, passkey or one-time code to an agent.
-- **Pay without asking you**, whatever the trust setting.
-- **Run without the cloud.** There are no local language models yet: every agent turn, and every voice question the
-  phone can't answer itself, is a call to your provider.
-- **Make phone calls you can rely on.** Calls have never been made with a SIM on Weirdfish
+- **Start tasks while locked.** No new turn starts while the phone is locked. An in-progress turn continues, but screen
+  tools pause until the device is unlocked.
+- **Bypass `phone-sudo`.** `phone-sudo` blocks disk and partition tools, bootloader and modem storage writes, guard and
+  snapshot management tools, account/password changes, reboot and power-off. Refusals are final.
+- **Reboot or power off the device.** Agents must ask the user to perform reboots or shutdowns.
+- **Read saved passwords.** No API route exposes saved passwords, passkeys or one-time codes to an agent.
+- **Complete payments without confirmation**, regardless of the trust setting.
+- **Run local LLMs.** No on-device language model is included; every agent turn and every non-local voice query calls
+  the configured cloud provider.
+- **Place verified cellular calls.** Cellular calls have not been tested with a SIM on Weirdfish
   ([KNOWN-ISSUES.md](../KNOWN-ISSUES.md)).
 
 ## 7. Undo
 
-- **A turn**: Undo on the chat's Done row, "Undo last change" in the Agents app's menu, or Settings > History. It
-  reverts the turn's file changes on `/` and `/home`, the settings it changed through the phone's API, and apps it
-  made or changed.
-- **Not covered**: agent sign-ins, Wi-Fi and Bluetooth pairings, caches and logs, things that live only in memory
-  (running programs, brightness, volume), and a hand edit of `settings.json`.
-- **A mod**: switch it off in the Mods app.
-- **A broken phone**: three failed boots roll the system back by itself; hold Volume Up while powering on to roll
-  back at once ([docs/INSTALL.md](INSTALL.md), section 12).
+- **Single turn**: select Undo on the chat's Done row, "Undo last change" in the Agents app menu, or Settings >
+  History. Reverts file modifications on `/` and `/home`, settings modified through the phone API, and apps created or
+  edited during the turn.
+- **Excluded from Undo**: agent sign-ins, Wi-Fi and Bluetooth pairings, caches and logs, in-memory state (running
+  processes, brightness, volume), and manual edits to `settings.json`.
+- **Single mod**: disable it in the Mods app.
+- **Unbootable system**: three consecutive failed boots trigger automatic snapshot rollback; holding Volume Up at
+  power-on triggers manual rollback ([docs/INSTALL.md](INSTALL.md), section 12).
 
-Snapshots are a safety net, not a security boundary.
+Snapshots provide rollback for file and settings changes, not security isolation.
 
 ## 8. What leaves the phone
 
-When you use a signed-in agent, what you say or type to it goes to that agent's provider, together with whatever the
-agent reads on the phone to answer: files, notifications, notes, the screen. Voice questions the phone can't answer
-itself go to the same provider with the time, your town (no coordinates) and a short phone status, unless you turn
-that context off. The phone's own software sends no usage data, analytics or crash reports, and the agents run with
-their vendors' telemetry turned off where the program allows it. The agent programs themselves are third-party
-tools whose network behaviour has not been reviewed.
+When a signed-in agent runs, your prompt and any data the agent reads to fulfil it (files, notifications, notes, screen
+contents) are transmitted to that provider. Voice queries that cannot be handled locally are sent to the configured
+provider along with current time, town name (no coordinates) and brief device status unless context sharing is disabled.
+Weirdfish's own components send no telemetry, analytics or crash reports, and agent clients run with vendor telemetry
+flags disabled where supported. The third-party agent CLIs themselves have not undergone a network audit.
 
-Settings > About > Privacy and AI has a switch for each kind of use and a list, kept on the phone only, of each piece
-of data handed to a provider.
+Settings > About > Privacy and AI provides per-category toggles and a local log of data sent to providers.
 
-Don't sign agents in to accounts you can't afford to have misused, and don't keep secrets on the phone that an agent
-could read.
+Do not sign agents into sensitive accounts or store credentials on the phone that an agent should not access.
 
 ## 9. Turning it off again
 
-- **Sign out** of one agent: Settings > Agents, its card.
-- **Turn agents off**: Settings > Agents > **Turn off agents**. The root rule is removed at once; agents stop working
-  until you turn them back on. What stays is a short fixed list of root actions for the phone's own features, such as
-  installing updates ([SECURITY.md](../SECURITY.md)).
+- **Sign out** of a single provider: Settings > Agents, select the provider card.
+- **Disable agents completely**: Settings > Agents > **Turn off agents**. This immediately removes the passwordless
+  agent sudo rule and stops agent execution until re-enabled. Only the fixed root action list required by core phone
+  features (such as system updates) remains ([SECURITY.md](../SECURITY.md)).

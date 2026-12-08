@@ -19,10 +19,9 @@ As of 2026-11-22 there are 170 patches.
 
 ## Upstreaming
 
-None of this project's own patches carries a link to an upstream posting, and none has been posted as far as we
-know. Most were written to get one phone working and are
-not in upstream shape: 146 of the 170 have no `Signed-off-by` line, and some are workarounds for this phone rather
-than fixes.
+None of this project's own patches carries a link to an upstream posting, and none has been submitted upstream. Most
+were written for single-device bring-up and are not prepared for upstream submission: 146 of the 170 lack a
+`Signed-off-by` line, and some are device workarounds rather than general fixes.
 
 The plan is to sort them into three groups, and record the group and the upstream status of each patch in this file:
 
@@ -31,8 +30,8 @@ The plan is to sort them into three groups, and record the group and the upstrea
 2. **Port only**: workarounds for this phone or this base tree that upstream would not take.
 3. **Drop when upstream catches up**: anything the base tree or mainline fixes in its own way.
 
-That sorting has not been done. If you work on SM8450 or SM8475 upstream and see a patch here that duplicates or
-conflicts with work of yours, please open an issue; we would rather carry your version.
+That classification has not been performed. If a patch here duplicates or conflicts with upstream SM8450/SM8475 work,
+open an issue; upstream versions are preferred over local patches.
 
 ## Adding a patch
 

@@ -16,5 +16,5 @@ built packages; the binaries are not in this repository. Build each with `makepk
 | `steam` | The Steam launcher for arm64 |
 | `gtk2`, `libjxl0.12-compat` | Rebuilt for aarch64 for apps that need them |
 
-Each package keeps its upstream licence; our changes to it carry the same one ([NOTICE](../NOTICE)). Which are tied
-to the 10T: [docs/PORTING.md](../docs/PORTING.md).
+Each package retains its upstream licence; project modifications carry the same licence ([NOTICE](../NOTICE)).
+10T-specific versus generic packages are categorised in [docs/PORTING.md](../docs/PORTING.md).

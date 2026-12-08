@@ -1,7 +1,7 @@
 # Screenshots and video
 
-This folder holds the pictures the README and the docs show: screenshots from the developer's phone, single frames
-from the 60 fps screen recordings made for the demo reel, and the first-boot setup pages.
+Screenshots and setup renders referenced by the README and documentation: captures from the development phone, single
+frames from 60 fps screen recordings, and rendered first-boot setup screens.
 
 ## Images
 
@@ -33,7 +33,7 @@ on 2026-12-05 from the 8.2 shell code in a browser test harness at the phone's s
 the top (it never shows on a phone) was painted over. The "Sign in to an AI" and "Your apps" pages are left out: the
 harness's agent list was out of date, and its app list showed other companies' app icons.
 
-Still wanted: the lock screen, an Android app next to a native one, and a photo of the phone itself.
+Not yet captured: lock screen, an Android app alongside a native app, and a photograph of the device.
 
 The video (`weirdfish-showcase.mp4`, 1 min 49 s, vertical, 60 fps, no sound: the lock screen and media card, home
 pages and App Library, quick settings, live wallpapers and icon styles, the keyboard, Chromium with

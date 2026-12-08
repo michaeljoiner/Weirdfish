@@ -1,8 +1,7 @@
 # tools
 
-Tools that run on your computer (Linux, Windows with WSL, or a Mac), plus the test suites. Every tool that writes to
-the phone prints each command first, refuses anything but a single OnePlus 10T (fastboot product `taro`), and has a
-dry run.
+Host-side tools (Linux, Windows with WSL, or macOS) and test suites. Every tool that writes to the phone prints
+commands before execution, verifies a single OnePlus 10T (fastboot product `taro`), and defaults to dry-run mode.
 
 ## Install and recovery
 
@@ -13,7 +12,7 @@ dry run.
 | `back-to-android` | [docs/INSTALL.md](../docs/INSTALL.md) section 13: slot A's four stock images (`--images DIR`), slot A active, `userdata` and `metadata` erased, reboot to recovery for Format data. Dry run unless `--run`. Never writes persist, modem, super or slot B |
 | `wsl-attach` | Windows with WSL: hands the phone to WSL with usbipd-win in any mode (Android, fastboot, Weirdfish; never EDL). `--wait SECS` re-attaches it after each mode change; `--list` changes nothing. Checks that what it attached is a 10T and gives anything else back to Windows |
 | `sync-slot-b.sh` | Runs on the phone under stock Android, as root: copies slot A's firmware partitions to slot B and checks each by hash ([docs/INSTALL.md](../docs/INSTALL.md) section 7) |
-| `lib-phone-serial.sh` | Sourced by `flash-all`: the phone is `tmp/phone.serial` if you pinned one, else `$OVALTINE_SERIAL`, else the only 10T attached. With two 10Ts attached it refuses to guess |
+| `lib-phone-serial.sh` | Sourced by `flash-all`: selects `tmp/phone.serial` if present, then `$OVALTINE_SERIAL`, then the sole attached 10T; exits with an error if multiple 10T devices are attached |
 
 ## Firmware
 

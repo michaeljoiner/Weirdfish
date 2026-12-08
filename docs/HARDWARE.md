@@ -7,9 +7,9 @@ phone, the North American OnePlus 10T 5G (CPH2417). Other 10T models are not sup
 This page is the short version for someone deciding whether to install. Open faults and their current state are in
 [KNOWN-ISSUES.md](../KNOWN-ISSUES.md), which is newer than this page where the two differ.
 
-**Works** means it does the job as it does on the stock system. **Partial** means you can use it and will notice
-what is missing. **Missing** means it does not work today. **Untested** means the software is there and nobody has
-tried it with a real device.
+**Works** means the feature operates as expected in testing on the CPH2417. **Partial** means functional with
+documented limitations. **Missing** means not implemented or non-functional. **Untested** means the software is
+present but has not been tested with real hardware or a SIM.
 
 ## Read this first
 
@@ -66,7 +66,7 @@ tried it with a real device.
 | Rotation, compass, light, proximity | Works | |
 | Gyroscope | Partial | Games can read it. Browsers and the system rotation service cannot yet |
 | Vibration | Works | Effects are not tuned to feel like stock |
-| Fingerprint reader | Partial | Enrolment is in Settings, and it unlocks from the lock screen and from the always-on display (about 1.5 seconds from touch to unlocked in one measured run). Needs the non-public backend in the image (see "Read this first"). Calibration was only ever done on one phone |
+| Fingerprint reader | Partial | Enrolment is in Settings, and it unlocks from the lock screen and from the always-on display (about 1.5 seconds from touch to unlocked in one measured run). Uses `fingerprint/fpjv-backend` (built into images since 2026-11-27) plus trusted-app files copied from the phone on first boot. Calibration was done on one phone only |
 
 ## Wireless and ports
 

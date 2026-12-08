@@ -1,13 +1,13 @@
 # Installing Weirdfish on a OnePlus 10T
 
-This guide takes a stock OnePlus 10T to a working Weirdfish phone, step by step, and back again if you want.
+This guide documents installing Weirdfish on a stock OnePlus 10T and restoring stock Android.
 
-Status, 2026-12-07: **nobody has installed Weirdfish on a second phone yet.** Every step below either ran on the one
-development phone (a CPH2417) or is marked UNTESTED. The whole path in this guide, from OxygenOS 14 back to stock 12,
-unlocking, backing up, preparing the slots and flashing release 8.2, ran on that phone from Windows with WSL on
-2026-12-01, and the rebuilt 8.2 files were flashed and set up on it on 2026-12-05. This is a guide for someone
-comfortable with a terminal, fastboot and the idea of losing the phone, not a one-click installer. Read the warning
-at the top of the [README](../README.md) and [SECURITY.md](../SECURITY.md) before you start.
+Status, 2026-12-07: **Weirdfish has been installed on one phone only.** Every step below either ran on the
+development phone (a CPH2417) or is marked UNTESTED. The full sequence—from OxygenOS 14 back to stock 12, unlocking,
+backing up, preparing slots and flashing release 8.2—ran on that phone from Windows with WSL on 2026-12-01, and the
+rebuilt 8.2 files were flashed and set up on 2026-12-05. This procedure requires familiarity with a terminal and
+fastboot, and carries risk of data loss or an unbootable device. Read the warning at the top of
+[README.md](../README.md) and [SECURITY.md](../SECURITY.md) before starting.
 
 With an AI coding agent: [INSTALL-FOR-AGENTS.md](../INSTALL-FOR-AGENTS.md) is this guide turned into step-by-step
 instructions for the agent, with the checks between steps and the points where it must stop and ask you.
@@ -57,9 +57,9 @@ Paths in this guide are relative to the top of the repository (`tools/flash-all`
 
 - **Android and everything in it.** Unlocking the bootloader wipes the phone, rolling back to OxygenOS 12 wipes it
   again, and the install turns `userdata` into the Linux root. After the install, Android does not boot.
-- **Phone calls, emergency calls included.** Cellular calls and VoLTE don't work. Mobile data and SMS have never been
-  tried with a SIM. Don't install this on a phone you need to call for help with. If you have a SIM to spare, the
-  test in [SIM-TESTING.md](SIM-TESTING.md) is the most useful report you can send.
+- **Phone calls, emergency calls included.** Cellular calls and VoLTE are untested; emergency numbers are refused by
+  design. Mobile data and SMS have not been tested with a SIM. Do not install this on a device needed for emergency
+  calls. SIM testing instructions are in [SIM-TESTING.md](SIM-TESTING.md).
 - **Verified boot.** The phone shows an "unlocked bootloader" warning at every power-on, and nothing checks that the
   software on it is what you installed ([SECURITY.md](../SECURITY.md)).
 - **Banking and payment apps.** Android apps run in Waydroid, which doesn't pass Google's Play Integrity checks, so
@@ -96,8 +96,8 @@ the CPH2417 is a fresh bring-up with real risk. If you try one, please report wh
 
 ### What you need
 
-- A OnePlus 10T you can afford to lose. Several steps have run on only one phone, and there is no tested way to
-  revive a phone whose bootloader partitions are damaged.
+- A OnePlus 10T (all data will be wiped; hardware risk applies). Several steps have run on only one phone, and there
+  is no tested way to revive a phone whose bootloader partitions are damaged.
 - A computer: a Mac, Linux, or Windows 11 with WSL (below). Installing a downloaded release needs only plain `adb`
   and `fastboot` commands and the scripts in `tools/` that run under `bash` (`prepare-slots.sh`,
   `firmware/extract-firmware.sh`). The full path, from going back to stock to flashing 8.2, ran from Windows with WSL
@@ -111,7 +111,7 @@ the CPH2417 is a fresh bring-up with real risk. If you try one, please report wh
   distribution's Android tools and udev rules (`android-tools` and `android-udev` on Arch,
   `android-sdk-platform-tools` and `android-sdk-platform-tools-common` on Debian and Ubuntu), so `fastboot` can reach
   the phone without root. Windows: see "Using Windows (WSL)".
-- A USB-C data cable you trust, plugged straight into the computer (no hub).
+- A reliable USB-C data cable connected directly to the computer (no hub).
 - Docker with colima, for building the image: `brew install colima docker`. The build needs tens of GB of free disk
   (not measured on a clean machine) and a few hours the first time.
 - Room for backups: about 3.3 GB for the partition backup, about 4 GB for the OxygenOS rollback package.
@@ -260,7 +260,7 @@ What we know about unlocking other variants, from public reports only (none of i
 ## 5. Back up every partition
 
 Some partitions are unique to each phone: they hold the IMEI, the radio calibration (Wi-Fi, cellular) and the sensor
-calibration. If they are lost, nothing in the world can restore them.
+calibration. If they are lost, they cannot be regenerated or restored from another device.
 
 | Partition | Holds |
 |---|---|
@@ -723,7 +723,7 @@ After setup:
 
 `<user>` is the Unix account name chosen when the image was built (`PHONE_USER`, section 8.4). On the published
 8.1 and 8.2 images it is `user` (home folder `/home/user`; `user` at the serial console login). A self-built image
-uses the `PHONE_USER` you gave. It appears nowhere on screen; you meet it only in a terminal.
+uses the `PHONE_USER` you gave. It is not displayed in the UI and is used only in a terminal, serial console or SSH.
 
 ## 11. Updates
 
@@ -801,13 +801,13 @@ clean OxygenOS 12.
 
 If `persist`, `modemst1`, `modemst2` or `fsg` ever get damaged, flash that partition back from your own backup only.
 
-**Relocking the bootloader** (`fastboot flashing lock`) wipes the phone again and needs every partition to be stock.
-A single modified partition and the phone refuses to boot with a locked bootloader, which is the classic way to brick
-a phone. Don't relock unless you are certain everything is stock.
+**Relocking the bootloader** (`fastboot flashing lock`) wipes the phone again and requires every partition to be stock.
+If any partition is modified, the phone refuses to boot with a locked bootloader, which can leave the device
+unbootable. Do not relock unless every partition is confirmed stock.
 
-**OnePlus's MSM download tool** (the Windows tool that reflashes a phone over Qualcomm's emergency download mode) is the
-usual last resort for a bricked OnePlus. From public reports, the tool for the 10 series needs a OnePlus service
-login that ordinary owners don't have. We have not tried it and could not confirm either way. Don't count on it.
+**OnePlus's MSM download tool** (the Windows tool that reflashes a phone over Qualcomm's emergency download mode) is
+typically used to recover bricked OnePlus devices. Based on public reports, the 10-series tool requires a OnePlus
+service login unavailable to end users. This has not been verified here; do not rely on it for recovery.
 
 ## 14. Data that belongs to your phone only
 
@@ -856,8 +856,8 @@ on-phone agents, so some commands assume a development image.
 
 ## 16. Known gaps
 
-What still stands between a stranger and a working install, as of 2026-12-01. Hardware faults on a running phone are
-in [KNOWN-ISSUES.md](../KNOWN-ISSUES.md).
+Known installation limitations as of 2026-12-01. Hardware faults on a running phone are in
+[KNOWN-ISSUES.md](../KNOWN-ISSUES.md).
 
 1. **A release image has been booted on one phone only.** Release 8.1, built from the public tree without firmware,
    was flashed to the development phone on 2026-11-25. It booted, first-boot setup was completed with a new password,

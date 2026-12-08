@@ -46,9 +46,8 @@ The GPU is not the deciding point: Hyprland already runs on the Adreno through M
 the GL terminals would render on the GPU. On a phone that cuts both ways: the GPU wakes for every redraw, where
 foot's CPU path redraws only the changed cells and lets the GPU sleep, which suits the battery work in #156.
 
-**Recommendation: keep foot for the ship image.** It is already installed and themed, it is the smallest and
-quickest of the five, it is the only one measured working with the phone's keyboard and the new terminal row, and it
-has the touch settings this phone needs. The one real gain on offer elsewhere is Ghostty's GTK4 touch handling
-(kinetic scrolling), and it is not packaged for this architecture. Revisit if Ghostty lands in the Arch Linux ARM
-repo; until then, a later step for foot is `foot --server` as a user service, so each new Terminal window starts as
-a footclient and shares one process.
+**Selected terminal: foot.** It is packaged for Arch Linux ARM, already installed and themed, has the smallest package
+size and memory footprint among the five evaluated, and is tested with `phone-osk` and the terminal row. Ghostty offers
+GTK4 kinetic touch scrolling but is not packaged for Arch Linux ARM. Revisit if Ghostty enters the Arch Linux ARM
+repository; for `foot`, running `foot --server` as a user service would allow windows to share one process via
+`footclient`.

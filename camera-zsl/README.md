@@ -13,5 +13,5 @@ Measured 2026-11-07/08 (main camera, dark room):
 - Through camera.mjs on a side server (`hwzside.sh`): isp ife, ring ready, PDAF ready: image, raw ring and phase
   data all from CSID0 at once; stop leaves no ring process and takes the RDI0 link down.
 - A merge while both streams ran coincided with a whole-system hang at 23:56 (2026-11-07). Agent 30 traced its GPU
-  work to the lock screen starting at the same time (the known lock-screen hang class); the camera test rendered
-  nothing. Photos through this path are still to be tested, with the Coordinator's OK.
+  work to the lock screen starting at the same time (a known lock-screen hang class); the camera test rendered
+  nothing. Still-photo capture through this path has not been tested.

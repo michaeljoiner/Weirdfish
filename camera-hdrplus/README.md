@@ -227,9 +227,9 @@ Measured on two main-camera raw frames (output luma percentiles
 | ab1 | 21 30 99 181 230, 11.4 | 25 33 88 170 216, 10.4 | 24 32 88 172 220, 11.6 |
 | dark1 | 29 41 137 220 237, 5.7 | 34 45 137 210 218, 5.6 | 34 45 139 210 221, 6.6 |
 
-So the curve opens the shadows and keeps more highlight room, and with detail 1.35 it has as much or more local
-contrast than the fusion. No halos at hard edges at 1:1. Not the default yet: one daylight scene with a bright sky
-and one night scene on the phone should decide (owner's look), then camera.mjs passes `--ltm curve --ltm-detail 1.3`.
+The curve lifts shadows and preserves more highlight headroom, and at detail 1.35 matches or exceeds exposure fusion
+local contrast without visible edge halos at 1:1. Not yet enabled by default pending visual review on daylight sky and
+night scenes (planned flags: `--ltm curve --ltm-detail 1.3`).
 
 ## 2026-11-08: coarse luma noise reduction (`--lnr-coarse S`, opt-in)
 
@@ -245,8 +245,9 @@ living room's shadows (`ab1-raw.bin`):
 | 1 | 8.65 / 1.74 / 1.02 | 161 | 8.04 / 9.05 / 13.84 |
 | 2 | 8.63 / 1.51 / 0.93 | 161 | 8.04 / 9.00 / 13.82 |
 
-Mid-band blotches drop by a quarter to a third, edges and real texture are unchanged. The fine band is left to the
-existing NR and the ASF sharpening. Proposed default with the tone map change: `--lnr-coarse 1.5` (owner's look first).
+Mid-band noise drops by 25 to 33 percent while edge strength (`p99`) is unchanged. Fine-band noise remains handled by
+existing NR and ASF sharpening. Proposed default alongside the tone map change: `--lnr-coarse 1.5` (pending visual
+review).
 
 ## Licenses
 

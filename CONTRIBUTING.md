@@ -1,63 +1,63 @@
 # Contributing
 
-Thanks for looking. Weirdfish is a small project with one development phone, so help from anyone with a OnePlus 10T
-counts for a lot.
+Weirdfish is developed on a single OnePlus 10T (CPH2417). Test reports and patches from other OnePlus 10T devices are
+welcome.
 
 ## Reports
 
-The most useful thing right now is a report from someone who tried Weirdfish on their own 10T, especially a CPH2413
-(India), CPH2415 (Europe and global) or PGP110 (China): what worked, what didn't, and the exact step where it
-stopped. Please include:
+Install and hardware reports from additional 10T devices—particularly CPH2413 (India), CPH2415 (Europe and global) and
+PGP110 (China)—are needed: what worked, what failed, and the exact step where an issue occurred. Include:
 
-- the model (`adb shell getprop ro.product.model` on Android, or Settings > About on Weirdfish);
-- the OxygenOS build you started from;
-- the kernel build (`uname -v`) and, for install problems, the section of [docs/INSTALL.md](docs/INSTALL.md);
-- what you did, what you expected, and what happened;
-- relevant logs: `journalctl -b`, `systemctl --failed`, `journalctl -u ovaltine-firmware` for firmware problems.
+- device model (`adb shell getprop ro.product.model` on Android, or Settings > About on Weirdfish);
+- starting OxygenOS build;
+- kernel build (`uname -v`) and, for installation issues, the section of [docs/INSTALL.md](docs/INSTALL.md);
+- steps taken, expected behaviour and observed result;
+- relevant logs: `journalctl -b`, `systemctl --failed`, and `journalctl -u ovaltine-firmware` for firmware issues.
 
-The issue page has a form for each kind of report: "Install report" for an install, whether it worked or not;
-"Bug report" for a fault on a running phone. For a SIM card test, follow [docs/SIM-TESTING.md](docs/SIM-TESTING.md)
-and use the "Cellular test report" form.
-`sudo phone-cellular report` gathers the modem state with the IMEI, SIM numbers and cell IDs removed.
+Issue forms are provided for each report type: "Install report" for installation attempts (successful or failed),
+"Bug report" for issues on a running system, and "Cellular test report" for SIM card testing following
+[docs/SIM-TESTING.md](docs/SIM-TESTING.md).
+`sudo phone-cellular report` collects modem state with IMEI, SIM identifiers and cell IDs stripped.
 
-Security problems go privately, not in public issues: [SECURITY.md](SECURITY.md).
+Report security vulnerabilities privately rather than in public issues: [SECURITY.md](SECURITY.md).
 
 ## Keep your phone's data out
 
-Some data on your phone is unique to it, and some files belong to Qualcomm and OnePlus. Never attach or paste:
+Per-device partitions contain unique hardware identifiers, and proprietary firmware belongs to Qualcomm and OnePlus.
+Never attach or paste:
 
-- partition images, above all `persist`, `modemst1`, `modemst2`, `fsg`;
-- firmware files, or anything from `firmware-owner/` or an image you put firmware into;
-- your IMEI, IMSI, ICCID, phone number, serial numbers, Wi-Fi or Bluetooth addresses, Wi-Fi names;
-- screenshots that show notifications, messages, accounts or places.
+- partition images, especially `persist`, `modemst1`, `modemst2` and `fsg`;
+- firmware files, anything from `firmware-owner/`, or images containing extracted firmware;
+- IMEI, IMSI, ICCID, phone numbers, serial numbers, Wi-Fi or Bluetooth MAC addresses, or Wi-Fi SSIDs;
+- screenshots containing notifications, messages, accounts or location data.
 
-Read a log before you paste it. Kernel logs can hold hardware addresses.
+Review logs before posting; kernel logs can contain hardware addresses.
 
 ## Patches
 
-Patches are welcome, from a one-line doc fix to a driver.
+Patches of any size—from documentation fixes to kernel drivers—are accepted.
 
-- **Kernel**: numbered patches in `kernel/patches/`, applied in order on the base kernel named in
-  [docs/INSTALL.md](docs/INSTALL.md) section 8.1. Device tree changes go in `kernel/dts/`. Kernel work is
-  GPL-2.0-only, and patches meant for upstream Linux should follow the kernel's own rules (a `Signed-off-by` line
-  and a clear commit message).
-- **Shell and apps**: `phone-seed/` is what lives in `~/phone` on the phone. The guides in
-  [phone-seed/docs/](phone-seed/docs/) explain the shell, the API, apps and mods. A change that only suits you
-  belongs in a mod, not in the stock shell.
-- **System**: services, udev rules and scripts are in `rootfs/overlay/`; the image build is `rootfs/build-rootfs.sh`.
-- **Packages**: recipes in `packages/` and the `camera-*` folders. Patches to other projects carry those projects'
+- **Kernel**: numbered patches in `kernel/patches/`, applied in order on top of the base kernel listed in
+  [docs/INSTALL.md](docs/INSTALL.md) section 8.1. Device tree changes belong in `kernel/dts/`. Kernel contributions are
+  GPL-2.0-only; patches intended for upstream Linux should follow upstream kernel conventions (`Signed-off-by` line and
+  clear commit message).
+- **Shell and apps**: `phone-seed/` is deployed to `~/phone` on the device. See [phone-seed/docs/](phone-seed/docs/)
+  for shell, API, app and mod documentation. Personal customisations belong in mods rather than the base shell.
+- **System**: systemd units, udev rules and scripts live in `rootfs/overlay/`; the root image build script is
+  `rootfs/build-rootfs.sh`.
+- **Packages**: recipes live in `packages/` and `camera-*`. Patches to upstream projects retain those projects'
   licences.
-- Where each kernel patch comes from, and the upstreaming plan: [kernel/patches/README.md](kernel/patches/README.md).
-- Everything else of this project's own is MIT. Add an SPDX line at the top of new files
+- Kernel patch provenance and upstreaming status: [kernel/patches/README.md](kernel/patches/README.md).
+- All other project-authored code is MIT-licensed. Include an SPDX header at the top of new files
   (`# SPDX-License-Identifier: MIT`).
 
-The pull request template asks what you changed, why, and how you tested it: on a phone (which model and kernel), in the
-build only, or not at all. All three are fine, as long as it is clear which.
+The pull request template requests what changed, why, and how it was tested: on hardware (model and kernel build),
+build-only, or untested. All three are acceptable when stated explicitly.
 
 ### Writing
 
-Docs are plain and direct. Say what happens and what was measured, with dates. Mark anything that has not run on a
-phone as UNTESTED. Don't promise a feature that depends on something in the "doesn't work" lists.
+Documentation should be factual, direct and concise. State observed behaviour and measured results with dates. Mark
+anything not run on a physical phone as UNTESTED. Do not claim support for features blocked by listed known issues.
 
 ### Before you open a pull request
 
@@ -65,27 +65,26 @@ phone as UNTESTED. Don't promise a feature that depends on something in the "doe
 tools/release/public-tree --scan-public
 ```
 
-It checks the files that would be published for hardware addresses, IMEI-like numbers, keys, tokens and personal
-paths, and must report 0 blocking (CI runs the same check). A new top-level file or folder must also be added to
-`tools/release/public-allow.txt`, or the next release tree leaves it out.
+This checks published files for hardware addresses, IMEI-like numbers, private keys, tokens and personal paths, and must
+report 0 blocking hits (CI runs the same check). Any new top-level file or folder intended for publication must also be
+added to `tools/release/public-allow.txt`.
 
 ## Where things are
 
-| Folder | What |
+| Folder | Contents |
 |---|---|
-| `kernel/` | patches against mainline Linux, the device tree, config and command line |
-| `initramfs/` | the early boot program: boot screen, rollback, USB gadget |
-| `rootfs/` | the image build scripts, the system overlay, the release script |
-| `phone-seed/` | the shell, apps and on-phone guides (`~/phone` on the phone) |
-| `packages/`, `camera-*/` | package recipes and the camera helpers |
-| `fingerprint/` | the fingerprint reader backend |
-| `assistant/`, `research/` | the voice assistant build; the call voice image generator |
-| `keyboard/` | the on-screen keyboard engine |
-| `tools/` | tools that run on your computer (Linux, WSL or a Mac): flashing, firmware, kernel packages, release checks |
-| `docker/` | the build container |
-| `docs/` | install, agents, firmware, hardware status, kernel updates, porting ([docs/README.md](docs/README.md)) |
+| `kernel/` | Patches against mainline Linux, device tree, kernel config and command line |
+| `initramfs/` | Early boot program: boot splash, snapshot rollback, USB gadget |
+| `rootfs/` | Root image build scripts, system overlay and release script |
+| `phone-seed/` | Phone shell, built-in apps and on-phone documentation (`~/phone`) |
+| `packages/`, `camera-*/` | Package recipes and camera helpers |
+| `fingerprint/` | Fingerprint reader backend |
+| `assistant/`, `research/` | Voice assistant build scripts; call voice graph generator |
+| `keyboard/` | On-screen keyboard engine and UI |
+| `tools/` | Host tools (Linux, WSL, macOS): flashing, firmware, kernel packaging, release checks |
+| `docker/` | Build container definition |
+| `docs/` | Install, agents, firmware, hardware status, kernel updates, porting ([docs/README.md](docs/README.md)) |
 
 ## Conduct
 
-Be decent to each other. Assume good faith, keep criticism about the work, and remember everyone here is doing this
-in their spare time.
+Keep discussions focused on technical issues and maintain respectful communication.

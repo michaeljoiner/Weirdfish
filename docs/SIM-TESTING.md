@@ -1,9 +1,8 @@
 # Testing a SIM card on Weirdfish
 
 Cellular on Weirdfish has been built and checked on one phone, a North American CPH2417, without a SIM card in it.
-Nobody has put a SIM in a Weirdfish phone yet. If you have a 10T running Weirdfish and a SIM you can spare, this guide
-is the most useful 20 minutes you can give the project: it says what to try, in what order, and how to send the result
-back without giving away who you are.
+No SIM card has been tested in a Weirdfish phone. This guide documents what to test, in what order, and how to submit
+a redacted report.
 
 The full technical notes behind it are in [phone-seed/docs/MODEM.md](../phone-seed/docs/MODEM.md) (on the phone:
 `~/phone/docs/MODEM.md`).
@@ -139,6 +138,6 @@ registration and the carrier profile. Read the file before you paste it all the 
 anything that looks like your own, replace it and say so in the issue. Never post screenshots of Settings > About,
 Settings > Mobile network's SIM details, or anything showing your phone number.
 
-What helps most, in order: whether the SIM was seen at all (step 2), whether data worked (step 5), whether texts went
-both ways (step 6), then everything else. A report that says "nothing happened" with the report attached is worth
-as much as one that says everything worked.
+Priority test results, in order: whether the SIM was detected (step 2), whether mobile data worked (step 5), whether
+SMS worked in both directions (step 6), then remaining items. A report showing no connectivity with the log attached
+is equally useful for debugging.

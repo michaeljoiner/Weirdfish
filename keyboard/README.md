@@ -4,7 +4,7 @@ Our own keyboard for the 10T, to replace squeekboard. QWERTY with numbers and sy
 word prediction and autocorrect, glide (swipe) typing, long-press accents, a clipboard strip,
 haptics and a mic key for the voice lane's dictation. Themed from `theme/themes/*.css`.
 
-Status 2026-10-17: the login default (owner's choice, 11:17). hyprland.lua runs
+Status 2026-10-17: default login keyboard. hyprland.lua runs
 `switch.sh login`; `switch.sh squeekboard` goes back and is remembered. Added that day: trigram
 prediction, emoji suggestions and emoji search, autocorrect revert from the strip, live glide
 preview, slide-left word delete on backspace, a toolbar (clipboard, text editing panel,
@@ -33,7 +33,7 @@ Details and sources: the maintainer's unpublished notes, docs/KEYBOARD.md "Size"
 | Phosh Stevia (GPL-3, C, GTK4) | has completion (presage, hunspell), haptics, emoji | no glide typing; Phosh styling; the owner had not chosen it (docs/GOOGLE-APPS.md) |
 | Maliit / Lomiri keyboard | presage prediction | Qt and Maliit framework stack, heavy, poor fit for Hyprland |
 | wvkbd (GPL-3, C) | tiny, Wayland native | no prediction, no glide, its own drawing and theming |
-| **Ours: Python + GTK4 layer shell + C engine** | same toolkit as phone-shell.py (already on the phone, gtk4-layer-shell already LD_PRELOADed there); the engine is plain C with no dependencies, compiles in seconds on the phone and on the Mac; every part except the window is testable on the Mac | we own the code |
+| **Project implementation: Python + GTK4 layer shell + C engine** | same toolkit as phone-shell.py (already on the phone, gtk4-layer-shell already LD_PRELOADed there); the engine is plain C with no dependencies, compiles in seconds on the phone and on macOS; every part except the window is testable on macOS | maintained in this repository |
 
 The parts that must be fast (prediction, autocorrect, glide decoding) are C. The window is
 Python: a key press costs a redraw of one cached image plus a few shapes. The Wayland input
@@ -151,8 +151,7 @@ text copied in the last 2 minutes.
 
 ### 2026-11-07 (passcode lane): corrections and real-word slips
 
-The owner: "the keyboard predictive text isn't good enough". Measured first on the held-out test splits below, then
-two engine changes, each chosen on the valid splits (the model, en.words and en.lm, is unchanged):
+Two engine changes were evaluated on the held-out test splits below (the model, en.words and en.lm, is unchanged):
 - the cost of a letter that was not typed, `C_INS`, 2.2 -> 1.6 (dropped-letter typos were the weakest kind);
 - real-word slips (`form` for `from`): a known word becomes a word one cheap slip away when the context makes that
   7 nats likelier (`RW_R`, `RW_COST` 1.8, so a swap competes: `fro` becomes `for`, not `from`); a swap costs 1.6 (`C_TRANS`,
@@ -227,10 +226,9 @@ How to read it:
 Comparison with published figures (not like for like): Hard et al., "Federated Learning for
 Mobile Keyboard Prediction" (arXiv 1811.03604, 2018), report Gboard US English next-word recall
 on logged typing (60% chat apps) of 13.0% top-1 and 22.1% top-3 for the production n-gram model
-and 16.5% / 27.1% for their LSTM. Our 0.20 to 0.26 top-1 and 0.32 to 0.39 top-3 are on cleaner,
-edited text (no URLs, numbers, emoji, other languages or half-finished messages), so they are not
-evidence that this keyboard beats Gboard; real typing would score lower for both. Apple has
-published no comparable numbers that we know of.
+and 16.5% / 27.1% for their LSTM. The 0.20 to 0.26 top-1 and 0.32 to 0.39 top-3 figures above are measured on edited
+text (no URLs, numbers, emoji, other languages or partial messages), so they are not directly comparable to logged
+typing benchmarks. No comparable published figures from Apple were identified.
 
 Phone (A510 = cpu0, `taskset -c 0`, niced; `engine/bench.c` replays 300 lines of Topical-Chat test
 text: every prefix of every word, a typo in one word of five, a glide per word and its growing
@@ -315,7 +313,7 @@ end radius and weights moved nothing beyond noise, so the glide weights are unch
 | data/emoji.txt | Unicode emoji-test.txt 18.0, filtered to Emoji 15.0 and earlier | Unicode License v3 |
 | data/emoji-kw.txt | Unicode CLDR release-48-2 `common/annotations/en.xml` and `common/annotationsDerived/en.xml` (github.com/unicode-org/cldr), names and keywords for the emoji in emoji.txt: `tools/build-emoji-kw.py en.xml en-derived.xml data/emoji.txt data/emoji-kw.txt` | Unicode License v3 |
 | protocols | input-method-unstable-v2, virtual-keyboard-unstable-v1 (Purism, MIT), wlr/ext data control (MIT) | MIT; only message layouts are used, no files copied |
-| code | written for this project | the owner's; no GPL code copied |
+| code | written for this project | MIT (project code; no GPL code copied) |
 
 No Google data, models, APKs or code are used (a clean-room rule). Google
 Books Ngrams, Norvig's word counts and Google's dialogue sets (Taskmaster, Schema-Guided Dialogue)

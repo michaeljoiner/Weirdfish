@@ -1,37 +1,37 @@
 # Documentation
 
-Start with the [README](../README.md). Everything else, by what you want to do:
+Repository documentation index. See [README.md](../README.md) for the project overview.
 
-**Install and run it**
+**Installation and operation**
 
-| Document | What it covers |
+| Document | Scope |
 |---|---|
-| [INSTALL.md](INSTALL.md) | From a stock OnePlus 10T to a running Weirdfish, step by step, and back to Android |
-| [../INSTALL-FOR-AGENTS.md](../INSTALL-FOR-AGENTS.md) | The same install, written for an AI coding agent to walk you through |
-| [RELEASES.md](RELEASES.md) | What a release contains and how to check the download |
-| [FIRMWARE.md](FIRMWARE.md) | How each phone supplies its own firmware, and what to do when the first-boot copy fails |
-| [AGENTS.md](AGENTS.md) | Agents on the phone: turning them on, signing in, the trust setting, what they can and can't do |
-| [SIM-TESTING.md](SIM-TESTING.md) | Trying a SIM card and reporting what happens |
-| [KERNEL-UPDATE.md](KERNEL-UPDATE.md) | Installing a new kernel on the phone (slot B only) |
-| [TERMINAL.md](TERMINAL.md) | The terminal on the phone |
+| [INSTALL.md](INSTALL.md) | Installing from stock OxygenOS and returning to Android |
+| [../INSTALL-FOR-AGENTS.md](../INSTALL-FOR-AGENTS.md) | Installation procedure formatted for an AI coding agent |
+| [RELEASES.md](RELEASES.md) | Release contents and download verification |
+| [FIRMWARE.md](FIRMWARE.md) | Device firmware extraction and recovery if first-boot copy fails |
+| [AGENTS.md](AGENTS.md) | On-device agents: enabling, provider sign-in, trust setting, capabilities and limits |
+| [SIM-TESTING.md](SIM-TESTING.md) | SIM card testing procedure and report format |
+| [KERNEL-UPDATE.md](KERNEL-UPDATE.md) | Installing a kernel package on the device (slot B only) |
+| [TERMINAL.md](TERMINAL.md) | On-device terminal configuration and selection |
 
-**Know what works**
+**Status and security**
 
-| Document | What it covers |
+| Document | Scope |
 |---|---|
-| [HARDWARE.md](HARDWARE.md) | Part-by-part hardware status, with measurements |
-| [../KNOWN-ISSUES.md](../KNOWN-ISSUES.md) | What is broken or risky today |
-| [../ROADMAP.md](../ROADMAP.md) | What comes next |
+| [HARDWARE.md](HARDWARE.md) | Component-by-component hardware status and measurements |
+| [../KNOWN-ISSUES.md](../KNOWN-ISSUES.md) | Open faults and limitations |
+| [../ROADMAP.md](../ROADMAP.md) | Planned work |
 | [../CHANGELOG.md](../CHANGELOG.md) | Changes between releases |
-| [../SECURITY.md](../SECURITY.md) | Known weak points and how to report a problem |
+| [../SECURITY.md](../SECURITY.md) | Known security limitations and vulnerability reporting |
 
-**Build, change or port it**
+**Building, contributing and porting**
 
-| Document | What it covers |
+| Document | Scope |
 |---|---|
-| [PORTING.md](PORTING.md) | What is 10T-specific, what is generic, and how to reuse each part |
-| [SOURCE.md](SOURCE.md) | Where the GPL and LGPL source for each image is |
-| [../CONTRIBUTING.md](../CONTRIBUTING.md) | Reports, patches, and where things are |
-| [../kernel/patches/README.md](../kernel/patches/README.md) | Where the kernel patches come from, and upstreaming |
-| [../phone-seed/docs/](../phone-seed/docs/) | The on-phone guides: shell, apps, API, mods, widgets, hardware notes |
-| [media/README.md](media/README.md) | The screenshots, and how each was checked for personal data |
+| [PORTING.md](PORTING.md) | 10T-specific versus generic components and reuse instructions |
+| [SOURCE.md](SOURCE.md) | Corresponding GPL and LGPL source archives |
+| [../CONTRIBUTING.md](../CONTRIBUTING.md) | Issue reporting, patches and repository layout |
+| [../kernel/patches/README.md](../kernel/patches/README.md) | Kernel patch provenance and upstreaming status |
+| [../phone-seed/docs/](../phone-seed/docs/) | On-phone guides: shell, apps, API, mods, widgets and hardware notes |
+| [media/README.md](media/README.md) | Screenshot inventory and privacy verification rules |
